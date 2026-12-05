@@ -5,12 +5,15 @@ GOFLAGS := -trimpath
 IMAGE ?= ghcr.io/rroblf01/bunnymq
 TAG ?= dev
 
-.PHONY: all build test race fuzz vet fmt image compose compat bench clean
+.PHONY: all build run test race fuzz vet fmt image compose compat bench clean
 
 all: build
 
 build:
 	CGO_ENABLED=0 go build $(GOFLAGS) -ldflags '$(LDFLAGS)' -o bin/$(BINARY) ./cmd/bunnymq
+
+run:
+	go run ./cmd/bunnymq serve --config config.example.json
 
 test:
 	go test ./...
