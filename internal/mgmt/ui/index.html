@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BunnyMQ Management</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="logo">B</span> BunnyMQ</div>
+    <div class="node" id="node">connecting…</div>
+  </header>
+  <div class="layout">
+    <nav class="sidebar">
+      <button class="nav active" data-view="overview">Overview</button>
+      <button class="nav" data-view="connections">Connections</button>
+      <button class="nav" data-view="channels">Channels</button>
+      <button class="nav" data-view="exchanges">Exchanges</button>
+      <button class="nav" data-view="queues">Queues</button>
+      <button class="nav" data-view="bindings">Bindings</button>
+      <button class="nav" data-view="users">Users</button>
+    </nav>
+    <main class="content">
+      <div class="titlebar">
+        <h1 id="title">Overview</h1>
+        <div class="actions">
+          <button id="refresh" class="button">Refresh</button>
+          <a class="button ghost" href="/api/definitions" target="_blank">Definitions</a>
+        </div>
+      </div>
+      <section id="view" class="view"></section>
+    </main>
+  </div>
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,137 @@
+package mgmt
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/rroblf01/bunnymq/internal/auth"
+	"github.com/rroblf01/bunnymq/internal/broker"
+	"github.com/rroblf01/bunnymq/internal/config"
+	"github.com/rroblf01/bunnymq/internal/model"
+	"github.com/rroblf01/bunnymq/internal/store"
+)
+
+func setup(t *testing.T) (*Server, *broker.Broker) {
+	t.Helper()
+	dir := t.TempDir()
+	au, err := auth.New(dir, []auth.SeedUser{{Name: "guest", Password: "guest", VHost: "/"}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := broker.New(broker.Config{DefaultVHost: "/", SyncWrites: false}, st, au)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	cfg.DataDir = dir
+	s := &Server{Broker: b, Config: cfg, Version: "test"}
+	return s, b
+}
+
+func request(t *testing.T, ts *httptest.Server, method, path string) (*http.Response, []byte) {
+	t.Helper()
+	req, err := http.NewRequest(method, ts.URL+path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.SetBasicAuth("guest", "guest")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(res.Body)
+	_ = res.Body.Close()
+	return res, body
+}
+
+func TestOverviewAndQueues(t *testing.T) {
+	s, b := setup(t)
+	defer b.Close()
+	v, _ := b.VHost("/")
+	if _, err := v.DeclareQueue("mq", false, false, false, false, nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.Publish("", "mq", &model.Message{Body: []byte("hi")}); err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(s.Handler())
+	defer ts.Close()
+
+	res, body := request(t, ts, "GET", "/api/overview")
+	if res.StatusCode != 200 {
+		t.Fatalf("overview status=%d body=%s", res.StatusCode, body)
+	}
+	if !strings.Contains(string(body), "BunnyMQ") {
+		t.Fatalf("overview body=%s", body)
+	}
+	res, body = request(t, ts, "GET", "/api/queues/%2F/mq")
+	if res.StatusCode != 200 {
+		t.Fatalf("queue status=%d body=%s", res.StatusCode, body)
+	}
+	var q map[string]any
+	if err := json.Unmarshal(body, &q); err != nil {
+		t.Fatal(err)
+	}
+	if q["name"] != "mq" {
+		t.Fatalf("queue=%#v", q)
+	}
+	res, body = request(t, ts, "GET", "/api/definitions")
+	if res.StatusCode != 200 || !strings.Contains(string(body), "\"queues\"") {
+		t.Fatalf("definitions status=%d body=%s", res.StatusCode, body)
+	}
+}
+
+func TestManagementAuth(t *testing.T) {
+	s, b := setup(t)
+	defer b.Close()
+	ts := httptest.NewServer(s.Handler())
+	defer ts.Close()
+	res, err := http.Get(ts.URL + "/api/overview")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("status=%d", res.StatusCode)
+	}
+	_ = res.Body.Close()
+}
+
+func TestQueueGetMessages(t *testing.T) {
+	s, b := setup(t)
+	defer b.Close()
+	v, _ := b.VHost("/")
+	if _, err := v.DeclareQueue("getq", false, false, false, false, nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.Publish("", "getq", &model.Message{Body: []byte("payload")}); err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(s.Handler())
+	defer ts.Close()
+	req, _ := http.NewRequest("POST", ts.URL+"/api/queues/%2F/getq/get", strings.NewReader(`{"count":1,"ackmode":"ack_requeue_true","encoding":"string"}`))
+	req.SetBasicAuth("guest", "guest")
+	req.Header.Set("Content-Type", "application/json")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(res.Body)
+	_ = res.Body.Close()
+	if res.StatusCode != 200 {
+		t.Fatalf("status=%d body=%s", res.StatusCode, body)
+	}
+	if !strings.Contains(string(body), "payload") {
+		t.Fatalf("body=%s", body)
+	}
+	if ready, _ := func() (int, int) { q, _ := v.Queue("getq"); return q.Depth() }(); ready != 1 {
+		t.Fatalf("requeue did not preserve message: ready=%d", ready)
+	}
+}
