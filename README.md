@@ -87,6 +87,15 @@ All protocols share the same exchanges, queues, bindings, policies and
 management surface, so messages can flow from an MQTT publisher to an AMQP
 consumer, for example.
 
+## Performance snapshot
+
+On a 12-core development machine, the dependency-free benchmark (`make bench`)
+measured roughly 65k published and 25k fetched 1 KiB transient messages per
+second, with about 16 MiB of RSS in the broker process. The `scratch` image is
+about 8.3 MB. These numbers are a starting point, not a guarantee; durable
+publishes, TLS and real client libraries add overhead. Run the benchmark on the
+hardware and workload you care about.
+
 ## Development
 
 Requirements: Go 1.27+ and Docker (optional).
