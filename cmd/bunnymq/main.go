@@ -149,6 +149,8 @@ func runServe(cfgPath string) {
 		} else {
 			tlsCfg = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
 			start("amqp-tls", cfg.AMQPTLSListen, tlsCfg, transport.ServeAMQP(amqpSrv, amqp10Srv.Serve, logger))
+			start("mqtt-tls", cfg.MQTTTLSListen, tlsCfg, transport.ServePlain(mqttSrv.Serve))
+			start("stomp-tls", cfg.STOMPTLSListen, tlsCfg, transport.ServePlain(stompSrv.Serve))
 		}
 	}
 

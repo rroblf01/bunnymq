@@ -17,7 +17,9 @@ snapshot is written.
 | 5672 | AMQP 0-9-1 and AMQP 1.0 |
 | 5671 | AMQP over TLS (when a certificate is configured) |
 | 1883 | MQTT |
+| 8883 | MQTT over TLS (when a certificate is configured) |
 | 61613 | STOMP |
+| 61614 | STOMP over TLS (when a certificate is configured) |
 | 15672 | Management UI and HTTP API |
 | 15674 | STOMP over WebSocket |
 | 15675 | MQTT over WebSocket |

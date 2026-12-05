@@ -60,7 +60,9 @@ environment overrides:
 | --- | --- | --- |
 | `BUNNYMQ_AMQP_LISTEN` | `0.0.0.0:5672` | AMQP 0-9-1/1.0 listener |
 | `BUNNYMQ_MQTT_LISTEN` | `0.0.0.0:1883` | MQTT listener |
+| `BUNNYMQ_MQTT_TLS_LISTEN` | `0.0.0.0:8883` | MQTT TLS listener |
 | `BUNNYMQ_STOMP_LISTEN` | `0.0.0.0:61613` | STOMP listener |
+| `BUNNYMQ_STOMP_TLS_LISTEN` | `0.0.0.0:61614` | STOMP TLS listener |
 | `BUNNYMQ_MGMT_LISTEN` | `0.0.0.0:15672` | Management HTTP listener |
 | `BUNNYMQ_DATA_DIR` | `/var/lib/bunnymq` | Persistent data directory |
 | `BUNNYMQ_DEFAULT_USER` | `guest` | Default user |

@@ -22,7 +22,9 @@ type Config struct {
 	AMQPListen     string `json:"amqp_listen"`
 	AMQPTLSListen  string `json:"amqp_tls_listen"`
 	MQTTListen     string `json:"mqtt_listen"`
+	MQTTTLSListen  string `json:"mqtt_tls_listen"`
 	STOMPListen    string `json:"stomp_listen"`
+	STOMPTLSListen string `json:"stomp_tls_listen"`
 	MGMTListen     string `json:"mgmt_listen"`
 	WebSTOMPListen string `json:"web_stomp_listen"`
 	WebMQTTListen  string `json:"web_mqtt_listen"`
@@ -55,7 +57,9 @@ func Default() *Config {
 		AMQPListen:     "0.0.0.0:5672",
 		AMQPTLSListen:  "0.0.0.0:5671",
 		MQTTListen:     "0.0.0.0:1883",
+		MQTTTLSListen:  "0.0.0.0:8883",
 		STOMPListen:    "0.0.0.0:61613",
+		STOMPTLSListen: "0.0.0.0:61614",
 		MGMTListen:     "0.0.0.0:15672",
 		WebSTOMPListen: "0.0.0.0:15674",
 		WebMQTTListen:  "0.0.0.0:15675",
@@ -111,7 +115,9 @@ func applyEnv(cfg *Config) {
 	set("BUNNYMQ_AMQP_LISTEN", &cfg.AMQPListen)
 	set("BUNNYMQ_AMQP_TLS_LISTEN", &cfg.AMQPTLSListen)
 	set("BUNNYMQ_MQTT_LISTEN", &cfg.MQTTListen)
+	set("BUNNYMQ_MQTT_TLS_LISTEN", &cfg.MQTTTLSListen)
 	set("BUNNYMQ_STOMP_LISTEN", &cfg.STOMPListen)
+	set("BUNNYMQ_STOMP_TLS_LISTEN", &cfg.STOMPTLSListen)
 	set("BUNNYMQ_MGMT_LISTEN", &cfg.MGMTListen)
 	set("BUNNYMQ_WEB_STOMP_LISTEN", &cfg.WebSTOMPListen)
 	set("BUNNYMQ_WEB_MQTT_LISTEN", &cfg.WebMQTTListen)

@@ -11,7 +11,9 @@ absent.
   "amqp_listen": "0.0.0.0:5672",
   "amqp_tls_listen": "0.0.0.0:5671",
   "mqtt_listen": "0.0.0.0:1883",
+  "mqtt_tls_listen": "0.0.0.0:8883",
   "stomp_listen": "0.0.0.0:61613",
+  "stomp_tls_listen": "0.0.0.0:61614",
   "mgmt_listen": "0.0.0.0:15672",
   "web_stomp_listen": "0.0.0.0:15674",
   "web_mqtt_listen": "0.0.0.0:15675",
@@ -46,7 +48,9 @@ Set a listener to `""` to disable it.
 | `BUNNYMQ_AMQP_LISTEN` | `0.0.0.0:5672` |
 | `BUNNYMQ_AMQP_TLS_LISTEN` | `0.0.0.0:5671` |
 | `BUNNYMQ_MQTT_LISTEN` | `0.0.0.0:1883` |
+| `BUNNYMQ_MQTT_TLS_LISTEN` | `0.0.0.0:8883` |
 | `BUNNYMQ_STOMP_LISTEN` | `0.0.0.0:61613` |
+| `BUNNYMQ_STOMP_TLS_LISTEN` | `0.0.0.0:61614` |
 | `BUNNYMQ_MGMT_LISTEN` | `0.0.0.0:15672` |
 | `BUNNYMQ_WEB_STOMP_LISTEN` | `0.0.0.0:15674` |
 | `BUNNYMQ_WEB_MQTT_LISTEN` | `0.0.0.0:15675` |

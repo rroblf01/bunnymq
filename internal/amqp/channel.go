@@ -959,7 +959,6 @@ func (ch *channel) routePublish(p *pendingPublish) bool {
 		ch.fail(err.Code, err.Text)
 		return false
 	}
-	ch.conn.srv.Broker.Stats().Published.Add(1)
 	if routed == 0 && p.mandatory {
 		w := NewWriter()
 		w.U16(ReplyNoRoute)
