@@ -36,6 +36,7 @@ func newTestBroker(t *testing.T) (*broker.Broker, *amqp.Server) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(b.Close)
 	srv := &amqp.Server{Broker: b, Config: amqp.ServerConfig{
 		FrameMax: 131072, ChannelMax: 2047, Heartbeat: 60,
 		MaxMessageSize: 16 << 20, Version: "test",

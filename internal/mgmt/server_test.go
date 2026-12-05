@@ -32,6 +32,7 @@ func setup(t *testing.T) (*Server, *broker.Broker) {
 	}
 	cfg := config.Default()
 	cfg.DataDir = dir
+	t.Cleanup(b.Close)
 	s := &Server{Broker: b, Config: cfg, Version: "test"}
 	return s, b
 }

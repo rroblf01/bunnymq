@@ -27,6 +27,7 @@ func testBroker(t *testing.T) (*broker.Broker, *Server) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(b.Close)
 	return b, &Server{Broker: b, VHost: "/", Version: "test"}
 }
 
