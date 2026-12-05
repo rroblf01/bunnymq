@@ -2,6 +2,7 @@ package broker
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -29,14 +30,30 @@ type Stats struct {
 
 // ConnectionInfo is a management-facing view of a client connection.
 type ConnectionInfo struct {
-	ID       uint64    `json:"id"`
-	Protocol string    `json:"protocol"`
-	Remote   string    `json:"remote"`
-	User     string    `json:"user"`
-	VHost    string    `json:"vhost"`
-	Channels int       `json:"channels"`
-	State    string    `json:"state"`
-	Since    time.Time `json:"since"`
+	ID       uint64         `json:"id"`
+	Protocol string         `json:"protocol"`
+	Remote   string         `json:"remote"`
+	User     string         `json:"user"`
+	VHost    string         `json:"vhost"`
+	Channels int            `json:"channels"`
+	State    string         `json:"state"`
+	Since    time.Time      `json:"since"`
+	Details  map[string]any `json:"details,omitempty"`
+}
+
+// SubscriptionInfo is a management-facing view of a protocol subscription or
+// link. AMQP 0-9-1 consumers are represented by queue consumers directly.
+type SubscriptionInfo struct {
+	ID           string    `json:"id"`
+	Protocol     string    `json:"protocol"`
+	ConnectionID uint64    `json:"connection_id"`
+	User         string    `json:"user"`
+	VHost        string    `json:"vhost"`
+	Queue        string    `json:"queue"`
+	Destination  string    `json:"destination"`
+	ConsumerTag  string    `json:"consumer_tag"`
+	State        string    `json:"state"`
+	Since        time.Time `json:"since"`
 }
 
 // Broker is the protocol-neutral core.
@@ -52,6 +69,8 @@ type Broker struct {
 	nextID   atomic.Uint64
 	conns    map[uint64]*ConnectionInfo
 	nextConn atomic.Uint64
+	subs     map[string]SubscriptionInfo
+	nextSub  atomic.Uint64
 
 	stats Stats
 }
@@ -67,6 +86,7 @@ func New(cfg Config, st *store.Store, au *auth.Store) (*Broker, error) {
 		store:  st,
 		vhosts: make(map[string]*VHost),
 		conns:  make(map[uint64]*ConnectionInfo),
+		subs:   make(map[string]SubscriptionInfo),
 	}
 	b.stats.Started = time.Now()
 	b.nextID.Store(1)
@@ -187,6 +207,45 @@ func (b *Broker) UnregisterConnection(id uint64) {
 	b.mu.Lock()
 	delete(b.conns, id)
 	b.mu.Unlock()
+}
+
+// RegisterSubscription adds a protocol subscription or link to the registry.
+func (b *Broker) RegisterSubscription(info SubscriptionInfo) string {
+	id := fmt.Sprintf("sub-%d", b.nextSub.Add(1))
+	info.ID = id
+	if info.State == "" {
+		info.State = "running"
+	}
+	if info.Since.IsZero() {
+		info.Since = time.Now()
+	}
+	b.mu.Lock()
+	b.subs[id] = info
+	b.mu.Unlock()
+	return id
+}
+
+// UnregisterSubscription removes a subscription from the registry.
+func (b *Broker) UnregisterSubscription(id string) {
+	if id == "" {
+		return
+	}
+	b.mu.Lock()
+	delete(b.subs, id)
+	b.mu.Unlock()
+}
+
+// Subscriptions returns subscriptions, optionally filtered by protocol.
+func (b *Broker) Subscriptions(protocol string) []SubscriptionInfo {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	out := make([]SubscriptionInfo, 0, len(b.subs))
+	for _, s := range b.subs {
+		if protocol == "" || s.Protocol == protocol {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // Connections returns a snapshot of registered connections.

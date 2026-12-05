@@ -45,12 +45,16 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/overview", s.handleOverview)
 	mux.HandleFunc("GET /api/connections", s.handleConnections)
 	mux.HandleFunc("GET /api/channels", s.handleChannels)
+	mux.HandleFunc("GET /api/mqtt/sessions", s.handleMQTTSessions)
+	mux.HandleFunc("GET /api/stomp/subscriptions", s.handleSTOMPSubscriptions)
+	mux.HandleFunc("GET /api/amqp10/links", s.handleAMQP10Links)
 	mux.HandleFunc("GET /api/nodes", s.handleNodes)
 	mux.HandleFunc("GET /api/exchanges", s.handleExchanges)
 	mux.HandleFunc("GET /api/queues", s.handleQueues)
 	mux.HandleFunc("GET /api/queues/", s.handleQueuePath)
 	mux.HandleFunc("DELETE /api/queues/", s.handleQueuePath)
 	mux.HandleFunc("POST /api/queues/", s.handleQueuePath)
+	mux.HandleFunc("PUT /api/queues/", s.handleQueuePath)
 	mux.HandleFunc("GET /api/bindings", s.handleBindings)
 	mux.HandleFunc("GET /api/definitions", s.handleDefinitionsGet)
 	mux.HandleFunc("POST /api/definitions", s.handleDefinitionsPost)
@@ -228,6 +232,7 @@ func (s *Server) handleConnections(w http.ResponseWriter, r *http.Request) {
 			"vhost": c.VHost, "protocol": c.Protocol, "channels": c.Channels,
 			"state": c.State, "connected_at": c.Since.UnixMilli(),
 			"peer_host": hostOnly(c.Remote), "host": hostOnly(c.Remote),
+			"details": nonNilMap(c.Details),
 		})
 	}
 	writeJSON(w, 200, out)
@@ -243,6 +248,82 @@ func hostOnly(addr string) string {
 
 func (s *Server) handleChannels(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, []any{})
+}
+
+func nonNilMap(m map[string]any) map[string]any {
+	if m == nil {
+		return map[string]any{}
+	}
+	return m
+}
+
+func (s *Server) queueDepth(vhost, queue string) map[string]any {
+	if v, ok := s.Broker.VHost(vhost); ok {
+		if q, ok := v.Queue(queue); ok {
+			ready, unacked := q.Depth()
+			return map[string]any{
+				"name": q.Name, "vhost": vhost, "messages_ready": ready,
+				"messages_unacknowledged": unacked, "consumers": len(q.Consumers()),
+			}
+		}
+	}
+	return map[string]any{"name": queue, "vhost": vhost}
+}
+
+func (s *Server) handleMQTTSessions(w http.ResponseWriter, r *http.Request) {
+	connections := []map[string]any{}
+	for _, c := range s.Broker.Connections() {
+		if !strings.HasPrefix(c.Protocol, "MQTT") {
+			continue
+		}
+		subs := []map[string]any{}
+		for _, sub := range s.Broker.Subscriptions("MQTT") {
+			if sub.ConnectionID == c.ID {
+				subs = append(subs, map[string]any{
+					"topic": sub.Destination, "queue": sub.Queue,
+					"consumer_tag": sub.ConsumerTag, "state": sub.State,
+				})
+			}
+		}
+		connections = append(connections, map[string]any{
+			"name": c.Remote, "connection_id": c.ID, "user": c.User,
+			"vhost": c.VHost, "protocol": c.Protocol, "client_id": c.Details["client_id"],
+			"clean_session": c.Details["clean_session"], "session_expiry": c.Details["session_expiry"],
+			"keep_alive": c.Details["keep_alive"], "subscriptions": subs,
+		})
+	}
+	queues := []map[string]any{}
+	for _, v := range s.Broker.VHosts() {
+		for _, q := range v.Queues() {
+			if strings.HasPrefix(q.Name, "mqtt-") {
+				queues = append(queues, s.queueDepth(v.Name, q.Name))
+			}
+		}
+	}
+	writeJSON(w, 200, map[string]any{"sessions": connections, "queues": queues})
+}
+
+func (s *Server) protocolSubscriptions(w http.ResponseWriter, protocol string) {
+	out := []map[string]any{}
+	for _, sub := range s.Broker.Subscriptions(protocol) {
+		item := s.queueDepth(sub.VHost, sub.Queue)
+		item["connection_id"] = sub.ConnectionID
+		item["user"] = sub.User
+		item["destination"] = sub.Destination
+		item["consumer_tag"] = sub.ConsumerTag
+		item["state"] = sub.State
+		item["since"] = sub.Since.UnixMilli()
+		out = append(out, item)
+	}
+	writeJSON(w, 200, out)
+}
+
+func (s *Server) handleSTOMPSubscriptions(w http.ResponseWriter, r *http.Request) {
+	s.protocolSubscriptions(w, "STOMP")
+}
+
+func (s *Server) handleAMQP10Links(w http.ResponseWriter, r *http.Request) {
+	s.protocolSubscriptions(w, "AMQP 1.0")
 }
 
 func (s *Server) handleNodes(w http.ResponseWriter, r *http.Request) {
@@ -347,6 +428,8 @@ func (s *Server) handleQueuePath(w http.ResponseWriter, r *http.Request) {
 		s.handleQueue(w, r, vhost, name)
 	case len(parts) == 2 && r.Method == http.MethodDelete:
 		s.handleQueueDelete(w, r, vhost, name)
+	case len(parts) == 2 && r.Method == http.MethodPut:
+		s.handleQueuePut(w, r, vhost, name)
 	case len(parts) == 3 && parts[2] == "get" && r.Method == http.MethodPost:
 		s.handleQueueGet(w, r, vhost, name)
 	case len(parts) == 3 && parts[2] == "contents" && r.Method == http.MethodDelete:
@@ -365,6 +448,32 @@ func (s *Server) handleQueue(w http.ResponseWriter, r *http.Request, vhost, name
 		return
 	}
 	writeJSON(w, 200, queueJSON(v, q))
+}
+
+func (s *Server) handleQueuePut(w http.ResponseWriter, r *http.Request, vhost, name string) {
+	v, ok := s.Broker.VHost(vhost)
+	if !ok {
+		apiError(w, 404, "vhost not found")
+		return
+	}
+	var req struct {
+		Durable    bool        `json:"durable"`
+		AutoDelete bool        `json:"auto_delete"`
+		Arguments  model.Table `json:"arguments"`
+	}
+	body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if len(body) > 0 {
+		if err := json.Unmarshal(body, &req); err != nil {
+			apiError(w, 400, err.Error())
+			return
+		}
+	}
+	_, err := v.DeclareQueue(name, false, req.Durable, false, req.AutoDelete, req.Arguments, "")
+	if err != nil {
+		apiError(w, 409, err.Text)
+		return
+	}
+	w.WriteHeader(http.StatusCreated)
 }
 
 func (s *Server) handleQueueDelete(w http.ResponseWriter, r *http.Request, vhost, name string) {

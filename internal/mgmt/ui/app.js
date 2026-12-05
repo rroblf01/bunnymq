@@ -4,6 +4,9 @@ const titles = {
   overview: "Overview",
   connections: "Connections",
   channels: "Channels",
+  mqtt: "MQTT sessions",
+  stomp: "STOMP subscriptions",
+  amqp10: "AMQP 1.0 links",
   exchanges: "Exchanges",
   queues: "Queues",
   bindings: "Bindings",
@@ -100,6 +103,52 @@ async function renderChannels() {
   return table(["Channel", "User", "VHost", "Number", "Consumers", "Prefetch"], rows);
 }
 
+async function renderMQTT() {
+  const data = await api("/api/mqtt/sessions");
+  const sessions = (data.sessions || []).map((s) => [
+    esc(s.client_id),
+    esc(s.user),
+    esc(s.vhost),
+    badge(s.protocol),
+    esc(s.clean_session),
+    esc(s.keep_alive),
+    esc((s.subscriptions || []).length),
+  ]);
+  const queues = (data.queues || []).map((q) => [
+    `<span class="mono">${esc(q.vhost)}</span>`,
+    esc(q.name),
+    esc(q.messages_ready),
+    esc(q.messages_unacknowledged),
+    esc(q.consumers),
+  ]);
+  return `<h2>Sessions</h2>${table(["Client ID", "User", "VHost", "Version", "Clean", "Keep-alive", "Topics"], sessions)}
+    <h2>Session queues</h2>${table(["VHost", "Queue", "Ready", "Unacked", "Consumers"], queues)}`;
+}
+
+async function renderSTOMP() {
+  const rows = (await api("/api/stomp/subscriptions")).map((s) => [
+    esc(s.destination),
+    esc(s.queue),
+    esc(s.connection_id),
+    esc(s.user),
+    esc(s.messages_ready),
+    esc(s.consumers),
+  ]);
+  return table(["Destination", "Queue", "Connection", "User", "Ready", "Consumers"], rows);
+}
+
+async function renderAMQP10() {
+  const rows = (await api("/api/amqp10/links")).map((s) => [
+    esc(s.destination),
+    esc(s.queue),
+    esc(s.connection_id),
+    esc(s.user),
+    esc(s.messages_ready),
+    esc(s.consumers),
+  ]);
+  return table(["Address", "Queue", "Connection", "User", "Ready", "Consumers"], rows);
+}
+
 async function renderExchanges() {
   const rows = (await api("/api/exchanges")).map((e) => [
     `<span class="mono">${esc(e.vhost)}</span>`,
@@ -148,6 +197,9 @@ const renderers = {
   overview: renderOverview,
   connections: renderConnections,
   channels: renderChannels,
+  mqtt: renderMQTT,
+  stomp: renderSTOMP,
+  amqp10: renderAMQP10,
   exchanges: renderExchanges,
   queues: renderQueues,
   bindings: renderBindings,

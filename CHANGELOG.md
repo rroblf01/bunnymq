@@ -1,5 +1,16 @@
 # Changelog
 
+## v1.0.0
+
+- Add RabbitMQ 4.3.8 differential compatibility tests for AMQP 0-9-1, MQTT,
+  STOMP and AMQP 1.0.
+- Add AMQP 1.0 address format v2 (`/queues/...`, `/exchanges/...`).
+- Add protocol-specific MQTT sessions, STOMP subscriptions and AMQP 1.0 links
+  to the management API and UI.
+- Implement transactional STOMP ACK/NACK.
+- Add management API queue declaration (`PUT /api/queues/...`).
+- Publish the explicit v1.0 scope and non-goals contract.
+
 ## v0.1.2
 
 - Add RabbitMQ-style policies with `pattern`, `apply-to`, `priority` and

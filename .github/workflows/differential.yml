@@ -1,0 +1,31 @@
+name: differential
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 5 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  rabbitmq:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start BunnyMQ and RabbitMQ 4.x
+        run: docker compose -f test/compat/differential/compose.yaml up -d --build bunnymq rabbitmq
+      - name: AMQP 0-9-1 differential (pika)
+        run: docker compose -f test/compat/differential/compose.yaml run --rm pika-diff
+      - name: MQTT differential (paho)
+        run: docker compose -f test/compat/differential/compose.yaml run --rm paho-diff
+      - name: STOMP differential (stomp.py)
+        run: docker compose -f test/compat/differential/compose.yaml run --rm stomp-diff
+      - name: AMQP 1.0 differential (rhea)
+        run: docker compose -f test/compat/differential/compose.yaml run --rm rhea-diff
+      - name: Logs
+        if: always()
+        run: docker compose -f test/compat/differential/compose.yaml logs
+      - name: Stop
+        if: always()
+        run: docker compose -f test/compat/differential/compose.yaml down -v

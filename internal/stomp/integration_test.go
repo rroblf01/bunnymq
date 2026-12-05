@@ -105,6 +105,9 @@ func TestSTOMPQueue(t *testing.T) {
 	if err != nil || f.command != "RECEIPT" {
 		t.Fatalf("subscribe receipt: %v %#v", err, f)
 	}
+	if subs := b.Subscriptions("STOMP"); len(subs) != 1 || subs[0].Destination != "/queue/foo" {
+		t.Fatalf("STOMP subscription registry: %#v", subs)
+	}
 	sendSTOMP(t, nc, "SEND", map[string]string{"destination": "/queue/foo", "content-type": "text/plain"}, "hello stomp")
 	f, err = readFrame(br)
 	if err != nil || f.command != "MESSAGE" {
@@ -169,5 +172,40 @@ func TestSTOMPTopic(t *testing.T) {
 	}
 	if string(f.body) != "headline" {
 		t.Fatalf("body=%q", f.body)
+	}
+}
+
+func TestSTOMPTransactionalAck(t *testing.T) {
+	b, srv := testBroker(t)
+	defer b.Close()
+	nc, br := dialSTOMP(t, srv)
+	sendSTOMP(t, nc, "CONNECT", map[string]string{"accept-version": "1.2", "host": "/", "login": "guest", "passcode": "guest"}, "")
+	if _, err := readFrame(br); err != nil {
+		t.Fatal(err)
+	}
+	sendSTOMP(t, nc, "SUBSCRIBE", map[string]string{"id": "tx", "destination": "/queue/txack", "ack": "client"}, "")
+	time.Sleep(20 * time.Millisecond)
+	sendSTOMP(t, nc, "SEND", map[string]string{"destination": "/queue/txack"}, "transactional")
+	f, err := readFrame(br)
+	if err != nil || f.command != "MESSAGE" {
+		t.Fatalf("message: %v %#v", err, f)
+	}
+	ackID := f.headers["ack"]
+	sendSTOMP(t, nc, "BEGIN", map[string]string{"transaction": "t1"}, "")
+	sendSTOMP(t, nc, "ACK", map[string]string{"id": ackID, "transaction": "t1"}, "")
+	time.Sleep(30 * time.Millisecond)
+	v, _ := b.VHost("/")
+	q, _ := v.Queue("txack")
+	if _, unacked := q.Depth(); unacked != 1 {
+		t.Fatalf("ACK was applied before commit: unacked=%d", unacked)
+	}
+	sendSTOMP(t, nc, "COMMIT", map[string]string{"transaction": "t1", "receipt": "c1"}, "")
+	f, err = readFrame(br)
+	if err != nil || f.command != "RECEIPT" {
+		t.Fatalf("commit receipt: %v %#v", err, f)
+	}
+	time.Sleep(30 * time.Millisecond)
+	if ready, unacked := q.Depth(); ready != 0 || unacked != 0 {
+		t.Fatalf("commit did not settle message: ready=%d unacked=%d", ready, unacked)
 	}
 }

@@ -102,6 +102,9 @@ func TestMQTTPublishSubscribe(t *testing.T) {
 	if h>>4 != SUBACK {
 		t.Fatalf("expected suback, got %x", h)
 	}
+	if subs := b.Subscriptions("MQTT"); len(subs) != 1 || subs[0].Destination != "test/#" {
+		t.Fatalf("MQTT subscription registry: %#v", subs)
+	}
 	// PUBLISH test/a QoS 1
 	w = &writer{}
 	w.utf8("test/a")

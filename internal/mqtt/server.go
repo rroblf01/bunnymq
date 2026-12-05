@@ -45,6 +45,7 @@ func (s *Server) Serve(nc net.Conn, br *bufio.Reader) {
 		queues:      make(map[byte]*broker.Queue),
 		consumers:   make(map[string]*broker.Consumer),
 		filters:     make(map[string]string),
+		subIDs:      make(map[string]string),
 		outbound:    make(map[uint16]*outMsg),
 		inboundQoS2: make(map[uint16]bool),
 		alias:       make(map[uint16]string),
@@ -89,6 +90,7 @@ type conn struct {
 	queues      map[byte]*broker.Queue
 	consumers   map[string]*broker.Consumer
 	filters     map[string]string
+	subIDs      map[string]string
 	outbound    map[uint16]*outMsg
 	inboundQoS2 map[uint16]bool
 	nextPacket  uint16
@@ -193,6 +195,11 @@ func (c *conn) connect() bool {
 	c.connID = c.srv.Broker.RegisterConnection(broker.ConnectionInfo{
 		Protocol: "MQTT " + versionString(level), Remote: c.nc.RemoteAddr().String(),
 		User: username, VHost: vhost, State: "running",
+		Details: map[string]any{
+			"client_id": c.clientID, "clean_session": c.clean,
+			"session_expiry": c.sessionExpiry, "keep_alive": c.keepAlive,
+			"mqtt_version": versionString(level),
+		},
 	})
 	return true
 }
@@ -511,6 +518,10 @@ func (c *conn) subscribe(filter string, qos byte) bool {
 	}
 	c.consumers[tag] = consumer
 	c.filters[tag] = topicFilter
+	c.subIDs[tag] = c.srv.Broker.RegisterSubscription(broker.SubscriptionInfo{
+		Protocol: "MQTT", ConnectionID: c.connID, User: c.user,
+		VHost: c.v.Name, Queue: q.Name, Destination: filter, ConsumerTag: tag,
+	})
 	consumer.Ready.Store(true)
 	q.Notify()
 	return true
@@ -540,6 +551,8 @@ func (c *conn) handleUnsubscribe(payload []byte) {
 			if c.filters[tag] == topicFilter {
 				_ = c.v.UnbindQueue(consumer.Queue.Name, "amq.topic", amqpTopicFilter(topicFilter), nil)
 				consumer.Queue.RemoveConsumer(consumer)
+				c.srv.Broker.UnregisterSubscription(c.subIDs[tag])
+				delete(c.subIDs, tag)
 				delete(c.consumers, tag)
 				delete(c.filters, tag)
 			}
@@ -711,7 +724,10 @@ func (c *conn) ConsumerCancelled(consumer *broker.Consumer, tag string) {
 	c.stateMu.Lock()
 	delete(c.consumers, tag)
 	delete(c.filters, tag)
+	id := c.subIDs[tag]
+	delete(c.subIDs, tag)
 	c.stateMu.Unlock()
+	c.srv.Broker.UnregisterSubscription(id)
 }
 
 func consumerQoS(tag string) byte {
@@ -747,9 +763,14 @@ func (c *conn) cleanup(graceful bool) {
 	}
 	c.stateMu.Lock()
 	consumers := c.consumers
+	subIDs := c.subIDs
 	c.consumers = make(map[string]*broker.Consumer)
 	c.filters = make(map[string]string)
+	c.subIDs = make(map[string]string)
 	c.stateMu.Unlock()
+	for _, id := range subIDs {
+		c.srv.Broker.UnregisterSubscription(id)
+	}
 	for _, consumer := range consumers {
 		consumer.Queue.RemoveConsumer(consumer)
 	}

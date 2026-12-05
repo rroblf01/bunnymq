@@ -69,8 +69,9 @@ Implemented:
 - Open/close, begin/end, attach/detach, flow, transfer and disposition.
 - Sender and receiver links with credit-based flow control.
 - Delivery settlement (accepted/rejected/released/modified).
-- Source/target addresses: `queue://name`, `exchange://name/key`,
-  `topic://name`, `/queue/name`, or a plain queue name.
+- Source/target addresses: RabbitMQ v2 `/queues/name`,
+  `/exchanges/name/key`, plus `queue://name`, `exchange://name/key`,
+  `topic://name`, `/queue/name`, and plain queue names.
 - Message sections: header, properties, application-properties, data,
   amqp-value and amqp-sequence (incoming).
 - Message property and application-property conversion to/from the BunnyMQ
@@ -79,8 +80,10 @@ Implemented:
 Known limitations:
 
 - No link resumption, no AMQP 1.0 transactions and no delivery annotations
-  beyond what is needed to move messages.
-- Address formats are intentionally small; see the mapping above.
+  beyond what is needed to move messages. AMQP 1.0 transactions are an explicit
+  v1.0 non-goal; see [`v1-scope.md`](v1-scope.md).
+- Address formats follow RabbitMQ v2 (`/queues/...`, `/exchanges/...`) and
+  retain the legacy v1 forms for compatibility with earlier BunnyMQ releases.
 
 ## MQTT
 
@@ -103,8 +106,11 @@ with `.` and `+` with `*`. The original MQTT topic is preserved in the
 Known limitations:
 
 - MQTT 3.1 (`MQIsdp`) is not accepted.
-- Maximum packet size negotiation and all MQTT 5 reason codes are not
-  exhaustive; unsupported property values are rejected safely.
+- All standard MQTT 5 property identifiers are parsed and user properties are
+  preserved. Server-generated packets emit the interoperable subset (reason
+  codes, assigned client identifier and empty property blocks); exhaustive
+  optional server capability advertisement is an explicit v1.0 non-goal. See
+  [`v1-scope.md`](v1-scope.md).
 - Retained messages are stored in memory and are not replicated.
 
 ## STOMP
@@ -123,8 +129,7 @@ STOMP topic destinations are mapped to AMQP routing keys by replacing `/` with
 
 Known limitations:
 
-- STOMP transactions cover SEND operations; ACK/NACK transactional buffering is
-  not implemented.
+- STOMP transactions cover SEND and ACK/NACK operations.
 - Durable STOMP subscriptions are supported only through the `durable` and
   `auto-delete` headers on queues that map directly to queues.
 
@@ -155,6 +160,13 @@ RabbitMQ.
 - Full `rabbitmqctl` or Erlang distribution compatibility.
 
 These are intentionally outside the single-node compatibility contract.
+
+## Differential testing
+
+`test/compat/differential/` starts BunnyMQ and RabbitMQ 4.3.8 (management, MQTT
+and STOMP plugins enabled), runs the same AMQP 0-9-1, MQTT, STOMP and AMQP 1.0
+scenarios against both brokers, and compares normalized message metadata and
+bodies. See [`../test/compat/README.md`](../test/compat/README.md).
 
 ## Tested clients
 

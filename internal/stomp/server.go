@@ -36,16 +36,22 @@ type frame struct {
 }
 
 type subscription struct {
-	id      string
-	dest    string
-	ackMode string
-	queue   *broker.Queue
-	cons    *broker.Consumer
+	id         string
+	dest       string
+	ackMode    string
+	queue      *broker.Queue
+	cons       *broker.Consumer
+	registryID string
 }
 
 type delivery struct {
 	sub   *subscription
 	entry model.Entry
+}
+
+type txOp struct {
+	kind  string // send, ack or nack
+	frame frame
 }
 
 type conn struct {
@@ -65,7 +71,7 @@ type conn struct {
 
 	subs    map[string]*subscription
 	unacked map[string]*delivery
-	tx      map[string][]frame
+	tx      map[string][]txOp
 
 	heartbeatIn  time.Duration
 	heartbeatOut time.Duration
@@ -78,7 +84,7 @@ func (s *Server) Serve(nc net.Conn, br *bufio.Reader) {
 		srv: s, nc: nc, br: br,
 		bw: bufio.NewWriterSize(nc, 16<<10),
 		id: randomSession(), subs: make(map[string]*subscription),
-		unacked: make(map[string]*delivery), tx: make(map[string][]frame),
+		unacked: make(map[string]*delivery), tx: make(map[string][]txOp),
 		done: make(chan struct{}),
 	}
 	_ = nc.SetDeadline(time.Now().Add(15 * time.Second))
@@ -146,6 +152,7 @@ func (c *conn) connect(f *frame) bool {
 	c.connID = c.srv.Broker.RegisterConnection(broker.ConnectionInfo{
 		Protocol: "STOMP", Remote: c.nc.RemoteAddr().String(),
 		User: login, VHost: vhost, State: "running",
+		Details: map[string]any{"session_id": c.id, "accept_version": f.headers["accept-version"]},
 	})
 	if c.heartbeatOut > 0 {
 		go c.heartbeatLoop()
@@ -238,7 +245,7 @@ func (c *conn) handleSend(f *frame) {
 	props.Headers["x-stomp-destination"] = f.headers["destination"]
 	msg := &model.Message{Exchange: exchange, RoutingKey: key, Properties: props, Body: f.body}
 	if tx := f.headers["transaction"]; tx != "" {
-		c.tx[tx] = append(c.tx[tx], *f)
+		c.tx[tx] = append(c.tx[tx], txOp{kind: "send", frame: *f})
 		return
 	}
 	if _, err := c.v.Publish(exchange, key, msg); err != nil {
@@ -285,8 +292,13 @@ func (c *conn) handleSubscribe(f *frame) {
 		c.sendError(err.Text)
 		return
 	}
+	sub := &subscription{id: id, dest: dest, ackMode: ackMode, queue: q, cons: consumer}
+	sub.registryID = c.srv.Broker.RegisterSubscription(broker.SubscriptionInfo{
+		Protocol: "STOMP", ConnectionID: c.connID, User: c.user, VHost: c.v.Name,
+		Queue: q.Name, Destination: dest, ConsumerTag: id,
+	})
 	c.stateMu.Lock()
-	c.subs[id] = &subscription{id: id, dest: dest, ackMode: ackMode, queue: q, cons: consumer}
+	c.subs[id] = sub
 	c.stateMu.Unlock()
 	consumer.Ready.Store(true)
 	q.Notify()
@@ -400,6 +412,7 @@ func (c *conn) handleUnsubscribe(f *frame) {
 	}
 	c.stateMu.Unlock()
 	if ok {
+		c.srv.Broker.UnregisterSubscription(sub.registryID)
 		sub.queue.RemoveConsumer(sub.cons)
 		c.removeUnacked(id)
 	}
@@ -422,6 +435,18 @@ func (c *conn) removeUnacked(subID string) {
 }
 
 func (c *conn) handleAck(f *frame, ack bool) {
+	if tx := f.headers["transaction"]; tx != "" {
+		kind := "nack"
+		if ack {
+			kind = "ack"
+		}
+		c.tx[tx] = append(c.tx[tx], txOp{kind: kind, frame: *f})
+		return
+	}
+	c.applyAck(f, ack)
+}
+
+func (c *conn) applyAck(f *frame, ack bool) {
 	id := f.headers["id"]
 	if id == "" {
 		id = f.headers["message-id"]
@@ -451,17 +476,23 @@ func (c *conn) handleCommit(f *frame) {
 		c.sendError("unknown transaction")
 		return
 	}
-	for _, bf := range frames {
-		exchange, key := mapDestination(bf.headers["destination"])
-		props := model.Properties{Headers: model.Table{}, ContentType: bf.headers["content-type"]}
-		if bf.headers["persistent"] == "true" || bf.headers["delivery-mode"] == "2" {
-			props.DeliveryMode = 2
-		}
-		props.Headers["x-stomp-destination"] = bf.headers["destination"]
-		msg := &model.Message{Exchange: exchange, RoutingKey: key, Properties: props, Body: bf.body}
-		if _, err := c.v.Publish(exchange, key, msg); err != nil {
-			c.sendError(err.Text)
-			return
+	for _, op := range frames {
+		switch op.kind {
+		case "ack", "nack":
+			c.applyAck(&op.frame, op.kind == "ack")
+		case "send":
+			bf := op.frame
+			exchange, key := mapDestination(bf.headers["destination"])
+			props := model.Properties{Headers: model.Table{}, ContentType: bf.headers["content-type"]}
+			if bf.headers["persistent"] == "true" || bf.headers["delivery-mode"] == "2" {
+				props.DeliveryMode = 2
+			}
+			props.Headers["x-stomp-destination"] = bf.headers["destination"]
+			msg := &model.Message{Exchange: exchange, RoutingKey: key, Properties: props, Body: bf.body}
+			if _, err := c.v.Publish(exchange, key, msg); err != nil {
+				c.sendError(err.Text)
+				return
+			}
 		}
 	}
 	delete(c.tx, tx)
@@ -514,8 +545,12 @@ func (c *conn) Deliver(consumer *broker.Consumer, e model.Entry) error {
 // ConsumerCancelled removes a subscription when its queue disappears.
 func (c *conn) ConsumerCancelled(consumer *broker.Consumer, tag string) {
 	c.stateMu.Lock()
+	sub := c.subs[tag]
 	delete(c.subs, tag)
 	c.stateMu.Unlock()
+	if sub != nil {
+		c.srv.Broker.UnregisterSubscription(sub.registryID)
+	}
 }
 
 func (c *conn) allowed(resource, action string) bool {
@@ -669,6 +704,7 @@ func (c *conn) cleanup() {
 		d.sub.queue.Requeue(d.sub.cons, d.entry.ID)
 	}
 	for _, sub := range subs {
+		c.srv.Broker.UnregisterSubscription(sub.registryID)
 		sub.queue.RemoveConsumer(sub.cons)
 	}
 	if c.v != nil {

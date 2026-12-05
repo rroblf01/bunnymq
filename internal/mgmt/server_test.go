@@ -168,3 +168,42 @@ func TestPolicyCRUD(t *testing.T) {
 		t.Fatalf("delete status=%d", res.StatusCode)
 	}
 }
+
+func TestProtocolViews(t *testing.T) {
+	s, b := setup(t)
+	defer b.Close()
+	v, _ := b.VHost("/")
+	if _, err := v.DeclareQueue("mqtt-subscription-client-qos1", false, false, false, false, nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	connID := b.RegisterConnection(broker.ConnectionInfo{
+		Protocol: "MQTT 5.0", User: "guest", VHost: "/", State: "running",
+		Details: map[string]any{"client_id": "client", "clean_session": true, "keep_alive": 60},
+	})
+	b.RegisterSubscription(broker.SubscriptionInfo{
+		Protocol: "MQTT", ConnectionID: connID, User: "guest", VHost: "/",
+		Queue: "mqtt-subscription-client-qos1", Destination: "sensors/#", ConsumerTag: "tag",
+	})
+	b.RegisterSubscription(broker.SubscriptionInfo{
+		Protocol: "STOMP", ConnectionID: connID, User: "guest", VHost: "/",
+		Queue: "mqtt-subscription-client-qos1", Destination: "/queue/x", ConsumerTag: "stomp-1",
+	})
+	b.RegisterSubscription(broker.SubscriptionInfo{
+		Protocol: "AMQP 1.0", ConnectionID: connID, User: "guest", VHost: "/",
+		Queue: "mqtt-subscription-client-qos1", Destination: "/queues/x", ConsumerTag: "link-1",
+	})
+	ts := httptest.NewServer(s.Handler())
+	defer ts.Close()
+	_, body := request(t, ts, "GET", "/api/mqtt/sessions")
+	if !strings.Contains(string(body), "sensors/#") || !strings.Contains(string(body), "client") {
+		t.Fatalf("mqtt=%s", body)
+	}
+	_, body = request(t, ts, "GET", "/api/stomp/subscriptions")
+	if !strings.Contains(string(body), "/queue/x") {
+		t.Fatalf("stomp=%s", body)
+	}
+	_, body = request(t, ts, "GET", "/api/amqp10/links")
+	if !strings.Contains(string(body), "/queues/x") {
+		t.Fatalf("amqp10=%s", body)
+	}
+}

@@ -157,6 +157,9 @@ func TestAMQP10SendReceive(t *testing.T) {
 	if err != nil || f.Desc != perfAttach {
 		t.Fatalf("attach receiver: %v %#v", err, f)
 	}
+	if subs := b.Subscriptions("AMQP 1.0"); len(subs) == 0 {
+		t.Fatal("AMQP 1.0 link registry is empty")
+	}
 	flow := encodeFrame(FrameAMQP, 2, perfFlow, []any{
 		uint32(0), uint32(2048), uint32(0), uint32(2048), uint32(0), uint32(0), uint32(10), uint32(0), false, false,
 	}, nil)

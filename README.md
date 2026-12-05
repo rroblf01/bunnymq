@@ -12,7 +12,7 @@ RabbitMQ source code.
 
 ## Status
 
-BunnyMQ is at the `v0.1.0` milestone: a working single-node broker with durable
+BunnyMQ is at the `v1.0.0` milestone: a working single-node broker with durable
 queues, publisher confirms, management API/UI, TLS and adapters for AMQP 0-9-1,
 AMQP 1.0, MQTT 3.1.1/5.0 and STOMP. AMQP and WebSocket listeners share the same
 exchange/queue core, so a message published by MQTT can be consumed by AMQP and
@@ -33,7 +33,7 @@ single-node contract.
 ```sh
 docker run --rm -p 5672:5672 -p 15672:15672 \
   -v bunnymq-data:/var/lib/bunnymq \
-  ghcr.io/rroblf01/bunnymq:0.1.2
+  ghcr.io/rroblf01/bunnymq:1.0.0
 ```
 
 The AMQP endpoint is `amqp://guest:guest@localhost:5672/` and the management UI

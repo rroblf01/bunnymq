@@ -1,0 +1,82 @@
+services:
+  bunnymq:
+    build:
+      context: ../../..
+    image: bunnymq:compat
+    ports:
+      - "5672:5672"
+      - "1883:1883"
+      - "61613:61613"
+      - "15672:15672"
+    healthcheck:
+      test: ["CMD", "/bunnymq", "healthcheck"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    environment:
+      BUNNYMQ_LOG_LEVEL: info
+
+  rabbitmq:
+    image: rabbitmq:4.3.8-management
+    hostname: rabbitmq
+    volumes:
+      - ../rabbitmq/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+      - ../rabbitmq/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 10s
+      retries: 20
+      start_period: 20s
+
+  pika-diff:
+    build:
+      context: .
+      dockerfile: pika.Dockerfile
+    depends_on:
+      bunnymq:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    environment:
+      BROKER_A: bunnymq
+      BROKER_B: rabbitmq
+
+  paho-diff:
+    build:
+      context: .
+      dockerfile: paho.Dockerfile
+    depends_on:
+      bunnymq:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    environment:
+      BROKER_A: bunnymq
+      BROKER_B: rabbitmq
+
+  stomp-diff:
+    build:
+      context: .
+      dockerfile: stomp.Dockerfile
+    depends_on:
+      bunnymq:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    environment:
+      BROKER_A: bunnymq
+      BROKER_B: rabbitmq
+
+  rhea-diff:
+    build:
+      context: .
+      dockerfile: rhea.Dockerfile
+    depends_on:
+      bunnymq:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    environment:
+      BROKER_A: bunnymq
+      BROKER_B: rabbitmq

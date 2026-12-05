@@ -98,11 +98,12 @@ type conn struct {
 	writeMu sync.Mutex
 	closed  atomic.Bool
 
-	connID   uint64
-	user     string
-	vhost    string
-	v        *broker.VHost
-	maxFrame uint32
+	connID    uint64
+	container string
+	user      string
+	vhost     string
+	v         *broker.VHost
+	maxFrame  uint32
 
 	sessions map[uint16]*session
 }
@@ -211,6 +212,10 @@ func (c *conn) handleOpen(f *frame) {
 	if container == "" {
 		container = "bunnymq"
 	}
+	c.container = container
+	c.srv.Broker.UpdateConnection(c.connID, func(ci *broker.ConnectionInfo) {
+		ci.Details = map[string]any{"container_id": container}
+	})
 	props := map[string]any{
 		"product": "BunnyMQ", "version": c.srv.Version,
 		"platform":  "Go",
@@ -291,6 +296,12 @@ func (c *conn) handleAttach(f *frame) {
 		l.incomingCredit = 1000
 	}
 	s.links[handle] = l
+	l.registryID = c.srv.Broker.RegisterSubscription(broker.SubscriptionInfo{
+		Protocol: "AMQP 1.0", ConnectionID: c.connID, User: c.user, VHost: c.vhost,
+		Queue:       firstNonEmpty(l.queueName, l.routingKey),
+		Destination: asString(describedField(source, 0)),
+		ConsumerTag: name,
+	})
 	sourceDesc := source
 	targetDesc := target
 	_ = c.send(FrameAMQP, f.Channel, perfAttach, []any{
@@ -437,6 +448,7 @@ func (c *conn) handleDetach(f *frame) {
 	}
 	handle := asUint(field(f.Fields, 0))
 	if l := s.links[handle]; l != nil {
+		c.srv.Broker.UnregisterSubscription(l.registryID)
 		if l.consumer != nil && l.queue != nil {
 			l.queue.RemoveConsumer(l.consumer)
 		}
@@ -451,6 +463,7 @@ func (c *conn) close() {
 	}
 	for _, s := range c.sessions {
 		for _, l := range s.links {
+			c.srv.Broker.UnregisterSubscription(l.registryID)
 			if l.consumer != nil && l.queue != nil {
 				l.queue.RemoveConsumer(l.consumer)
 			}
@@ -491,6 +504,7 @@ type link struct {
 	exchange   string
 	routingKey string
 	queueName  string
+	registryID string
 }
 
 func (l *link) sendFlow(credit uint32) {
@@ -543,6 +557,7 @@ func (l *link) ConsumerCancelled(consumer *broker.Consumer, tag string) {
 	// The queue is going away. The link is removed by detach or connection
 	// close; mutating the session map from the queue goroutine would race with
 	// the connection reader.
+	l.conn.srv.Broker.UnregisterSubscription(l.registryID)
 	l.mu.Lock()
 	l.consumer = nil
 	l.mu.Unlock()
@@ -553,6 +568,8 @@ func addressQueue(addr string) string {
 	switch {
 	case strings.HasPrefix(addr, "queue://"):
 		return strings.TrimPrefix(addr, "queue://")
+	case strings.HasPrefix(addr, "/queues/"):
+		return strings.TrimPrefix(addr, "/queues/")
 	case strings.HasPrefix(addr, "/queue/"):
 		return strings.TrimPrefix(addr, "/queue/")
 	case strings.HasPrefix(addr, "topic://"):
@@ -566,8 +583,17 @@ func addressPublish(addr string) (exchange, key, queue string) {
 	switch {
 	case strings.HasPrefix(addr, "queue://"):
 		return "", "", strings.TrimPrefix(addr, "queue://")
+	case strings.HasPrefix(addr, "/queues/"):
+		return "", "", strings.TrimPrefix(addr, "/queues/")
 	case strings.HasPrefix(addr, "/queue/"):
 		return "", "", strings.TrimPrefix(addr, "/queue/")
+	case strings.HasPrefix(addr, "/exchanges/"):
+		rest := strings.TrimPrefix(addr, "/exchanges/")
+		parts := strings.SplitN(rest, "/", 2)
+		if len(parts) == 2 {
+			return parts[0], parts[1], ""
+		}
+		return parts[0], "", ""
 	case strings.HasPrefix(addr, "exchange://"):
 		rest := strings.TrimPrefix(addr, "exchange://")
 		parts := strings.SplitN(rest, "/", 2)
@@ -579,6 +605,15 @@ func addressPublish(addr string) (exchange, key, queue string) {
 		return "amq.topic", strings.TrimPrefix(addr, "topic://"), ""
 	}
 	return "", "", addr
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 func randomTag() string {
