@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.1.2
+
+- Add RabbitMQ-style policies with `pattern`, `apply-to`, `priority` and
+  `definition`, including management CRUD and definitions import/export.
+- Re-apply policies to existing queues when they change.
+
 ## v0.1.1
 
 - Reject `x-queue-type=stream` explicitly and validate priority limits.

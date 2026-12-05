@@ -33,7 +33,7 @@ single-node contract.
 ```sh
 docker run --rm -p 5672:5672 -p 15672:15672 \
   -v bunnymq-data:/var/lib/bunnymq \
-  ghcr.io/rroblf01/bunnymq:0.1.1
+  ghcr.io/rroblf01/bunnymq:0.1.2
 ```
 
 The AMQP endpoint is `amqp://guest:guest@localhost:5672/` and the management UI
