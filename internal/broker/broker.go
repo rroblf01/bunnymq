@@ -1,0 +1,414 @@
+package broker
+
+import (
+	"errors"
+	"os"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/rroblf01/bunnymq/internal/auth"
+	"github.com/rroblf01/bunnymq/internal/model"
+	"github.com/rroblf01/bunnymq/internal/store"
+)
+
+// Config is the subset of broker configuration needed by the core.
+type Config struct {
+	DefaultVHost string
+	SyncWrites   bool
+	NodeName     string
+}
+
+// Stats holds broker-wide counters.
+type Stats struct {
+	Started   time.Time
+	Published atomic.Uint64
+	Delivered atomic.Uint64
+	Acked     atomic.Uint64
+}
+
+// ConnectionInfo is a management-facing view of a client connection.
+type ConnectionInfo struct {
+	ID       uint64    `json:"id"`
+	Protocol string    `json:"protocol"`
+	Remote   string    `json:"remote"`
+	User     string    `json:"user"`
+	VHost    string    `json:"vhost"`
+	Channels int       `json:"channels"`
+	State    string    `json:"state"`
+	Since    time.Time `json:"since"`
+}
+
+// Broker is the protocol-neutral core.
+type Broker struct {
+	cfg  Config
+	auth *auth.Store
+	// store is exported through Save so protocol adapters can persist metadata.
+	store *store.Store
+
+	mu       sync.RWMutex
+	vhosts   map[string]*VHost
+	closed   bool
+	nextID   atomic.Uint64
+	conns    map[uint64]*ConnectionInfo
+	nextConn atomic.Uint64
+
+	stats Stats
+}
+
+// New creates a broker and restores metadata from dataDir.
+func New(cfg Config, st *store.Store, au *auth.Store) (*Broker, error) {
+	if cfg.DefaultVHost == "" {
+		cfg.DefaultVHost = "/"
+	}
+	b := &Broker{
+		cfg:    cfg,
+		auth:   au,
+		store:  st,
+		vhosts: make(map[string]*VHost),
+		conns:  make(map[uint64]*ConnectionInfo),
+	}
+	b.stats.Started = time.Now()
+	b.nextID.Store(1)
+
+	var snap Snapshot
+	err := st.LoadJSON("meta.json", &snap)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	if err == nil {
+		if err := b.restore(snap); err != nil {
+			return nil, err
+		}
+	}
+	if len(b.vhosts) == 0 {
+		v := newVHost(b, cfg.DefaultVHost)
+		b.vhosts[cfg.DefaultVHost] = v
+		if err := b.save(); err != nil {
+			return nil, err
+		}
+	}
+	if _, ok := b.vhosts[cfg.DefaultVHost]; !ok {
+		b.vhosts[cfg.DefaultVHost] = newVHost(b, cfg.DefaultVHost)
+	}
+	for _, v := range b.vhosts {
+		v.ensureBuiltins()
+	}
+	return b, nil
+}
+
+// Auth returns the user store.
+func (b *Broker) Auth() *auth.Store { return b.auth }
+
+// SyncWrites reports whether durable queue writes are fsynced.
+func (b *Broker) SyncWrites() bool { return b.cfg.SyncWrites }
+
+// Store returns the underlying store.
+func (b *Broker) Store() *store.Store { return b.store }
+
+// Stats returns broker counters.
+func (b *Broker) Stats() *Stats { return &b.stats }
+
+// NextID allocates a process-unique message identifier.
+func (b *Broker) NextID() uint64 { return b.nextID.Add(1) }
+
+// VHost looks up a virtual host.
+func (b *Broker) VHost(name string) (*VHost, bool) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	v, ok := b.vhosts[name]
+	return v, ok
+}
+
+// VHosts returns all virtual hosts.
+func (b *Broker) VHosts() []*VHost {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	out := make([]*VHost, 0, len(b.vhosts))
+	for _, v := range b.vhosts {
+		out = append(out, v)
+	}
+	return out
+}
+
+// DeclareVHost creates a virtual host.
+func (b *Broker) DeclareVHost(name string) error {
+	if name == "" {
+		return errors.New("broker: empty vhost name")
+	}
+	b.mu.Lock()
+	if _, ok := b.vhosts[name]; ok {
+		b.mu.Unlock()
+		return nil
+	}
+	b.vhosts[name] = newVHost(b, name)
+	b.mu.Unlock()
+	return b.save()
+}
+
+// DeleteVHost removes a virtual host.
+func (b *Broker) DeleteVHost(name string) error {
+	b.mu.Lock()
+	v, ok := b.vhosts[name]
+	if !ok {
+		b.mu.Unlock()
+		return errors.New("broker: vhost not found")
+	}
+	delete(b.vhosts, name)
+	b.mu.Unlock()
+	v.Close()
+	return b.save()
+}
+
+// RegisterConnection adds a client connection to the management registry.
+func (b *Broker) RegisterConnection(info ConnectionInfo) uint64 {
+	id := b.nextConn.Add(1)
+	info.ID = id
+	if info.Since.IsZero() {
+		info.Since = time.Now()
+	}
+	b.mu.Lock()
+	b.conns[id] = &info
+	b.mu.Unlock()
+	return id
+}
+
+// UpdateConnection updates mutable connection fields.
+func (b *Broker) UpdateConnection(id uint64, fn func(*ConnectionInfo)) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if c, ok := b.conns[id]; ok {
+		fn(c)
+	}
+}
+
+// UnregisterConnection removes a connection from the registry.
+func (b *Broker) UnregisterConnection(id uint64) {
+	b.mu.Lock()
+	delete(b.conns, id)
+	b.mu.Unlock()
+}
+
+// Connections returns a snapshot of registered connections.
+func (b *Broker) Connections() []ConnectionInfo {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	out := make([]ConnectionInfo, 0, len(b.conns))
+	for _, c := range b.conns {
+		out = append(out, *c)
+	}
+	return out
+}
+
+// Close shuts down all vhosts and queues.
+func (b *Broker) Close() {
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return
+	}
+	b.closed = true
+	vhosts := make([]*VHost, 0, len(b.vhosts))
+	for _, v := range b.vhosts {
+		vhosts = append(vhosts, v)
+	}
+	b.mu.Unlock()
+	for _, v := range vhosts {
+		v.Close()
+	}
+	_ = b.save()
+}
+
+// Snapshot returns a copy of the current metadata.
+func (b *Broker) Snapshot() Snapshot { return b.snapshot() }
+
+// Import merges a snapshot into the broker, creating missing objects.
+func (b *Broker) Import(snap Snapshot) error {
+	for _, vs := range snap.VHosts {
+		if vs.Name == "" {
+			continue
+		}
+		if _, ok := b.VHost(vs.Name); !ok {
+			if err := b.DeclareVHost(vs.Name); err != nil {
+				return err
+			}
+		}
+		v, _ := b.VHost(vs.Name)
+		for _, es := range vs.Exchanges {
+			if es.Name == "" {
+				continue
+			}
+			if _, err := v.DeclareExchange(es.Name, es.Type, false, es.Durable, es.AutoDelete, es.Internal, es.Args); err != nil {
+				return err
+			}
+		}
+		for _, qs := range vs.Queues {
+			if _, err := v.DeclareQueue(qs.Name, false, qs.Durable, qs.Exclusive, qs.AutoDelete, qs.Args, ""); err != nil {
+				return err
+			}
+		}
+		for _, es := range vs.Exchanges {
+			for _, bs := range es.Bindings {
+				switch {
+				case len(bs.Destination) > 6 && bs.Destination[:6] == "queue:":
+					if err := v.BindQueue(bs.Destination[6:], es.Name, bs.RoutingKey, bs.Args); err != nil {
+						return err
+					}
+				case len(bs.Destination) > 9 && bs.Destination[:9] == "exchange:":
+					if err := v.BindExchange(bs.Destination[9:], es.Name, bs.RoutingKey, bs.Args); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+	return b.save()
+}
+
+// Save persists the metadata snapshot.
+func (b *Broker) Save() error { return b.save() }
+
+func (b *Broker) save() error {
+	return b.store.SaveJSON("meta.json", b.snapshot())
+}
+
+// Snapshot is the persisted broker metadata.
+type Snapshot struct {
+	Version int             `json:"version"`
+	VHosts  []VHostSnapshot `json:"vhosts"`
+}
+
+// VHostSnapshot is the persisted metadata for one vhost.
+type VHostSnapshot struct {
+	Name      string             `json:"name"`
+	Exchanges []ExchangeSnapshot `json:"exchanges"`
+	Queues    []QueueSnapshot    `json:"queues"`
+}
+
+// ExchangeSnapshot is the persisted metadata for one exchange.
+type ExchangeSnapshot struct {
+	Name       string            `json:"name"`
+	Type       string            `json:"type"`
+	Durable    bool              `json:"durable"`
+	AutoDelete bool              `json:"auto_delete"`
+	Internal   bool              `json:"internal"`
+	Args       model.Table       `json:"arguments,omitempty"`
+	Bindings   []BindingSnapshot `json:"bindings,omitempty"`
+}
+
+// BindingSnapshot is a persisted binding.
+type BindingSnapshot struct {
+	Destination string      `json:"destination"`
+	RoutingKey  string      `json:"routing_key"`
+	Args        model.Table `json:"arguments,omitempty"`
+}
+
+// QueueSnapshot is the persisted metadata for one queue.
+type QueueSnapshot struct {
+	Name       string      `json:"name"`
+	Durable    bool        `json:"durable"`
+	Exclusive  bool        `json:"exclusive"`
+	AutoDelete bool        `json:"auto_delete"`
+	Args       model.Table `json:"arguments,omitempty"`
+}
+
+func (b *Broker) snapshot() Snapshot {
+	snap := Snapshot{Version: 1}
+	for _, v := range b.VHosts() {
+		vs := VHostSnapshot{Name: v.Name}
+		for _, q := range v.Queues() {
+			if q.Exclusive {
+				continue
+			}
+			vs.Queues = append(vs.Queues, QueueSnapshot{
+				Name: q.Name, Durable: q.Durable, Exclusive: q.Exclusive,
+				AutoDelete: q.AutoDelete, Args: q.Args,
+			})
+		}
+		for _, e := range v.Exchanges() {
+			if e.Name == "" {
+				continue
+			}
+			es := ExchangeSnapshot{
+				Name: e.Name, Type: e.Type, Durable: e.Durable,
+				AutoDelete: e.AutoDelete, Internal: e.Internal, Args: e.Args,
+			}
+			for _, bind := range e.bindingsSnapshot() {
+				dest := ""
+				if bind.Queue != nil {
+					dest = "queue:" + bind.Queue.Name
+				} else if bind.Exchange != nil {
+					dest = "exchange:" + bind.Exchange.Name
+				}
+				if dest != "" {
+					es.Bindings = append(es.Bindings, BindingSnapshot{
+						Destination: dest, RoutingKey: bind.RoutingKey, Args: bind.Args,
+					})
+				}
+			}
+			vs.Exchanges = append(vs.Exchanges, es)
+		}
+		snap.VHosts = append(snap.VHosts, vs)
+	}
+	return snap
+}
+
+func (b *Broker) restore(snap Snapshot) error {
+	maxID := uint64(0)
+	for _, vs := range snap.VHosts {
+		v := newVHost(b, vs.Name)
+		b.vhosts[vs.Name] = v
+		// Exchanges first.
+		for _, es := range vs.Exchanges {
+			if es.Name == "" {
+				continue
+			}
+			v.exchanges[es.Name] = newExchange(v, es.Name, es.Type, es.Durable, es.AutoDelete, es.Internal, es.Args)
+		}
+		// Queues, recovering durable logs.
+		for _, qs := range vs.Queues {
+			if qs.Exclusive {
+				continue
+			}
+			q, err := newQueue(v, qs.Name, qs.Durable, qs.Exclusive, qs.AutoDelete, qs.Args, "")
+			if err != nil {
+				return err
+			}
+			v.queues[qs.Name] = q
+			q.mu.Lock()
+			for _, e := range q.entries[q.head:] {
+				if e.ID > maxID {
+					maxID = e.ID
+				}
+			}
+			for _, e := range q.unacked {
+				if e.ID > maxID {
+					maxID = e.ID
+				}
+			}
+			q.mu.Unlock()
+		}
+		// Bindings after queues and exchanges exist.
+		for _, es := range vs.Exchanges {
+			ex, ok := v.exchanges[es.Name]
+			if !ok {
+				continue
+			}
+			for _, bs := range es.Bindings {
+				if len(bs.Destination) > 6 && bs.Destination[:6] == "queue:" {
+					if q, ok := v.queues[bs.Destination[6:]]; ok {
+						ex.BindQueue(q, bs.RoutingKey, bs.Args)
+					}
+				} else if len(bs.Destination) > 9 && bs.Destination[:9] == "exchange:" {
+					if dst, ok := v.exchanges[bs.Destination[9:]]; ok {
+						ex.BindExchange(dst, bs.RoutingKey, bs.Args)
+					}
+				}
+			}
+		}
+	}
+	if maxID >= b.nextID.Load() {
+		b.nextID.Store(maxID + 1)
+	}
+	return nil
+}
