@@ -1,0 +1,30 @@
+services:
+  bunnymq:
+    build:
+      context: .
+      args:
+        VERSION: dev
+    image: ghcr.io/rroblf01/bunnymq:dev
+    ports:
+      - "5672:5672"
+      - "5671:5671"
+      - "1883:1883"
+      - "8883:8883"
+      - "61613:61613"
+      - "61614:61614"
+      - "15672:15672"
+      - "15674:15674"
+      - "15675:15675"
+    environment:
+      BUNNYMQ_LOG_LEVEL: info
+    volumes:
+      - bunnymq-data:/var/lib/bunnymq
+    healthcheck:
+      test: ["CMD", "/bunnymq", "healthcheck"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+    restart: unless-stopped
+
+volumes:
+  bunnymq-data:

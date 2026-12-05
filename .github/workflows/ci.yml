@@ -1,0 +1,64 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Format
+        run: test -z "$(gofmt -l .)"
+      - name: Vet
+        run: go vet ./...
+      - name: Test
+        run: go test ./...
+      - name: Race
+        run: go test -race ./...
+      - name: Build
+        run: CGO_ENABLED=0 go build -trimpath -o /tmp/bunnymq ./cmd/bunnymq
+
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Fuzz AMQP decoder
+        run: go test -run '^$' -fuzz=FuzzDecode -fuzztime=20s ./internal/amqp
+
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -t bunnymq:ci .
+      - name: Check image size
+        run: |
+          size=$(docker image inspect bunnymq:ci --format '{{.Size}}')
+          echo "image size: $size bytes"
+          if [ "$size" -gt 20000000 ]; then
+            echo "image is larger than 20 MB"
+            exit 1
+          fi
+      - name: Smoke test
+        run: |
+          docker run -d --name bunnymq-ci -p 5672:5672 -p 15672:15672 bunnymq:ci
+          for i in $(seq 1 20); do
+            if docker exec bunnymq-ci /bunnymq healthcheck; then break; fi
+            sleep 1
+          done
+          curl -fsS -u guest:guest http://127.0.0.1:15672/api/overview >/dev/null
+          docker rm -f bunnymq-ci

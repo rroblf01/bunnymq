@@ -1,0 +1,108 @@
+# BunnyMQ
+
+BunnyMQ is a lightweight, multi-protocol message broker written in Go with **zero
+third-party dependencies**. It implements the RabbitMQ exchange/queue model and
+speaks AMQP 0-9-1, AMQP 1.0, MQTT 3.1.1/5.0 and STOMP 1.0/1.1/1.2, including
+their WebSocket variants.
+
+The project is designed for small memory footprints, fast delivery and a tiny
+static container image. It is a from-scratch implementation based on the public
+protocol specifications and on observed RabbitMQ behaviour; it does not contain
+RabbitMQ source code.
+
+## Status
+
+BunnyMQ is at the `v0.1.0` milestone: a working single-node broker with durable
+queues, publisher confirms, management API/UI, TLS and adapters for AMQP 0-9-1,
+AMQP 1.0, MQTT 3.1.1/5.0 and STOMP. AMQP and WebSocket listeners share the same
+exchange/queue core, so a message published by MQTT can be consumed by AMQP and
+vice versa.
+
+Real-client checks have been run with `amqp091-go`, Python `pika`, Python
+`paho-mqtt`, Python `stomp.py` and Node `rhea`. See
+[`docs/compatibility.md`](docs/compatibility.md) for the supported feature
+matrix, address mappings and known limitations. Clustering, quorum replication,
+federation/shovel and arbitrary RabbitMQ plugins are intentionally outside the
+single-node contract.
+
+## Quick start
+
+### Docker
+
+```sh
+docker run --rm -p 5672:5672 -p 15672:15672 \
+  -v bunnymq-data:/var/lib/bunnymq \
+  ghcr.io/rroblf01/bunnymq:latest
+```
+
+The AMQP endpoint is `amqp://guest:guest@localhost:5672/` and the management UI
+is available at <http://localhost:15672> with the same credentials.
+
+### From source
+
+```sh
+go build -o bunnymq ./cmd/bunnymq
+./bunnymq serve
+```
+
+### Docker Compose
+
+```sh
+docker compose up --build
+```
+
+## Configuration
+
+BunnyMQ reads a JSON configuration file (`--config bunnymq.json`) and supports
+environment overrides:
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `BUNNYMQ_AMQP_LISTEN` | `0.0.0.0:5672` | AMQP 0-9-1/1.0 listener |
+| `BUNNYMQ_MQTT_LISTEN` | `0.0.0.0:1883` | MQTT listener |
+| `BUNNYMQ_STOMP_LISTEN` | `0.0.0.0:61613` | STOMP listener |
+| `BUNNYMQ_MGMT_LISTEN` | `0.0.0.0:15672` | Management HTTP listener |
+| `BUNNYMQ_DATA_DIR` | `/var/lib/bunnymq` | Persistent data directory |
+| `BUNNYMQ_DEFAULT_USER` | `guest` | Default user |
+| `BUNNYMQ_DEFAULT_PASS` | `guest` | Default password |
+| `BUNNYMQ_DEFAULT_VHOST` | `/` | Default virtual host |
+| `BUNNYMQ_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
+
+See [`docs/configuration.md`](docs/configuration.md) for the full reference.
+
+## Architecture
+
+```
+AMQP 0-9-1 ─┐
+AMQP 1.0   ─┤
+MQTT       ─┼─▶ protocol adapters ─▶ broker core ─▶ durable storage
+STOMP      ─┤                        (vhosts, exchanges,
+WebSocket  ─┘                         queues, bindings)
+```
+
+All protocols share the same exchanges, queues, bindings, policies and
+management surface, so messages can flow from an MQTT publisher to an AMQP
+consumer, for example.
+
+## Development
+
+Requirements: Go 1.27+ and Docker (optional).
+
+```sh
+make test        # unit tests
+make race        # tests with the race detector
+make fuzz        # short fuzzing run
+make image       # build the scratch image
+make compat      # real-client compatibility suite (Docker)
+```
+
+BunnyMQ has no Go module dependencies. Any third-party client used for
+compatibility testing runs inside a container and is never linked into the
+broker.
+
+## License
+
+MIT. See [`LICENSE`](LICENSE).
+
+RabbitMQ is a trademark of Broadcom Inc. BunnyMQ is an independent project and
+is not affiliated with or endorsed by Broadcom.

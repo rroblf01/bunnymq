@@ -1,0 +1,9 @@
+bin/
+dist/
+*.test
+*.out
+coverage.*
+profiles/
+data/
+.DS_Store
+*.log
