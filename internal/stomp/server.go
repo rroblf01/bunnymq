@@ -671,6 +671,9 @@ func (c *conn) cleanup() {
 	for _, sub := range subs {
 		sub.queue.RemoveConsumer(sub.cons)
 	}
+	if c.v != nil {
+		c.v.DeleteExclusive(fmt.Sprintf("stomp-%d", c.connID))
+	}
 	c.srv.Broker.UnregisterConnection(c.connID)
 	_ = c.nc.Close()
 }
