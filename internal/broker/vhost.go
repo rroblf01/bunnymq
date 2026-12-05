@@ -15,6 +15,7 @@ type VHost struct {
 	mu        sync.RWMutex
 	exchanges map[string]*Exchange
 	queues    map[string]*Queue
+	policies  map[string]*Policy
 	closed    bool
 }
 
@@ -24,6 +25,7 @@ func newVHost(b *Broker, name string) *VHost {
 		broker:    b,
 		exchanges: make(map[string]*Exchange),
 		queues:    make(map[string]*Queue),
+		policies:  make(map[string]*Policy),
 	}
 	v.ensureBuiltins()
 	return v
@@ -96,12 +98,14 @@ func (v *VHost) DeclareExchange(name, typ string, passive, durable, autoDelete, 
 		if existing.Type != typ || existing.Durable != durable || existing.AutoDelete != autoDelete || existing.Internal != internal || !argsEqual(existing.Args, args) {
 			return nil, errf(CodePreconditionFail, "exchange %q already exists with different properties", name)
 		}
+		v.applyExchangePolicy(existing)
 		return existing, nil
 	}
 	if passive {
 		return nil, errf(CodeNotFound, "exchange %q not found", name)
 	}
 	e := newExchange(v, name, typ, durable, autoDelete, internal, args)
+	v.applyExchangePolicy(e)
 	v.mu.Lock()
 	v.exchanges[name] = e
 	v.mu.Unlock()
@@ -166,6 +170,7 @@ func (v *VHost) DeclareQueue(name string, passive, durable, exclusive, autoDelet
 		if existing.Durable != durable || existing.Exclusive != exclusive || existing.AutoDelete != autoDelete || !argsEqual(existing.Args, args) {
 			return nil, errf(CodePreconditionFail, "queue %q already exists with different properties", name)
 		}
+		v.applyQueuePolicy(existing)
 		return existing, nil
 	}
 	if passive {
@@ -181,6 +186,7 @@ func (v *VHost) DeclareQueue(name string, passive, durable, exclusive, autoDelet
 	if err != nil {
 		return nil, err
 	}
+	v.applyQueuePolicy(q)
 	v.mu.Lock()
 	v.queues[name] = q
 	v.mu.Unlock()

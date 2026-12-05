@@ -136,3 +136,35 @@ func TestQueueGetMessages(t *testing.T) {
 		t.Fatalf("requeue did not preserve message: ready=%d", ready)
 	}
 }
+
+func TestPolicyCRUD(t *testing.T) {
+	s, b := setup(t)
+	defer b.Close()
+	ts := httptest.NewServer(s.Handler())
+	defer ts.Close()
+	body := `{"pattern":"^app\\.","apply-to":"queues","priority":1,"definition":{"max-length":3}}`
+	req, _ := http.NewRequest("PUT", ts.URL+"/api/policies/%2F/limit", strings.NewReader(body))
+	req.SetBasicAuth("guest", "guest")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = res.Body.Close()
+	if res.StatusCode != http.StatusCreated {
+		t.Fatalf("put status=%d", res.StatusCode)
+	}
+	_, data := request(t, ts, "GET", "/api/policies")
+	if !strings.Contains(string(data), "limit") || !strings.Contains(string(data), "max-length") {
+		t.Fatalf("policies=%s", data)
+	}
+	req, _ = http.NewRequest("DELETE", ts.URL+"/api/policies/%2F/limit", nil)
+	req.SetBasicAuth("guest", "guest")
+	res, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = res.Body.Close()
+	if res.StatusCode != http.StatusNoContent {
+		t.Fatalf("delete status=%d", res.StatusCode)
+	}
+}

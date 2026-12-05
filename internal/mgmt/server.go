@@ -61,6 +61,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/users/{name}", s.handleUserDelete)
 	mux.HandleFunc("GET /api/permissions", s.handlePermissions)
 	mux.HandleFunc("GET /api/policies", s.handlePolicies)
+	mux.HandleFunc("PUT /api/policies/", s.handlePolicyPath)
+	mux.HandleFunc("DELETE /api/policies/", s.handlePolicyPath)
 	mux.HandleFunc("GET /metrics", s.handleMetrics)
 	mux.HandleFunc("GET /healthz", s.handleHealth)
 	mux.HandleFunc("GET /readyz", s.handleHealth)
@@ -294,10 +296,11 @@ func queueJSON(v *broker.VHost, q *broker.Queue) map[string]any {
 			"priority": c.Priority,
 		})
 	}
+	opts := q.Options()
 	return map[string]any{
 		"name": q.Name, "vhost": v.Name, "node": "bunnymq",
 		"durable": q.Durable, "auto_delete": q.AutoDelete, "exclusive": q.Exclusive,
-		"arguments": nonNilTable(q.Args), "type": q.Opts.QueueType,
+		"arguments": nonNilTable(q.Args), "type": opts.QueueType,
 		"state": "running", "messages": ready + unacked,
 		"messages_ready": ready, "messages_unacknowledged": unacked,
 		"consumers": len(consumers), "consumer_details": details,
@@ -468,12 +471,16 @@ func (s *Server) handleDefinitionsGet(w http.ResponseWriter, r *http.Request) {
 		"exchanges":        []any{},
 		"queues":           []any{},
 		"bindings":         []any{},
+		"policies":         []any{},
 		"users":            []any{},
 		"permissions":      []any{},
 	}
-	var vhosts, exchanges, queues, bindings, users, permissions []any
+	var vhosts, exchanges, queues, bindings, policies, users, permissions []any
 	for _, v := range s.Broker.VHosts() {
 		vhosts = append(vhosts, map[string]any{"name": v.Name})
+		for _, p := range v.Policies() {
+			policies = append(policies, policyJSON(v.Name, p))
+		}
 		for _, e := range v.Exchanges() {
 			exchanges = append(exchanges, map[string]any{
 				"name": e.Name, "vhost": v.Name, "type": e.Type, "durable": e.Durable,
@@ -510,6 +517,7 @@ func (s *Server) handleDefinitionsGet(w http.ResponseWriter, r *http.Request) {
 	def["exchanges"] = exchanges
 	def["queues"] = queues
 	def["bindings"] = bindings
+	def["policies"] = policies
 	def["users"] = users
 	def["permissions"] = permissions
 	writeJSON(w, 200, def)
@@ -549,6 +557,14 @@ func (s *Server) handleDefinitionsPost(w http.ResponseWriter, r *http.Request) {
 			RoutingKey      string      `json:"routing_key"`
 			Arguments       model.Table `json:"arguments"`
 		} `json:"bindings"`
+		Policies []struct {
+			Name       string      `json:"name"`
+			VHost      string      `json:"vhost"`
+			Pattern    string      `json:"pattern"`
+			ApplyTo    string      `json:"apply-to"`
+			Priority   int         `json:"priority"`
+			Definition model.Table `json:"definition"`
+		} `json:"policies"`
 		Users []auth.User `json:"users"`
 	}
 	if err := json.Unmarshal(body, &def); err != nil {
@@ -609,6 +625,16 @@ func (s *Server) handleDefinitionsPost(w http.ResponseWriter, r *http.Request) {
 			err = v.BindQueue(b.Destination, b.Source, b.RoutingKey, b.Arguments)
 		}
 		if err != nil {
+			apiError(w, 409, err.Text)
+			return
+		}
+	}
+	for _, p := range def.Policies {
+		v, ok := s.Broker.VHost(p.VHost)
+		if !ok {
+			continue
+		}
+		if err := v.SetPolicy(broker.Policy{Name: p.Name, Pattern: p.Pattern, ApplyTo: p.ApplyTo, Priority: p.Priority, Definition: p.Definition}); err != nil {
 			apiError(w, 409, err.Text)
 			return
 		}
@@ -684,7 +710,81 @@ func (s *Server) handlePermissions(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePolicies(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, []any{})
+	out := []map[string]any{}
+	for _, v := range s.Broker.VHosts() {
+		for _, p := range v.Policies() {
+			out = append(out, policyJSON(v.Name, p))
+		}
+	}
+	writeJSON(w, 200, out)
+}
+
+func policyJSON(vhost string, p broker.Policy) map[string]any {
+	return map[string]any{
+		"vhost": vhost, "name": p.Name, "pattern": p.Pattern,
+		"apply-to": p.ApplyTo, "priority": p.Priority,
+		"definition": nonNilTable(p.Definition),
+	}
+}
+
+func (s *Server) handlePolicyPath(w http.ResponseWriter, r *http.Request) {
+	parts := strings.Split(strings.TrimPrefix(r.URL.EscapedPath(), "/api/policies/"), "/")
+	for i := range parts {
+		if v, err := url.PathUnescape(parts[i]); err == nil {
+			parts[i] = v
+		}
+	}
+	if len(parts) != 2 {
+		apiError(w, 404, "policy not found")
+		return
+	}
+	if r.Method == http.MethodPut {
+		s.handlePolicyPut(w, r, parts[0], parts[1])
+	} else {
+		s.handlePolicyDelete(w, r, parts[0], parts[1])
+	}
+}
+
+func (s *Server) handlePolicyPut(w http.ResponseWriter, r *http.Request, vhost, name string) {
+	v, ok := s.Broker.VHost(vhost)
+	if !ok {
+		apiError(w, 404, "vhost not found")
+		return
+	}
+	var req struct {
+		Pattern    string      `json:"pattern"`
+		ApplyTo    string      `json:"apply-to"`
+		Priority   int         `json:"priority"`
+		Definition model.Table `json:"definition"`
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		apiError(w, 400, err.Error())
+		return
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		apiError(w, 400, err.Error())
+		return
+	}
+	p := broker.Policy{Name: name, Pattern: req.Pattern, ApplyTo: req.ApplyTo, Priority: req.Priority, Definition: req.Definition}
+	if err := v.SetPolicy(p); err != nil {
+		apiError(w, 409, err.Text)
+		return
+	}
+	w.WriteHeader(http.StatusCreated)
+}
+
+func (s *Server) handlePolicyDelete(w http.ResponseWriter, r *http.Request, vhost, name string) {
+	v, ok := s.Broker.VHost(vhost)
+	if !ok {
+		apiError(w, 404, "vhost not found")
+		return
+	}
+	if err := v.DeletePolicy(name); err != nil {
+		apiError(w, 404, err.Text)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {

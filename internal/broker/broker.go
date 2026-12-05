@@ -234,6 +234,11 @@ func (b *Broker) Import(snap Snapshot) error {
 			}
 		}
 		v, _ := b.VHost(vs.Name)
+		for _, p := range vs.Policies {
+			if err := v.SetPolicy(p); err != nil {
+				return err
+			}
+		}
 		for _, es := range vs.Exchanges {
 			if es.Name == "" {
 				continue
@@ -281,6 +286,7 @@ type Snapshot struct {
 // VHostSnapshot is the persisted metadata for one vhost.
 type VHostSnapshot struct {
 	Name      string             `json:"name"`
+	Policies  []Policy           `json:"policies,omitempty"`
 	Exchanges []ExchangeSnapshot `json:"exchanges"`
 	Queues    []QueueSnapshot    `json:"queues"`
 }
@@ -315,7 +321,7 @@ type QueueSnapshot struct {
 func (b *Broker) snapshot() Snapshot {
 	snap := Snapshot{Version: 1}
 	for _, v := range b.VHosts() {
-		vs := VHostSnapshot{Name: v.Name}
+		vs := VHostSnapshot{Name: v.Name, Policies: v.Policies()}
 		for _, q := range v.Queues() {
 			if q.Exclusive {
 				continue
@@ -357,6 +363,10 @@ func (b *Broker) restore(snap Snapshot) error {
 	maxID := uint64(0)
 	for _, vs := range snap.VHosts {
 		v := newVHost(b, vs.Name)
+		for _, p := range vs.Policies {
+			p := p
+			v.policies[p.Name] = &p
+		}
 		b.vhosts[vs.Name] = v
 		// Exchanges first.
 		for _, es := range vs.Exchanges {
@@ -375,6 +385,7 @@ func (b *Broker) restore(snap Snapshot) error {
 				return err
 			}
 			v.queues[qs.Name] = q
+			v.applyQueuePolicy(q)
 			q.mu.Lock()
 			for _, e := range q.entries[q.head:] {
 				if e.ID > maxID {

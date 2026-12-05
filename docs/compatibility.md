@@ -43,6 +43,9 @@ Implemented:
 - Message and queue TTL, dead-letter exchanges and routing keys, `x-death`,
   max-length/max-length-bytes, max-priority, overflow policies, lazy queues and
   single-active-consumer queue arguments.
+- RabbitMQ-style policies (`pattern`, `apply-to`, `priority`, `definition`)
+  applied to matching queues and exchanges, with dynamic re-application through
+  the management API.
 - Vhosts, users, permissions (configure/write/read regular expressions) and
   loopback-restricted accounts.
 - TLS 1.2/1.3, heartbeats and graceful shutdown.

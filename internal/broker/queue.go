@@ -287,6 +287,23 @@ func (q *Queue) insertLocked(e model.Entry) {
 	q.entries = append(q.entries, e)
 }
 
+// applyPolicyArgs merges policy-provided queue arguments into the effective
+// queue options without changing the declared arguments used for redeclare
+// equivalence checks.
+func (q *Queue) applyPolicyArgs(def model.Table) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	merged := make(model.Table, len(q.Args)+len(def))
+	for k, v := range q.Args {
+		merged[k] = v
+	}
+	for k, v := range def {
+		merged[k] = v
+	}
+	q.Opts = parseQueueOptions(merged)
+	q.cond.Broadcast()
+}
+
 func (q *Queue) readyLenLocked() int { return len(q.entries) - q.head }
 
 func (q *Queue) popLocked() model.Entry {
@@ -679,14 +696,18 @@ func (q *Queue) Closed() bool {
 }
 
 func (q *Queue) deadLetter(e model.Entry, reason string) {
-	if q.Opts.DeadLetterExchange == "" {
+	q.mu.Lock()
+	dlx := q.Opts.DeadLetterExchange
+	dlxKey := q.Opts.DeadLetterKey
+	q.mu.Unlock()
+	if dlx == "" {
 		return
 	}
 	msg := e.Message.Clone()
 	if msg.Properties.Headers == nil {
 		msg.Properties.Headers = model.Table{}
 	}
-	key := q.Opts.DeadLetterKey
+	key := dlxKey
 	if key == "" {
 		key = e.Message.RoutingKey
 	}
@@ -701,16 +722,19 @@ func (q *Queue) deadLetter(e model.Entry, reason string) {
 	}
 	deaths = append([]any{death}, deaths...)
 	msg.Properties.Headers["x-death"] = deaths
-	q.VHost.Publish(q.Opts.DeadLetterExchange, key, msg)
+	q.VHost.Publish(dlx, key, msg)
 }
 
 func (q *Queue) expiryLoop() {
-	if q.Opts.Expires <= 0 {
+	q.mu.Lock()
+	expires := q.Opts.Expires
+	q.mu.Unlock()
+	if expires <= 0 {
 		return
 	}
 	// x-expires deletes a queue that has been unused (no consumers, no gets)
 	// for the configured period. A coarse timer is sufficient and cheap.
-	period := q.Opts.Expires / 2
+	period := expires / 2
 	if period < time.Second {
 		period = time.Second
 	}
@@ -729,6 +753,13 @@ func (q *Queue) expiryLoop() {
 			return
 		}
 	}
+}
+
+// Options returns a copy of the effective queue options.
+func (q *Queue) Options() QueueOptions {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.Opts
 }
 
 // Stats returns a snapshot of queue counters.
