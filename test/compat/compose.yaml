@@ -1,0 +1,49 @@
+services:
+  bunnymq:
+    build:
+      context: ../..
+    image: bunnymq:compat
+    ports:
+      - "5672:5672"
+      - "1883:1883"
+      - "61613:61613"
+      - "15672:15672"
+    healthcheck:
+      test: ["CMD", "/bunnymq", "healthcheck"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    environment:
+      BUNNYMQ_LOG_LEVEL: info
+
+  pika:
+    build: ./pika
+    depends_on:
+      bunnymq:
+        condition: service_healthy
+    environment:
+      AMQP_HOST: bunnymq
+
+  paho:
+    build: ./paho
+    depends_on:
+      bunnymq:
+        condition: service_healthy
+    environment:
+      MQTT_HOST: bunnymq
+
+  stomp:
+    build: ./stomp
+    depends_on:
+      bunnymq:
+        condition: service_healthy
+    environment:
+      STOMP_HOST: bunnymq
+
+  rhea:
+    build: ./rhea
+    depends_on:
+      bunnymq:
+        condition: service_healthy
+    environment:
+      AMQP_HOST: bunnymq
