@@ -35,6 +35,8 @@ jobs:
         run: docker compose -f test/compat/compose.yaml run --rm stomp
       - name: AMQP 1.0 (rhea)
         run: docker compose -f test/compat/compose.yaml run --rm rhea
+      - name: Web-STOMP and Web-MQTT
+        run: docker compose -f test/compat/compose.yaml run --rm web
       - name: Logs
         if: always()
         run: docker compose -f test/compat/compose.yaml logs

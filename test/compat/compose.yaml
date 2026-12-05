@@ -47,3 +47,11 @@ services:
         condition: service_healthy
     environment:
       AMQP_HOST: bunnymq
+
+  web:
+    build: ./web
+    depends_on:
+      bunnymq:
+        condition: service_healthy
+    environment:
+      BUNNYMQ_HOST: bunnymq

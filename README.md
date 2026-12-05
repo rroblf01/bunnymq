@@ -19,7 +19,8 @@ exchange/queue core, so a message published by MQTT can be consumed by AMQP and
 vice versa.
 
 Real-client checks have been run with `amqp091-go`, Python `pika`, Python
-`paho-mqtt`, Python `stomp.py` and Node `rhea`. See
+`paho-mqtt`, Python `stomp.py`, Node `rhea` and WebSocket clients for STOMP and
+MQTT. See
 [`docs/compatibility.md`](docs/compatibility.md) for the supported feature
 matrix, address mappings and known limitations. Clustering, quorum replication,
 federation/shovel and arbitrary RabbitMQ plugins are intentionally outside the
