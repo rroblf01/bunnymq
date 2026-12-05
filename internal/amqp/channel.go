@@ -1,0 +1,1079 @@
+package amqp
+
+import (
+	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
+
+	"github.com/rroblf01/bunnymq/internal/broker"
+	"github.com/rroblf01/bunnymq/internal/model"
+)
+
+type channelDelivery struct {
+	consumer *broker.Consumer
+	entry    model.Entry
+	queue    *broker.Queue
+}
+
+type pendingPublish struct {
+	exchange   string
+	routingKey string
+	mandatory  bool
+	immediate  bool
+	bodySize   uint64
+	props      model.Properties
+	body       []byte
+}
+
+type channel struct {
+	id   uint16
+	conn *amqpConn
+
+	mu         sync.Mutex
+	closed     bool
+	closedFlag atomic.Bool
+	paused     bool
+	pausedFlag atomic.Bool
+	consumers  map[string]*broker.Consumer
+	unacked    map[uint64]*channelDelivery
+	unackedN   atomic.Int64
+	nextTag    uint64
+	consumerN  uint64
+
+	perConsumerPrefetch uint16
+	globalPrefetch      atomic.Uint32
+
+	confirm    bool
+	publishSeq uint64
+	tx         bool
+	txPending  []pendingPublish
+
+	pending *pendingPublish
+}
+
+func newChannel(c *amqpConn, id uint16) *channel {
+	return &channel{
+		id:        id,
+		conn:      c,
+		consumers: make(map[string]*broker.Consumer),
+		unacked:   make(map[uint64]*channelDelivery),
+	}
+}
+
+func (ch *channel) allowed(resource, action string) bool {
+	if resource == "" {
+		resource = "amq.default"
+	}
+	return ch.conn.srv.Broker.Auth().Can(ch.conn.user, ch.conn.vhostName, resource, action)
+}
+
+func (ch *channel) sendMethod(classID, methodID uint16, args []byte) error {
+	return ch.conn.send([][]byte{EncodeFrame(FrameMethod, ch.id, EncodeMethod(classID, methodID, args))})
+}
+
+func (ch *channel) sendContent(prefix []byte, msg *model.Message) error {
+	batch := make([][]byte, 0, 3)
+	batch = append(batch, prefix)
+	header := EncodeFrame(FrameHeader, ch.id, EncodeContentHeader(msg, uint64(len(msg.Body))))
+	batch = append(batch, header)
+	maxBody := int(ch.conn.frameMax) - 8
+	if maxBody <= 0 {
+		maxBody = 131064
+	}
+	for off := 0; off < len(msg.Body); off += maxBody {
+		end := off + maxBody
+		if end > len(msg.Body) {
+			end = len(msg.Body)
+		}
+		batch = append(batch, EncodeFrame(FrameBody, ch.id, msg.Body[off:end]))
+	}
+	return ch.conn.send(batch)
+}
+
+func (ch *channel) fail(code uint16, text string) {
+	ch.mu.Lock()
+	if ch.closed {
+		ch.mu.Unlock()
+		return
+	}
+	ch.closed = true
+	ch.closedFlag.Store(true)
+	ch.mu.Unlock()
+
+	w := NewWriter()
+	w.U16(code)
+	w.ShortStr(text)
+	w.U16(0)
+	w.U16(0)
+	_ = ch.conn.send([][]byte{EncodeFrame(FrameMethod, ch.id, EncodeMethod(ClassChannel, ChannelClose, w.Bytes()))})
+	ch.cleanup()
+	ch.conn.removeChannel(ch.id)
+}
+
+func (ch *channel) cleanup() {
+	ch.mu.Lock()
+	if ch.closed && len(ch.unacked) == 0 && len(ch.consumers) == 0 {
+		ch.mu.Unlock()
+		return
+	}
+	ch.closed = true
+	ch.closedFlag.Store(true)
+	unacked := ch.unacked
+	consumers := ch.consumers
+	ch.unacked = make(map[uint64]*channelDelivery)
+	ch.consumers = make(map[string]*broker.Consumer)
+	ch.unackedN.Store(0)
+	ch.mu.Unlock()
+
+	for tag, d := range unacked {
+		if d.queue != nil {
+			d.queue.Requeue(d.consumer, tag)
+		}
+	}
+	for _, c := range consumers {
+		if c.Queue != nil {
+			c.Queue.RemoveConsumer(c)
+		}
+	}
+}
+
+func (ch *channel) CanDeliver(c *broker.Consumer) bool {
+	if ch.closedFlag.Load() || ch.pausedFlag.Load() {
+		return false
+	}
+	gp := ch.globalPrefetch.Load()
+	if gp > 0 && ch.unackedN.Load() >= int64(gp) {
+		return false
+	}
+	return true
+}
+
+func (ch *channel) Deliver(c *broker.Consumer, e model.Entry) error {
+	ch.mu.Lock()
+	if ch.closed {
+		ch.mu.Unlock()
+		return errors.New("amqp: channel closed")
+	}
+	tag := ch.nextTag
+	ch.nextTag++
+	if !c.NoAck {
+		ch.unacked[tag] = &channelDelivery{consumer: c, entry: e, queue: c.Queue}
+		ch.unackedN.Add(1)
+	}
+	ch.mu.Unlock()
+
+	w := NewWriter()
+	w.ShortStr(c.Tag)
+	w.U64(tag)
+	if e.Redelivered {
+		w.U8(1)
+	} else {
+		w.U8(0)
+	}
+	w.ShortStr(e.Message.Exchange)
+	w.ShortStr(e.Message.RoutingKey)
+	prefix := EncodeFrame(FrameMethod, ch.id, EncodeMethod(ClassBasic, BasicDeliver, w.Bytes()))
+	if err := ch.sendContent(prefix, e.Message); err != nil {
+		ch.mu.Lock()
+		if _, ok := ch.unacked[tag]; ok {
+			delete(ch.unacked, tag)
+			ch.unackedN.Add(-1)
+		}
+		ch.mu.Unlock()
+		return err
+	}
+	ch.conn.srv.Broker.Stats().Delivered.Add(1)
+	return nil
+}
+
+// ConsumerCancelled is called by a queue when it is deleted or becomes
+// unavailable; it sends basic.cancel to the client.
+func (ch *channel) ConsumerCancelled(c *broker.Consumer, tag string) {
+	ch.mu.Lock()
+	delete(ch.consumers, tag)
+	ch.mu.Unlock()
+	w := NewWriter()
+	w.ShortStr(tag)
+	w.U8(0)
+	_ = ch.sendMethod(ClassBasic, BasicCancel, w.Bytes())
+}
+
+func (ch *channel) handleFrame(f *Frame) bool {
+	ch.mu.Lock()
+	closed := ch.closed
+	ch.mu.Unlock()
+	if closed {
+		return true
+	}
+	switch f.Type {
+	case FrameMethod:
+		classID, methodID, r, err := DecodeMethod(f.Payload)
+		if err != nil {
+			ch.fail(ReplySyntaxError, err.Error())
+			return false
+		}
+		return ch.handleMethod(classID, methodID, r)
+	case FrameHeader:
+		return ch.handleHeader(f.Payload)
+	case FrameBody:
+		return ch.handleBody(f.Payload)
+	default:
+		ch.fail(ReplyFrameError, "unexpected frame type")
+		return false
+	}
+}
+
+func (ch *channel) handleMethod(classID, methodID uint16, r *Reader) bool {
+	if classID == ClassConnection {
+		ch.fail(ReplyCommandInvalid, "connection method on a channel")
+		return false
+	}
+	switch classID {
+	case ClassChannel:
+		switch methodID {
+		case ChannelFlow:
+			active := r.U8()&1 != 0
+			ch.mu.Lock()
+			ch.paused = !active
+			ch.pausedFlag.Store(!active)
+			consumers := make([]*broker.Consumer, 0, len(ch.consumers))
+			for _, c := range ch.consumers {
+				consumers = append(consumers, c)
+			}
+			ch.mu.Unlock()
+			if active {
+				for _, c := range consumers {
+					c.Queue.Notify()
+				}
+			}
+			w := NewWriter()
+			if active {
+				w.U8(1)
+			} else {
+				w.U8(0)
+			}
+			_ = ch.sendMethod(ClassChannel, ChannelFlowOk, w.Bytes())
+			return true
+		case ChannelClose:
+			_ = r.U16()
+			_ = r.ShortStr()
+			_ = r.U16()
+			_ = r.U16()
+			w := NewWriter()
+			_ = ch.sendMethod(ClassChannel, ChannelCloseOk, w.Bytes())
+			ch.cleanup()
+			ch.conn.removeChannel(ch.id)
+			return false
+		case ChannelCloseOk:
+			ch.cleanup()
+			ch.conn.removeChannel(ch.id)
+			return false
+		default:
+			ch.fail(ReplyCommandInvalid, "unknown channel method")
+			return false
+		}
+	case ClassExchange:
+		return ch.handleExchange(methodID, r)
+	case ClassQueue:
+		return ch.handleQueue(methodID, r)
+	case ClassBasic:
+		return ch.handleBasic(methodID, r)
+	case ClassConfirm:
+		return ch.handleConfirm(methodID, r)
+	case ClassTx:
+		return ch.handleTx(methodID, r)
+	case ClassAccess:
+		if methodID == AccessRequest {
+			_ = r.ShortStr()
+			w := NewWriter()
+			w.U16(1)
+			_ = ch.sendMethod(ClassAccess, AccessRequestOk, w.Bytes())
+			return true
+		}
+	}
+	ch.fail(ReplyCommandInvalid, "unknown method")
+	return false
+}
+
+func (ch *channel) handleExchange(methodID uint16, r *Reader) bool {
+	v := ch.conn.vhost
+	switch methodID {
+	case ExchangeDeclare:
+		_ = r.U16()
+		name := r.ShortStr()
+		typ := r.ShortStr()
+		bits := r.U8()
+		passive := bits&1 != 0
+		durable := bits&2 != 0
+		autoDelete := bits&4 != 0
+		internal := bits&8 != 0
+		noWait := bits&16 != 0
+		args := r.Table()
+		if r.Err() != nil {
+			ch.fail(ReplySyntaxError, r.Err().Error())
+			return false
+		}
+		if !ch.allowed(name, "configure") {
+			ch.fail(ReplyAccessRefused, "access refused to exchange "+name)
+			return false
+		}
+		_, err := v.DeclareExchange(name, typ, passive, durable, autoDelete, internal, args)
+		if err != nil {
+			ch.fail(err.Code, err.Text)
+			return false
+		}
+		if !noWait {
+			w := NewWriter()
+			if e := ch.sendMethod(ClassExchange, ExchangeDeclareOk, w.Bytes()); e != nil {
+				return false
+			}
+		}
+		return true
+	case ExchangeDelete:
+		_ = r.U16()
+		name := r.ShortStr()
+		bits := r.U8()
+		ifUnused := bits&1 != 0
+		noWait := bits&2 != 0
+		if r.Err() != nil {
+			ch.fail(ReplySyntaxError, r.Err().Error())
+			return false
+		}
+		if !ch.allowed(name, "configure") {
+			ch.fail(ReplyAccessRefused, "access refused to exchange "+name)
+			return false
+		}
+		if err := v.DeleteExchange(name, ifUnused); err != nil {
+			ch.fail(err.Code, err.Text)
+			return false
+		}
+		if !noWait {
+			_ = ch.sendMethod(ClassExchange, ExchangeDeleteOk, nil)
+		}
+		return true
+	case ExchangeBind:
+		_ = r.U16()
+		destination := r.ShortStr()
+		source := r.ShortStr()
+		key := r.ShortStr()
+		noWait := r.U8()&1 != 0
+		args := r.Table()
+		if r.Err() != nil {
+			ch.fail(ReplySyntaxError, r.Err().Error())
+			return false
+		}
+		if !ch.allowed(destination, "configure") || !ch.allowed(source, "read") {
+			ch.fail(ReplyAccessRefused, "access refused to exchange binding")
+			return false
+		}
+		if err := v.BindExchange(destination, source, key, args); err != nil {
+			ch.fail(err.Code, err.Text)
+			return false
+		}
+		if !noWait {
+			_ = ch.sendMethod(ClassExchange, ExchangeBindOk, nil)
+		}
+		return true
+	case ExchangeUnbind:
+		_ = r.U16()
+		destination := r.ShortStr()
+		source := r.ShortStr()
+		key := r.ShortStr()
+		noWait := r.U8()&1 != 0
+		args := r.Table()
+		if r.Err() != nil {
+			ch.fail(ReplySyntaxError, r.Err().Error())
+			return false
+		}
+		if !ch.allowed(destination, "configure") || !ch.allowed(source, "read") {
+			ch.fail(ReplyAccessRefused, "access refused to exchange binding")
+			return false
+		}
+		if err := v.UnbindExchange(destination, source, key, args); err != nil {
+			ch.fail(err.Code, err.Text)
+			return false
+		}
+		if !noWait {
+			_ = ch.sendMethod(ClassExchange, ExchangeUnbindOk, nil)
+		}
+		return true
+	}
+	ch.fail(ReplyCommandInvalid, "unknown exchange method")
+	return false
+}
+
+func (ch *channel) handleQueue(methodID uint16, r *Reader) bool {
+	v := ch.conn.vhost
+	switch methodID {
+	case QueueDeclare:
+		_ = r.U16()
+		name := r.ShortStr()
+		bits := r.U8()
+		passive := bits&1 != 0
+		durable := bits&2 != 0
+		exclusive := bits&4 != 0
+		autoDelete := bits&8 != 0
+		noWait := bits&16 != 0
+		args := r.Table()
+		if r.Err() != nil {
+			ch.fail(ReplySyntaxError, r.Err().Error())
+			return false
+		}
+		resource := name
+		if resource == "" {
+			resource = "amq.gen"
+		}
+		if !ch.allowed(resource, "configure") {
+			ch.fail(ReplyAccessRefused, "access refused to queue "+resource)
+			return false
+		}
+		q, err := v.DeclareQueue(name, passive, durable, exclusive, autoDelete, args, ch.conn.baseCtx)
+		if err != nil {
+			ch.fail(err.Code, err.Text)
+			return false
+		}
+		if !noWait {
+			ready, _ := q.Depth()
+			consumers := len(q.Consumers())
+			w := NewWriter()
+			w.ShortStr(q.Name)
+			w.U32(uint32(ready))
+			w.U32(uint32(consumers))
+			if e := ch.sendMethod(ClassQueue, QueueDeclareOk, w.Bytes()); e != nil {
+				return false
+			}
+		}
+		return true
+	case QueueBind:
+		_ = r.U16()
+		queue := r.ShortStr()
+		exchange := r.ShortStr()
+		key := r.ShortStr()
+		noWait := r.U8()&1 != 0
+		args := r.Table()
+		if r.Err() != nil {
+			ch.fail(ReplySyntaxError, r.Err().Error())
+			return false
+		}
+		if !ch.allowed(queue, "configure") || !ch.allowed(exchange, "read") {
+			ch.fail(ReplyAccessRefused, "access refused to queue binding")
+			return false
+		}
+		if err := v.BindQueue(queue, exchange, key, args); err != nil {
+			ch.fail(err.Code, err.Text)
+			return false
+		}
+		if !noWait {
+			_ = ch.sendMethod(ClassQueue, QueueBindOk, nil)
+		}
+		return true
+	case QueueUnbind:
+		_ = r.U16()
+		queue := r.ShortStr()
+		exchange := r.ShortStr()
+		key := r.ShortStr()
+		args := r.Table()
+		if r.Err() != nil {
+			ch.fail(ReplySyntaxError, r.Err().Error())
+			return false
+		}
+		if !ch.allowed(queue, "configure") || !ch.allowed(exchange, "read") {
+			ch.fail(ReplyAccessRefused, "access refused to queue binding")
+			return false
+		}
+		if err := v.UnbindQueue(queue, exchange, key, args); err != nil {
+			ch.fail(err.Code, err.Text)
+			return false
+		}
+		_ = ch.sendMethod(ClassQueue, QueueUnbindOk, nil)
+		return true
+	case QueuePurge:
+		_ = r.U16()
+		queue := r.ShortStr()
+		noWait := r.U8()&1 != 0
+		if r.Err() != nil {
+			ch.fail(ReplySyntaxError, r.Err().Error())
+			return false
+		}
+		if !ch.allowed(queue, "configure") {
+			ch.fail(ReplyAccessRefused, "access refused to queue "+queue)
+			return false
+		}
+		n, err := v.PurgeQueue(queue)
+		if err != nil {
+			ch.fail(err.Code, err.Text)
+			return false
+		}
+		if !noWait {
+			w := NewWriter()
+			w.U32(uint32(n))
+			_ = ch.sendMethod(ClassQueue, QueuePurgeOk, w.Bytes())
+		}
+		return true
+	case QueueDelete:
+		_ = r.U16()
+		queue := r.ShortStr()
+		bits := r.U8()
+		ifUnused := bits&1 != 0
+		ifEmpty := bits&2 != 0
+		noWait := bits&4 != 0
+		if r.Err() != nil {
+			ch.fail(ReplySyntaxError, r.Err().Error())
+			return false
+		}
+		if !ch.allowed(queue, "configure") {
+			ch.fail(ReplyAccessRefused, "access refused to queue "+queue)
+			return false
+		}
+		var count int
+		if q, ok := v.Queue(queue); ok {
+			count, _ = q.Depth()
+		}
+		if err := v.DeleteQueue(queue, ifUnused, ifEmpty); err != nil {
+			ch.fail(err.Code, err.Text)
+			return false
+		}
+		if !noWait {
+			w := NewWriter()
+			w.U32(uint32(count))
+			_ = ch.sendMethod(ClassQueue, QueueDeleteOk, w.Bytes())
+		}
+		return true
+	}
+	ch.fail(ReplyCommandInvalid, "unknown queue method")
+	return false
+}
+
+func (ch *channel) handleBasic(methodID uint16, r *Reader) bool {
+	switch methodID {
+	case BasicQos:
+		prefetchSize := r.U32()
+		prefetchCount := r.U16()
+		global := r.U8()&1 != 0
+		if r.Err() != nil {
+			ch.fail(ReplySyntaxError, r.Err().Error())
+			return false
+		}
+		if prefetchSize != 0 {
+			ch.fail(ReplyNotImplemented, "prefetch-size is not supported")
+			return false
+		}
+		ch.mu.Lock()
+		if global {
+			ch.globalPrefetch.Store(uint32(prefetchCount))
+		} else {
+			ch.perConsumerPrefetch = prefetchCount
+			for _, c := range ch.consumers {
+				c.Prefetch = int(prefetchCount)
+			}
+		}
+		consumers := make([]*broker.Consumer, 0, len(ch.consumers))
+		for _, c := range ch.consumers {
+			consumers = append(consumers, c)
+		}
+		ch.mu.Unlock()
+		for _, c := range consumers {
+			c.Queue.Notify()
+		}
+		_ = ch.sendMethod(ClassBasic, BasicQosOk, nil)
+		return true
+
+	case BasicConsume:
+		_ = r.U16()
+		queueName := r.ShortStr()
+		tag := r.ShortStr()
+		bits := r.U8()
+		noAck := bits&2 != 0
+		exclusive := bits&4 != 0
+		noWait := bits&8 != 0
+		args := r.Table()
+		if r.Err() != nil {
+			ch.fail(ReplySyntaxError, r.Err().Error())
+			return false
+		}
+		if !ch.allowed(queueName, "read") {
+			ch.fail(ReplyAccessRefused, "access refused to queue "+queueName)
+			return false
+		}
+		q, ok := ch.conn.vhost.Queue(queueName)
+		if !ok {
+			ch.fail(ReplyNotFound, "queue "+queueName+" not found")
+			return false
+		}
+		if tag == "" {
+			ch.mu.Lock()
+			ch.consumerN++
+			tag = fmt.Sprintf("ctag-%s-%d-%d", ch.conn.baseCtx, ch.id, ch.consumerN)
+			ch.mu.Unlock()
+		}
+		ch.mu.Lock()
+		if _, exists := ch.consumers[tag]; exists {
+			ch.mu.Unlock()
+			ch.fail(ReplyPreconditionFail, "consumer tag already in use")
+			return false
+		}
+		ch.mu.Unlock()
+		c := &broker.Consumer{
+			Tag: tag, Queue: q, NoAck: noAck, Exclusive: exclusive,
+			Priority: int(argInt(args["x-priority"])), Prefetch: int(ch.perConsumerPrefetch), Sink: ch,
+		}
+		ch.mu.Lock()
+		ch.consumers[tag] = c
+		ch.mu.Unlock()
+		if err := q.AddConsumer(c); err != nil {
+			ch.mu.Lock()
+			delete(ch.consumers, tag)
+			ch.mu.Unlock()
+			ch.fail(err.Code, err.Text)
+			return false
+		}
+		if !noWait {
+			w := NewWriter()
+			w.ShortStr(tag)
+			if err := ch.sendMethod(ClassBasic, BasicConsumeOk, w.Bytes()); err != nil {
+				return false
+			}
+		}
+		c.Ready.Store(true)
+		q.Notify()
+		return true
+
+	case BasicCancel:
+		tag := r.ShortStr()
+		noWait := r.U8()&1 != 0
+		if r.Err() != nil {
+			ch.fail(ReplySyntaxError, r.Err().Error())
+			return false
+		}
+		ch.mu.Lock()
+		c, ok := ch.consumers[tag]
+		if ok {
+			delete(ch.consumers, tag)
+		}
+		ch.mu.Unlock()
+		if !ok {
+			ch.fail(ReplyNotFound, "consumer tag not found")
+			return false
+		}
+		ch.requeueConsumer(c)
+		c.Queue.RemoveConsumer(c)
+		if !noWait {
+			w := NewWriter()
+			w.ShortStr(tag)
+			_ = ch.sendMethod(ClassBasic, BasicCancelOk, w.Bytes())
+		}
+		return true
+
+	case BasicPublish:
+		_ = r.U16()
+		exchange := r.ShortStr()
+		key := r.ShortStr()
+		bits := r.U8()
+		mandatory := bits&1 != 0
+		immediate := bits&2 != 0
+		if r.Err() != nil {
+			ch.fail(ReplySyntaxError, r.Err().Error())
+			return false
+		}
+		if immediate {
+			ch.fail(ReplyNotImplemented, "immediate delivery is not supported")
+			return false
+		}
+		ch.mu.Lock()
+		if ch.pending != nil {
+			ch.mu.Unlock()
+			ch.fail(ReplyUnexpectedFrame, "publish already in progress")
+			return false
+		}
+		ch.pending = &pendingPublish{exchange: exchange, routingKey: key, mandatory: mandatory, immediate: immediate}
+		ch.mu.Unlock()
+		return true
+
+	case BasicGet:
+		_ = r.U16()
+		queueName := r.ShortStr()
+		noAck := r.U8()&1 != 0
+		if r.Err() != nil {
+			ch.fail(ReplySyntaxError, r.Err().Error())
+			return false
+		}
+		if !ch.allowed(queueName, "read") {
+			ch.fail(ReplyAccessRefused, "access refused to queue "+queueName)
+			return false
+		}
+		q, ok := ch.conn.vhost.Queue(queueName)
+		if !ok {
+			ch.fail(ReplyNotFound, "queue "+queueName+" not found")
+			return false
+		}
+		e, remaining, ok := q.Get(noAck)
+		if !ok {
+			w := NewWriter()
+			w.ShortStr("")
+			_ = ch.sendMethod(ClassBasic, BasicGetEmpty, w.Bytes())
+			return true
+		}
+		var tag uint64
+		if !noAck {
+			ch.mu.Lock()
+			tag = ch.nextTag
+			ch.nextTag++
+			ch.unacked[tag] = &channelDelivery{entry: e, queue: q}
+			ch.unackedN.Add(1)
+			ch.mu.Unlock()
+		}
+		w := NewWriter()
+		w.U64(tag)
+		if e.Redelivered {
+			w.U8(1)
+		} else {
+			w.U8(0)
+		}
+		w.ShortStr(e.Message.Exchange)
+		w.ShortStr(e.Message.RoutingKey)
+		w.U32(uint32(remaining))
+		prefix := EncodeFrame(FrameMethod, ch.id, EncodeMethod(ClassBasic, BasicGetOk, w.Bytes()))
+		_ = ch.sendContent(prefix, e.Message)
+		ch.conn.srv.Broker.Stats().Delivered.Add(1)
+		return true
+
+	case BasicAck:
+		tag := r.U64()
+		multiple := r.U8()&1 != 0
+		if r.Err() != nil {
+			ch.fail(ReplySyntaxError, r.Err().Error())
+			return false
+		}
+		if !ch.settle(tag, multiple, false, false) {
+			ch.fail(ReplyPreconditionFail, fmt.Sprintf("unknown delivery tag %d", tag))
+			return false
+		}
+		return true
+
+	case BasicReject:
+		tag := r.U64()
+		requeue := r.U8()&1 != 0
+		if r.Err() != nil {
+			ch.fail(ReplySyntaxError, r.Err().Error())
+			return false
+		}
+		if !ch.settle(tag, false, requeue, true) {
+			ch.fail(ReplyPreconditionFail, fmt.Sprintf("unknown delivery tag %d", tag))
+			return false
+		}
+		return true
+
+	case BasicNack:
+		tag := r.U64()
+		bits := r.U8()
+		multiple := bits&1 != 0
+		requeue := bits&2 != 0
+		if r.Err() != nil {
+			ch.fail(ReplySyntaxError, r.Err().Error())
+			return false
+		}
+		if !ch.settle(tag, multiple, requeue, true) {
+			ch.fail(ReplyPreconditionFail, fmt.Sprintf("unknown delivery tag %d", tag))
+			return false
+		}
+		return true
+
+	case BasicRecover, BasicRecoverAsync:
+		_ = r.U8()
+		ch.requeueAll()
+		if methodID == BasicRecover {
+			_ = ch.sendMethod(ClassBasic, BasicRecoverOk, nil)
+		}
+		return true
+	}
+	ch.fail(ReplyCommandInvalid, "unknown basic method")
+	return false
+}
+
+func (ch *channel) handleConfirm(methodID uint16, r *Reader) bool {
+	if methodID != ConfirmSelect {
+		ch.fail(ReplyCommandInvalid, "unknown confirm method")
+		return false
+	}
+	noWait := r.U8()&1 != 0
+	ch.mu.Lock()
+	if ch.tx {
+		ch.mu.Unlock()
+		ch.fail(ReplyPreconditionFail, "cannot use publisher confirms with transactions")
+		return false
+	}
+	ch.confirm = true
+	ch.mu.Unlock()
+	if !noWait {
+		_ = ch.sendMethod(ClassConfirm, ConfirmSelectOk, nil)
+	}
+	return true
+}
+
+func (ch *channel) handleTx(methodID uint16, r *Reader) bool {
+	switch methodID {
+	case TxSelect:
+		ch.mu.Lock()
+		if ch.confirm {
+			ch.mu.Unlock()
+			ch.fail(ReplyPreconditionFail, "cannot use transactions with publisher confirms")
+			return false
+		}
+		ch.tx = true
+		ch.mu.Unlock()
+		_ = ch.sendMethod(ClassTx, TxSelectOk, nil)
+		return true
+	case TxCommit:
+		ch.mu.Lock()
+		if !ch.tx {
+			ch.mu.Unlock()
+			ch.fail(ReplyPreconditionFail, "channel is not transactional")
+			return false
+		}
+		batch := ch.txPending
+		ch.txPending = nil
+		ch.mu.Unlock()
+		for i := range batch {
+			if !ch.routePublish(&batch[i]) {
+				return false
+			}
+		}
+		_ = ch.sendMethod(ClassTx, TxCommitOk, nil)
+		return true
+	case TxRollback:
+		ch.mu.Lock()
+		if !ch.tx {
+			ch.mu.Unlock()
+			ch.fail(ReplyPreconditionFail, "channel is not transactional")
+			return false
+		}
+		ch.txPending = nil
+		ch.mu.Unlock()
+		_ = ch.sendMethod(ClassTx, TxRollbackOk, nil)
+		return true
+	}
+	ch.fail(ReplyCommandInvalid, "unknown tx method")
+	return false
+}
+
+func (ch *channel) handleHeader(payload []byte) bool {
+	ch.mu.Lock()
+	p := ch.pending
+	ch.mu.Unlock()
+	if p == nil {
+		ch.fail(ReplyUnexpectedFrame, "content header without publish")
+		return false
+	}
+	bodySize, props, err := DecodeContentHeader(payload)
+	if err != nil {
+		ch.fail(ReplySyntaxError, err.Error())
+		return false
+	}
+	if int64(bodySize) > ch.conn.srv.Config.MaxMessageSize {
+		ch.mu.Lock()
+		ch.pending = nil
+		ch.mu.Unlock()
+		ch.fail(ReplyContentTooLarge, "message too large")
+		return false
+	}
+	ch.mu.Lock()
+	p.bodySize = bodySize
+	p.props = props
+	p.body = make([]byte, 0, int(bodySize))
+	ch.mu.Unlock()
+	if bodySize == 0 {
+		return ch.finishPublish()
+	}
+	return true
+}
+
+func (ch *channel) handleBody(payload []byte) bool {
+	ch.mu.Lock()
+	p := ch.pending
+	ch.mu.Unlock()
+	if p == nil {
+		ch.fail(ReplyUnexpectedFrame, "content body without publish")
+		return false
+	}
+	ch.mu.Lock()
+	if uint64(len(p.body)+len(payload)) > p.bodySize {
+		ch.pending = nil
+		ch.mu.Unlock()
+		ch.fail(ReplyUnexpectedFrame, "content body exceeds announced size")
+		return false
+	}
+	p.body = append(p.body, payload...)
+	done := uint64(len(p.body)) == p.bodySize
+	ch.mu.Unlock()
+	if done {
+		return ch.finishPublish()
+	}
+	return true
+}
+
+func (ch *channel) finishPublish() bool {
+	ch.mu.Lock()
+	p := ch.pending
+	ch.pending = nil
+	if p == nil {
+		ch.mu.Unlock()
+		return true
+	}
+	if ch.tx {
+		copyP := *p
+		copyP.body = append([]byte(nil), p.body...)
+		ch.txPending = append(ch.txPending, copyP)
+		ch.mu.Unlock()
+		return true
+	}
+	ch.mu.Unlock()
+	return ch.routePublish(p)
+}
+
+func (ch *channel) routePublish(p *pendingPublish) bool {
+	exchangeName := p.exchange
+	if exchangeName == "" {
+		exchangeName = p.routingKey
+	}
+	if !ch.allowed(exchangeName, "write") {
+		ch.fail(ReplyAccessRefused, "access refused to publish to "+exchangeName)
+		return false
+	}
+	ch.mu.Lock()
+	confirm := ch.confirm
+	ch.publishSeq++
+	seq := ch.publishSeq
+	ch.mu.Unlock()
+
+	msg := &model.Message{Exchange: p.exchange, RoutingKey: p.routingKey, Properties: p.props, Body: p.body}
+	routed, err := ch.conn.vhost.Publish(p.exchange, p.routingKey, msg)
+	if err != nil {
+		if confirm {
+			w := NewWriter()
+			w.U64(seq)
+			w.U8(0)
+			w.U8(0)
+			_ = ch.sendMethod(ClassBasic, BasicNack, w.Bytes())
+		}
+		ch.fail(err.Code, err.Text)
+		return false
+	}
+	ch.conn.srv.Broker.Stats().Published.Add(1)
+	if routed == 0 && p.mandatory {
+		w := NewWriter()
+		w.U16(ReplyNoRoute)
+		w.ShortStr("NO_ROUTE")
+		w.ShortStr(p.exchange)
+		w.ShortStr(p.routingKey)
+		prefix := EncodeFrame(FrameMethod, ch.id, EncodeMethod(ClassBasic, BasicReturn, w.Bytes()))
+		if e := ch.sendContent(prefix, msg); e != nil {
+			return false
+		}
+	}
+	if confirm {
+		w := NewWriter()
+		w.U64(seq)
+		w.U8(0)
+		_ = ch.sendMethod(ClassBasic, BasicAck, w.Bytes())
+	}
+	return true
+}
+
+func (ch *channel) settle(tag uint64, multiple, requeue, reject bool) bool {
+	ch.mu.Lock()
+	var tags []uint64
+	if multiple {
+		for t := range ch.unacked {
+			if tag == 0 || t <= tag {
+				tags = append(tags, t)
+			}
+		}
+	} else if _, ok := ch.unacked[tag]; ok {
+		tags = append(tags, tag)
+	}
+	if len(tags) == 0 {
+		ch.mu.Unlock()
+		return false
+	}
+	deliveries := make([]*channelDelivery, 0, len(tags))
+	for _, t := range tags {
+		deliveries = append(deliveries, ch.unacked[t])
+		delete(ch.unacked, t)
+	}
+	ch.unackedN.Add(-int64(len(tags)))
+	ch.mu.Unlock()
+	for _, d := range deliveries {
+		if reject {
+			d.queue.Reject(d.consumer, d.entry.ID, requeue)
+		} else {
+			d.queue.Ack(d.consumer, d.entry.ID)
+			ch.conn.srv.Broker.Stats().Acked.Add(1)
+		}
+	}
+	return true
+}
+
+func (ch *channel) requeueConsumer(c *broker.Consumer) {
+	ch.mu.Lock()
+	var tags []uint64
+	for t, d := range ch.unacked {
+		if d.consumer == c {
+			tags = append(tags, t)
+		}
+	}
+	deliveries := make([]*channelDelivery, 0, len(tags))
+	for _, t := range tags {
+		deliveries = append(deliveries, ch.unacked[t])
+		delete(ch.unacked, t)
+	}
+	ch.unackedN.Add(-int64(len(tags)))
+	ch.mu.Unlock()
+	for _, d := range deliveries {
+		d.queue.Requeue(d.consumer, d.entry.ID)
+	}
+}
+
+func (ch *channel) requeueAll() {
+	ch.mu.Lock()
+	deliveries := make([]*channelDelivery, 0, len(ch.unacked))
+	for t, d := range ch.unacked {
+		deliveries = append(deliveries, d)
+		delete(ch.unacked, t)
+	}
+	ch.unackedN.Store(0)
+	ch.mu.Unlock()
+	for _, d := range deliveries {
+		d.queue.Requeue(d.consumer, d.entry.ID)
+	}
+}
+
+func argInt(v any) int64 {
+	switch x := v.(type) {
+	case int:
+		return int64(x)
+	case int8:
+		return int64(x)
+	case int16:
+		return int64(x)
+	case int32:
+		return int64(x)
+	case int64:
+		return x
+	case uint:
+		return int64(x)
+	case uint8:
+		return int64(x)
+	case uint16:
+		return int64(x)
+	case uint32:
+		return int64(x)
+	case uint64:
+		return int64(x)
+	case float32:
+		return int64(x)
+	case float64:
+		return int64(x)
+	}
+	return 0
+}

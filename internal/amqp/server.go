@@ -1,0 +1,562 @@
+package amqp
+
+import (
+	"bufio"
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/rroblf01/bunnymq/internal/broker"
+	"github.com/rroblf01/bunnymq/internal/model"
+)
+
+// ServerConfig controls AMQP 0-9-1 connection negotiation.
+type ServerConfig struct {
+	FrameMax       uint32
+	ChannelMax     uint16
+	Heartbeat      uint16
+	MaxMessageSize int64
+	Version        string
+	NodeName       string
+}
+
+func (c *ServerConfig) defaults() {
+	if c.FrameMax == 0 {
+		c.FrameMax = 131072
+	}
+	if c.FrameMax < 4096 {
+		c.FrameMax = 4096
+	}
+	if c.ChannelMax == 0 {
+		c.ChannelMax = 2047
+	}
+	if c.Heartbeat == 0 {
+		c.Heartbeat = 60
+	}
+	if c.MaxMessageSize == 0 {
+		c.MaxMessageSize = 128 << 20
+	}
+	if c.Version == "" {
+		c.Version = "dev"
+	}
+}
+
+// Server accepts AMQP 0-9-1 connections.
+type Server struct {
+	Broker *broker.Broker
+	Config ServerConfig
+}
+
+// Serve performs the AMQP 0-9-1 handshake and serves the connection until it
+// closes. The protocol header is read from br.
+func (s *Server) Serve(nc net.Conn, br *bufio.Reader) {
+	cfg := s.Config
+	cfg.defaults()
+	s.Config = cfg
+	c := &amqpConn{
+		srv:        s,
+		nc:         nc,
+		br:         br,
+		bw:         bufio.NewWriterSize(nc, 32<<10),
+		frameMax:   cfg.FrameMax,
+		channelMax: cfg.ChannelMax,
+		heartbeat:  cfg.Heartbeat,
+		channels:   make(map[uint16]*channel),
+		done:       make(chan struct{}),
+	}
+	_ = nc.SetDeadline(time.Now().Add(10 * time.Second))
+
+	header := make([]byte, 8)
+	if _, err := io.ReadFull(br, header); err != nil {
+		nc.Close()
+		return
+	}
+	if string(header) != ProtocolHeader {
+		nc.Close()
+		return
+	}
+	if err := c.handshake(); err != nil {
+		c.handshakeFailure(err)
+		return
+	}
+	_ = nc.SetDeadline(time.Time{})
+	c.out = make(chan [][]byte, 128)
+	c.id = s.Broker.RegisterConnection(broker.ConnectionInfo{
+		Protocol: "AMQP 0-9-1",
+		Remote:   nc.RemoteAddr().String(),
+		User:     c.user,
+		VHost:    c.vhostName,
+		State:    "running",
+	})
+	c.baseCtx = fmt.Sprintf("%d", c.id)
+	go c.writer()
+	go c.heartbeatLoop()
+	c.readLoop()
+}
+
+type amqpConn struct {
+	srv *Server
+	nc  net.Conn
+	br  *bufio.Reader
+	bw  *bufio.Writer
+
+	writeMu sync.Mutex
+
+	frameMax   uint32
+	channelMax uint16
+	heartbeat  uint16
+
+	user      string
+	vhostName string
+	vhost     *broker.VHost
+	baseCtx   string
+
+	channels map[uint16]*channel
+	chMu     sync.Mutex
+
+	out  chan [][]byte
+	done chan struct{}
+	once sync.Once
+
+	id       uint64
+	lastRead atomic.Int64
+}
+
+func (c *amqpConn) handshake() error {
+	if err := c.sendStart(); err != nil {
+		return err
+	}
+	f, err := ReadFrame(c.br, 128<<20)
+	if err != nil {
+		return err
+	}
+	if f.Type != FrameMethod || f.Channel != 0 {
+		return errors.New("amqp: expected connection.start-ok")
+	}
+	classID, methodID, r, err := DecodeMethod(f.Payload)
+	if err != nil {
+		return err
+	}
+	if classID != ClassConnection || methodID != ConnectionStartOk {
+		return fmt.Errorf("amqp: unexpected method %d.%d", classID, methodID)
+	}
+	_ = r.Table() // client properties
+	mechanism := r.ShortStr()
+	response := r.LongStr()
+	_ = r.ShortStr() // locale
+	if r.Err() != nil {
+		return r.Err()
+	}
+	username, password, err := parseSASL(mechanism, response)
+	if err != nil {
+		return err
+	}
+	if !c.srv.Broker.Auth().Authenticate(username, password, c.nc.RemoteAddr()) {
+		return &authError{text: "ACCESS_REFUSED - Login was refused using authentication mechanism " + mechanism}
+	}
+	c.user = username
+
+	if err := c.sendTune(); err != nil {
+		return err
+	}
+	f, err = ReadFrame(c.br, 128<<20)
+	if err != nil {
+		return err
+	}
+	if f.Type != FrameMethod {
+		return errors.New("amqp: expected connection.tune-ok")
+	}
+	classID, methodID, r, err = DecodeMethod(f.Payload)
+	if err != nil {
+		return err
+	}
+	if classID != ClassConnection || methodID != ConnectionTuneOk {
+		return fmt.Errorf("amqp: unexpected method %d.%d", classID, methodID)
+	}
+	clientChannelMax := r.U16()
+	clientFrameMax := r.U32()
+	clientHeartbeat := r.U16()
+	if r.Err() != nil {
+		return r.Err()
+	}
+	if clientChannelMax > 0 && clientChannelMax < c.channelMax {
+		c.channelMax = clientChannelMax
+	}
+	if clientFrameMax > 0 && clientFrameMax < c.frameMax {
+		c.frameMax = clientFrameMax
+	}
+	if c.frameMax < 4096 {
+		c.frameMax = 4096
+	}
+	switch {
+	case clientHeartbeat == 0:
+		c.heartbeat = 0
+	case c.heartbeat == 0:
+		c.heartbeat = clientHeartbeat
+	case clientHeartbeat < c.heartbeat:
+		c.heartbeat = clientHeartbeat
+	}
+
+	f, err = ReadFrame(c.br, c.frameMax)
+	if err != nil {
+		return err
+	}
+	if f.Type != FrameMethod {
+		return errors.New("amqp: expected connection.open")
+	}
+	classID, methodID, r, err = DecodeMethod(f.Payload)
+	if err != nil {
+		return err
+	}
+	if classID != ClassConnection || methodID != ConnectionOpen {
+		return fmt.Errorf("amqp: unexpected method %d.%d", classID, methodID)
+	}
+	c.vhostName = r.ShortStr()
+	_ = r.ShortStr()
+	_ = r.U8()
+	if r.Err() != nil {
+		return r.Err()
+	}
+	v, ok := c.srv.Broker.VHost(c.vhostName)
+	if !ok {
+		return &authError{code: ReplyNotFound, text: "NOT_FOUND - virtual host " + c.vhostName + " not found"}
+	}
+	if !c.srv.Broker.Auth().HasVHost(c.user, c.vhostName) {
+		return &authError{text: "ACCESS_REFUSED - no permissions for virtual host " + c.vhostName}
+	}
+	c.vhost = v
+
+	// connection.open-ok
+	w := NewWriter()
+	w.ShortStr("")
+	return c.writeDirect(EncodeFrame(FrameMethod, 0, EncodeMethod(ClassConnection, ConnectionOpenOk, w.Bytes())))
+}
+
+type authError struct {
+	code uint16
+	text string
+}
+
+func (e *authError) Error() string { return e.text }
+
+func (c *amqpConn) handshakeFailure(err error) {
+	code := uint16(ReplyAccessRefused)
+	text := "ACCESS_REFUSED - " + err.Error()
+	var ae *authError
+	if errors.As(err, &ae) {
+		text = ae.text
+		if ae.code != 0 {
+			code = ae.code
+		}
+	}
+	w := NewWriter()
+	w.U16(code)
+	w.ShortStr(text)
+	w.U16(0)
+	w.U16(0)
+	_ = c.writeDirect(EncodeFrame(FrameMethod, 0, EncodeMethod(ClassConnection, ConnectionClose, w.Bytes())))
+	c.nc.Close()
+}
+
+func parseSASL(mechanism string, response []byte) (string, string, error) {
+	switch mechanism {
+	case "PLAIN":
+		parts := bytes.Split(response, []byte{0})
+		if len(parts) < 3 {
+			return "", "", errors.New("invalid PLAIN response")
+		}
+		return string(parts[1]), string(parts[2]), nil
+	case "AMQPLAIN":
+		r := NewReader(response)
+		table := r.Table()
+		if r.Err() != nil || table == nil {
+			return "", "", errors.New("invalid AMQPLAIN response")
+		}
+		login, _ := table["LOGIN"].(string)
+		password, _ := table["PASSWORD"].(string)
+		if login == "" {
+			return "", "", errors.New("invalid AMQPLAIN credentials")
+		}
+		return login, password, nil
+	default:
+		return "", "", fmt.Errorf("unsupported SASL mechanism %q", mechanism)
+	}
+}
+
+func (c *amqpConn) sendStart() error {
+	w := NewWriter()
+	w.U8(0)
+	w.U8(9)
+	caps := model.Table{
+		"publisher_confirms":           true,
+		"exchange_exchange_bindings":   true,
+		"basic.nack":                   true,
+		"consumer_cancel_notify":       true,
+		"connection.blocked":           true,
+		"consumer_priorities":          true,
+		"authentication_failure_close": true,
+		"per_consumer_qos":             true,
+		"direct_reply_to":              false,
+	}
+	props := model.Table{
+		"product":      "BunnyMQ",
+		"version":      c.srv.Config.Version,
+		"platform":     "Go",
+		"copyright":    "Copyright (c) 2026 Ricardo Robles Fernández",
+		"information":  "https://github.com/rroblf01/bunnymq",
+		"capabilities": caps,
+	}
+	w.Table(props)
+	w.LongStr([]byte("PLAIN AMQPLAIN"))
+	w.LongStr([]byte("en_US"))
+	return c.writeDirect(EncodeFrame(FrameMethod, 0, EncodeMethod(ClassConnection, ConnectionStart, w.Bytes())))
+}
+
+func (c *amqpConn) sendTune() error {
+	w := NewWriter()
+	w.U16(c.channelMax)
+	w.U32(c.frameMax)
+	w.U16(c.heartbeat)
+	return c.writeDirect(EncodeFrame(FrameMethod, 0, EncodeMethod(ClassConnection, ConnectionTune, w.Bytes())))
+}
+
+func (c *amqpConn) writeDirect(frames ...[]byte) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	for _, f := range frames {
+		if _, err := c.bw.Write(f); err != nil {
+			return err
+		}
+	}
+	return c.bw.Flush()
+}
+
+func (c *amqpConn) writer() {
+	for {
+		select {
+		case batch := <-c.out:
+			c.writeMu.Lock()
+			for _, f := range batch {
+				if _, err := c.bw.Write(f); err != nil {
+					c.writeMu.Unlock()
+					c.close()
+					return
+				}
+			}
+			if len(c.out) == 0 {
+				if err := c.bw.Flush(); err != nil {
+					c.writeMu.Unlock()
+					c.close()
+					return
+				}
+			}
+			c.writeMu.Unlock()
+		case <-c.done:
+			c.writeMu.Lock()
+			_ = c.bw.Flush()
+			c.writeMu.Unlock()
+			return
+		}
+	}
+}
+
+func (c *amqpConn) send(batch [][]byte) error {
+	select {
+	case c.out <- batch:
+		return nil
+	case <-c.done:
+		return errors.New("amqp: connection closed")
+	}
+}
+
+func (c *amqpConn) heartbeatLoop() {
+	if c.heartbeat == 0 {
+		return
+	}
+	period := time.Duration(c.heartbeat) * time.Second / 2
+	if period < time.Second {
+		period = time.Second
+	}
+	t := time.NewTicker(period)
+	defer t.Stop()
+	for {
+		select {
+		case <-t.C:
+			_ = c.send([][]byte{EncodeFrame(FrameHeartbeat, 0, nil)})
+		case <-c.done:
+			return
+		}
+	}
+}
+
+func (c *amqpConn) readLoop() {
+	for {
+		if c.heartbeat > 0 {
+			_ = c.nc.SetReadDeadline(time.Now().Add(time.Duration(c.heartbeat) * 2 * time.Second))
+		}
+		f, err := ReadFrame(c.br, c.frameMax)
+		if err != nil {
+			c.close()
+			return
+		}
+		c.lastRead.Store(time.Now().UnixNano())
+		if f.Type == FrameHeartbeat {
+			continue
+		}
+		if f.Channel == 0 {
+			if f.Type != FrameMethod {
+				c.protocolError(ReplyUnexpectedFrame, "unexpected frame on channel 0")
+				return
+			}
+			if !c.handleConnectionFrame(f) {
+				return
+			}
+			continue
+		}
+		ch, ok := c.channel(f.Channel)
+		if !ok {
+			if f.Type == FrameMethod {
+				classID, methodID, r, err := DecodeMethod(f.Payload)
+				if err == nil && classID == ClassChannel {
+					switch methodID {
+					case ChannelOpen:
+						ch = c.openChannel(f.Channel, r)
+						if ch == nil {
+							return
+						}
+						continue
+					case ChannelCloseOk:
+						// The peer is acknowledging a channel.close we already
+						// sent; the channel is gone, so ignore it.
+						continue
+					case ChannelClose:
+						w := NewWriter()
+						_ = c.send([][]byte{EncodeFrame(FrameMethod, f.Channel, EncodeMethod(ClassChannel, ChannelCloseOk, w.Bytes()))})
+						continue
+					}
+				}
+			}
+			c.protocolError(ReplyChannelError, "channel is not open")
+			return
+		}
+		if !ch.handleFrame(f) {
+			// channel error already sent
+			continue
+		}
+	}
+}
+
+func (c *amqpConn) handleConnectionFrame(f *Frame) bool {
+	classID, methodID, r, err := DecodeMethod(f.Payload)
+	if err != nil {
+		c.protocolError(ReplySyntaxError, err.Error())
+		return false
+	}
+	if classID != ClassConnection {
+		c.protocolError(ReplyCommandInvalid, "unexpected class on channel 0")
+		return false
+	}
+	switch methodID {
+	case ConnectionClose:
+		_ = r.U16()
+		_ = r.ShortStr()
+		_ = r.U16()
+		_ = r.U16()
+		w := NewWriter()
+		_ = c.writeDirect(EncodeFrame(FrameMethod, 0, EncodeMethod(ClassConnection, ConnectionCloseOk, w.Bytes())))
+		c.close()
+		return false
+	case ConnectionCloseOk:
+		c.close()
+		return false
+	case ConnectionBlocked, ConnectionUnblocked:
+		return true
+	default:
+		c.protocolError(ReplyCommandInvalid, "unexpected connection method")
+		return false
+	}
+}
+
+func (c *amqpConn) openChannel(id uint16, r *Reader) *channel {
+	if c.channelMax > 0 && id > c.channelMax {
+		c.protocolError(ReplyChannelError, "channel number out of range")
+		return nil
+	}
+	_ = r.ShortStr()
+	ch := newChannel(c, id)
+	c.chMu.Lock()
+	c.channels[id] = ch
+	c.chMu.Unlock()
+	c.srv.Broker.UpdateConnection(c.id, func(ci *broker.ConnectionInfo) { ci.Channels++ })
+	w := NewWriter()
+	w.LongStr(nil)
+	if err := c.send([][]byte{EncodeFrame(FrameMethod, id, EncodeMethod(ClassChannel, ChannelOpenOk, w.Bytes()))}); err != nil {
+		return nil
+	}
+	return ch
+}
+
+func (c *amqpConn) channel(id uint16) (*channel, bool) {
+	c.chMu.Lock()
+	defer c.chMu.Unlock()
+	ch, ok := c.channels[id]
+	return ch, ok
+}
+
+func (c *amqpConn) removeChannel(id uint16) {
+	c.chMu.Lock()
+	if _, ok := c.channels[id]; ok {
+		delete(c.channels, id)
+		c.srv.Broker.UpdateConnection(c.id, func(ci *broker.ConnectionInfo) {
+			if ci.Channels > 0 {
+				ci.Channels--
+			}
+		})
+	}
+	c.chMu.Unlock()
+}
+
+func (c *amqpConn) protocolError(code uint16, text string) {
+	w := NewWriter()
+	w.U16(code)
+	w.ShortStr(text)
+	w.U16(0)
+	w.U16(0)
+	c.sendAndClose(EncodeFrame(FrameMethod, 0, EncodeMethod(ClassConnection, ConnectionClose, w.Bytes())))
+}
+
+func (c *amqpConn) sendAndClose(frames ...[]byte) {
+	c.writeMu.Lock()
+	for _, f := range frames {
+		_, _ = c.bw.Write(f)
+	}
+	_ = c.bw.Flush()
+	c.writeMu.Unlock()
+	c.close()
+}
+
+func (c *amqpConn) close() {
+	c.once.Do(func() {
+		close(c.done)
+		c.chMu.Lock()
+		chs := make([]*channel, 0, len(c.channels))
+		for _, ch := range c.channels {
+			chs = append(chs, ch)
+		}
+		c.channels = make(map[uint16]*channel)
+		c.chMu.Unlock()
+		for _, ch := range chs {
+			ch.cleanup()
+		}
+		if c.vhost != nil {
+			c.vhost.DeleteExclusive(c.baseCtx)
+		}
+		c.srv.Broker.UnregisterConnection(c.id)
+		_ = c.nc.Close()
+	})
+}
