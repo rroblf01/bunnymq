@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.1.1
+
+- Reject `x-queue-type=stream` explicitly and validate priority limits.
+- Delete STOMP exclusive queues when their connection closes.
+- Correct publisher-statistics accounting.
+- Add Web-STOMP/Web-MQTT compatibility checks and MQTT/STOMP TLS listeners.
+
 ## v0.1.0
 
 Initial implementation.
