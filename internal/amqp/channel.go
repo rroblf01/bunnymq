@@ -1144,3 +1144,6 @@ func argInt(v any) int64 {
 	}
 	return 0
 }
+
+// ChannelRef identifies the channel for the management API.
+func (ch *channel) ChannelRef() (uint64, int) { return ch.conn.id, int(ch.id) }

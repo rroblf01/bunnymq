@@ -3,6 +3,7 @@ package amqp
 import (
 	"bufio"
 	"bytes"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -87,12 +88,21 @@ func (s *Server) Serve(nc net.Conn, br *bufio.Reader) {
 	}
 	_ = nc.SetDeadline(time.Time{})
 	c.out = make(chan [][]byte, 128)
+	_, isTLS := nc.(*tls.Conn)
 	c.id = s.Broker.RegisterConnection(broker.ConnectionInfo{
-		Protocol: "AMQP 0-9-1",
-		Remote:   nc.RemoteAddr().String(),
-		User:     c.user,
-		VHost:    c.vhostName,
-		State:    "running",
+		Protocol:         "AMQP 0-9-1",
+		Remote:           nc.RemoteAddr().String(),
+		Local:            nc.LocalAddr().String(),
+		User:             c.user,
+		VHost:            c.vhostName,
+		State:            "running",
+		ClientProperties: c.clientProps,
+		Heartbeat:        int(c.heartbeat),
+		FrameMax:         int(c.frameMax),
+		ChannelMax:       int(c.channelMax),
+		TLS:              isTLS,
+		Close:            c.forceClose,
+		ChannelInfo:      c.channelInfo,
 	})
 	c.baseCtx = fmt.Sprintf("%d", c.id)
 	go c.writer()
@@ -124,8 +134,55 @@ type amqpConn struct {
 	done chan struct{}
 	once sync.Once
 
-	id       uint64
-	lastRead atomic.Int64
+	id          uint64
+	lastRead    atomic.Int64
+	clientProps model.Table
+}
+
+// forceClose closes the connection from the server side, as the management
+// API's DELETE /api/connections/{name} does in RabbitMQ.
+func (c *amqpConn) forceClose(reason string) {
+	if reason == "" {
+		reason = "Closed via management plugin"
+	}
+	w := NewWriter()
+	w.U16(ReplyConnectionForced)
+	w.ShortStr("CONNECTION_FORCED - " + reason)
+	w.U16(0)
+	w.U16(0)
+	c.sendAndClose(EncodeFrame(FrameMethod, 0, EncodeMethod(ClassConnection, ConnectionClose, w.Bytes())))
+}
+
+// channelInfo reports the open channels for the management API.
+func (c *amqpConn) channelInfo() []broker.ChannelInfo {
+	c.chMu.Lock()
+	chs := make([]*channel, 0, len(c.channels))
+	for _, ch := range c.channels {
+		chs = append(chs, ch)
+	}
+	c.chMu.Unlock()
+	out := make([]broker.ChannelInfo, 0, len(chs))
+	for _, ch := range chs {
+		ch.mu.Lock()
+		info := broker.ChannelInfo{
+			Number:              int(ch.id),
+			Prefetch:            int(ch.perConsumerPrefetch),
+			GlobalPrefetch:      int(ch.globalPrefetch.Load()),
+			Unacked:             len(ch.unacked),
+			Consumers:           len(ch.consumers),
+			Confirm:             ch.confirm,
+			Transactional:       ch.tx,
+			UncommittedMessages: len(ch.txPending),
+			UncommittedAcks:     len(ch.txSettles),
+			State:               "running",
+		}
+		if ch.closed {
+			info.State = "closing"
+		}
+		ch.mu.Unlock()
+		out = append(out, info)
+	}
+	return out
 }
 
 func (c *amqpConn) handshake() error {
@@ -146,7 +203,7 @@ func (c *amqpConn) handshake() error {
 	if classID != ClassConnection || methodID != ConnectionStartOk {
 		return fmt.Errorf("amqp: unexpected method %d.%d", classID, methodID)
 	}
-	_ = r.Table() // client properties
+	c.clientProps = r.Table()
 	mechanism := r.ShortStr()
 	response := r.LongStr()
 	_ = r.ShortStr() // locale

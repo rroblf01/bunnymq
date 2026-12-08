@@ -2,8 +2,10 @@
 
 ## Unreleased
 
-Correctness release: every change below was checked against RabbitMQ 4.3.8 with
-the differential suite, which now runs 22 AMQP 0-9-1 scenarios.
+Correctness and drop-in release. Every change below was checked against
+RabbitMQ 4.3.8: AMQP 0-9-1 behaviour with the differential suite (22
+scenarios), and the management API by comparing HTTP status codes and response
+fields.
 
 ### Fixed
 
@@ -54,6 +56,14 @@ the differential suite, which now runs 22 AMQP 0-9-1 scenarios.
   and `any-with-x` are supported, void values match on presence and numbers
   compare by value.
 - Concurrent metadata saves can no longer persist an older snapshot.
+- Queue arguments are validated like RabbitMQ (`x-message-ttl`, `x-expires`,
+  `x-max-length`, `x-max-length-bytes`, `x-max-priority`, `x-overflow`,
+  `x-queue-mode`, `x-queue-type`, `x-dead-letter-*`,
+  `x-single-active-consumer`): invalid values fail with
+  `PRECONDITION_FAILED` instead of being ignored.
+- Management "get messages" with requeue returned the same message `count`
+  times; it now returns consecutive messages and marks requeued ones as
+  redelivered.
 
 ### Changed
 
@@ -65,12 +75,75 @@ the differential suite, which now runs 22 AMQP 0-9-1 scenarios.
   upgrade when no administrator exists.
 - `PUT /api/users/{name}` no longer grants permissions and accepts tags as a
   comma-separated string, as in RabbitMQ.
+- New passwords are hashed with `rabbit_password_hashing_sha256`, RabbitMQ's
+  default, so exported definitions load in RabbitMQ. Existing PBKDF2 hashes
+  keep working; `password_hashing_module` selects SHA-512 or MD5.
+- Default listeners bind every interface by port (`:5672`) and the default node
+  name is `rabbit@<hostname>`.
+- Management API errors use RabbitMQ's statuses: missing objects return 404
+  with `{"error":"Object Not Found","reason":"Not Found"}`, invalid
+  declarations 400 and reserved names 401.
+- `PUT /api/queues/...` and `PUT /api/exchanges/...` default to
+  `durable: false` and answer 201 when created and 204 when they existed; the
+  exchange type defaults to `direct`. Purging a queue answers 204.
+- Message properties in the management API use RabbitMQ's snake_case names
+  (`content_type`, `delivery_mode`, ...).
+- `GET /api/definitions` no longer exports `amq.*` exchanges and includes the
+  cluster name, like RabbitMQ.
 
 ### Added
 
 - `GET /api/users/{name}` and `GET|PUT|DELETE /api/permissions/{vhost}/{user}`.
 - Definitions import of RabbitMQ users (`rabbit_password_hashing_sha256`,
   `_sha512`, `_md5`) and permissions.
+- RabbitMQ configuration: `rabbitmq.conf` (`RABBITMQ_CONFIG_FILE`) and
+  `conf.d/*.conf` (`RABBITMQ_CONFIG_FILES`) are read for listeners, TLS,
+  management and Prometheus ports, default user, vhost, tags and permissions,
+  loopback users, heartbeat, frame and channel limits, maximum message size,
+  cluster name, `load_definitions`, MQTT and STOMP vhosts and log level.
+  Unsupported keys are logged and ignored.
+- `enabled_plugins` (`RABBITMQ_ENABLED_PLUGINS_FILE`) decides which of the
+  management, Prometheus, MQTT, STOMP, Web-STOMP and Web-MQTT listeners start.
+- `RABBITMQ_DEFAULT_USER`, `RABBITMQ_DEFAULT_PASS`, `RABBITMQ_DEFAULT_VHOST`
+  (and their `_FILE` variants), `RABBITMQ_NODENAME`, `RABBITMQ_NODE_PORT` and
+  `RABBITMQ_NODE_IP_ADDRESS`.
+- Definitions are loaded at boot (`load_definitions`, a file or a directory);
+  when they declare users, the default user is not created.
+- Client certificate verification (`ssl_options.cacertfile`, `verify`,
+  `fail_if_no_peer_cert`), a startup failure when a port is busy and the
+  "Server startup complete" log line.
+- Management API endpoints, in RabbitMQ's format:
+  - `/api/vhosts` (CRUD; the creating user gets full permissions),
+    `/api/vhosts/{vhost}/permissions`, `/connections` and `/channels`.
+  - `/api/exchanges/{vhost}/{name}` (GET, PUT, DELETE), its `bindings/source`,
+    `bindings/destination` and `publish`.
+  - `/api/queues/{vhost}`, `/api/queues/{vhost}/{name}/bindings` and
+    `/actions`.
+  - `/api/bindings/{vhost}/e/{exchange}/q/{queue}` and `.../e/{exchange}`
+    (list, create, get and delete by properties key). Listings include the
+    implicit default-exchange bindings.
+  - `/api/connections/{name}` (GET and DELETE, which closes the connection
+    with `CONNECTION_FORCED` and the `X-Reason` header), its channels,
+    `/api/channels/{name}` and `/api/consumers[/{vhost}]`, with
+    RabbitMQ-style names (`client:port -> server:port`), client properties and
+    `user_provided_name`.
+  - `/api/health/checks/*` (alarms, local-alarms, port-listener,
+    protocol-listener, virtual-hosts, certificate-expiration,
+    node-is-quorum-critical, is-in-service, ready-to-serve-clients and more)
+    and `/api/aliveness-test/{vhost}`.
+  - `/api/cluster-name`, `/api/nodes/{node}`, `/api/definitions/{vhost}`,
+    `/api/users/without-permissions`, `/api/users/bulk-delete`,
+    `/api/users/{name}/permissions`, `/api/policies/{vhost}[/{name}]`,
+    `/api/feature-flags`, `/api/global-parameters`, `/api/extensions` and
+    `/api/auth`.
+  - Read-only empty answers for `/api/parameters`, `/api/operator-policies`,
+    `/api/topic-permissions`, `/api/vhost-limits` and `/api/user-limits`;
+    writes to them return 400 because BunnyMQ does not implement them.
+- List endpoints support `page`, `page_size`, `name`, `use_regex`, `sort`,
+  `sort_reverse` and `columns`, and show management users only the vhosts
+  they can access (and only their own connections).
+- Queue, vhost and overview statistics include byte counts, policy, idle time
+  and `message_stats` with per-second rates.
 
 ### Security
 

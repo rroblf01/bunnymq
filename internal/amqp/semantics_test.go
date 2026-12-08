@@ -6,6 +6,7 @@ import (
 
 	"github.com/rroblf01/bunnymq/internal/amqp"
 	"github.com/rroblf01/bunnymq/internal/auth"
+	"github.com/rroblf01/bunnymq/internal/broker"
 	"github.com/rroblf01/bunnymq/internal/model"
 )
 
@@ -250,5 +251,53 @@ func TestPermissionsFollowRabbitMQ(t *testing.T) {
 	})
 	if classID, methodID, r := c.readMethod(1); classID != amqp.ClassQueue || methodID != amqp.QueuePurgeOk || r.U32() != 1 {
 		t.Fatalf("queue.purge: %d.%d", classID, methodID)
+	}
+}
+
+func TestManagementConnectionHooks(t *testing.T) {
+	b, srv := newTestBroker(t)
+	c := dialTest(t, srv)
+	c.openChannel(1)
+	c.declareQueue(1, "hooks")
+	c.consumeAck(1, "hooks", "ctag")
+
+	conns := b.Connections()
+	if len(conns) != 1 {
+		t.Fatalf("connections = %d", len(conns))
+	}
+	info := conns[0]
+	if info.ClientProperties["product"] != "test" || info.Local == "" || info.Close == nil {
+		t.Fatalf("connection info = %+v", info)
+	}
+	chans := info.ChannelInfo()
+	if len(chans) != 1 || chans[0].Number != 1 || chans[0].Consumers != 1 {
+		t.Fatalf("channels = %+v", chans)
+	}
+	v, _ := b.VHost("/")
+	q, _ := v.Queue("hooks")
+	ref, ok := q.Consumers()[0].Sink.(broker.ChannelRef)
+	if !ok {
+		t.Fatal("AMQP consumers do not expose their channel")
+	}
+	if id, n := ref.ChannelRef(); id != info.ID || n != 1 {
+		t.Fatalf("channel ref = %d/%d, want %d/1", id, n, info.ID)
+	}
+
+	if !b.CloseConnection(info.ID, "maintenance") {
+		t.Fatal("CloseConnection = false")
+	}
+	classID, methodID, r := c.readMethod(0)
+	if classID != amqp.ClassConnection || methodID != amqp.ConnectionClose {
+		t.Fatalf("expected connection.close, got %d.%d", classID, methodID)
+	}
+	if code, text := r.U16(), r.ShortStr(); code != amqp.ReplyConnectionForced || text != "CONNECTION_FORCED - maintenance" {
+		t.Fatalf("close = %d %q", code, text)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for len(b.Connections()) != 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if n := len(b.Connections()); n != 0 {
+		t.Fatalf("connection still registered after force close (%d)", n)
 	}
 }

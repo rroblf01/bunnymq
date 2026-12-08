@@ -24,6 +24,7 @@ type Exchange struct {
 	// policyArgs holds arguments contributed by the matching policy. They are
 	// kept apart from Args so redeclaration equivalence uses declared values.
 	policyArgs model.Table
+	policyName string
 }
 
 // alternateExchange returns the effective alternate exchange: the declared
@@ -306,4 +307,11 @@ func argsEqual(a, b model.Table) bool {
 		return reflect.DeepEqual(a, b)
 	}
 	return string(ab) == string(bb)
+}
+
+// Policy returns the name of the policy applied to the exchange, if any.
+func (e *Exchange) Policy() string {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.policyName
 }

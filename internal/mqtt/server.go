@@ -195,6 +195,7 @@ func (c *conn) connect() bool {
 	c.connID = c.srv.Broker.RegisterConnection(broker.ConnectionInfo{
 		Protocol: "MQTT " + versionString(level), Remote: c.nc.RemoteAddr().String(),
 		User: username, VHost: vhost, State: "running",
+		Local: c.nc.LocalAddr().String(), Close: func(string) { _ = c.nc.Close() },
 		Details: map[string]any{
 			"client_id": c.clientID, "clean_session": c.clean,
 			"session_expiry": c.sessionExpiry, "keep_alive": c.keepAlive,

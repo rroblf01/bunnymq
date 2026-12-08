@@ -85,6 +85,7 @@ func (s *Server) Serve(nc net.Conn, br *bufio.Reader) {
 	c.connID = s.Broker.RegisterConnection(broker.ConnectionInfo{
 		Protocol: "AMQP 1.0", Remote: nc.RemoteAddr().String(),
 		User: c.user, VHost: vhost, State: "running",
+		Local: nc.LocalAddr().String(), Close: func(string) { _ = nc.Close() },
 	})
 	c.readLoop()
 }

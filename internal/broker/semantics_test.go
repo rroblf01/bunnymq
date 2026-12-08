@@ -398,3 +398,28 @@ func TestHeadersMatchSemantics(t *testing.T) {
 		}
 	}
 }
+
+func TestQueueArgumentsAreValidated(t *testing.T) {
+	_, v := newSemanticsBroker(t)
+	for _, args := range []model.Table{
+		{"x-message-ttl": "5"},
+		{"x-expires": int64(0)},
+		{"x-max-length": int64(-1)},
+		{"x-max-priority": int64(300)},
+		{"x-overflow": "nope"},
+		{"x-dead-letter-exchange": int64(5)},
+		{"x-dead-letter-routing-key": "k"},
+		{"x-queue-mode": "fast"},
+		{"x-single-active-consumer": "yes"},
+	} {
+		_, err := v.DeclareQueue("args", false, true, false, false, args, "")
+		if err == nil || err.Code != CodePreconditionFail {
+			t.Fatalf("args %v: err = %v, want PRECONDITION_FAILED", args, err)
+		}
+	}
+	ok := model.Table{"x-message-ttl": int32(5), "x-expires": float64(1000), "x-overflow": "reject-publish",
+		"x-dead-letter-exchange": "", "x-dead-letter-routing-key": "k", "x-custom": "anything"}
+	if _, err := v.DeclareQueue("args", false, true, false, false, ok, ""); err != nil {
+		t.Fatalf("valid args refused: %v", err)
+	}
+}

@@ -22,6 +22,9 @@ type Definitions struct {
 	RabbitMQVersion  string            `json:"rabbitmq_version,omitempty"`
 	ProductName      string            `json:"product_name,omitempty"`
 	ProductVersion   string            `json:"product_version,omitempty"`
+	Format           string            `json:"rabbitmq_definition_format,omitempty"`
+	ClusterName      string            `json:"original_cluster_name,omitempty"`
+	Explanation      string            `json:"explanation,omitempty"`
 	Users            []DefUser         `json:"users"`
 	VHosts           []DefVHost        `json:"vhosts"`
 	Permissions      []DefPermission   `json:"permissions"`
@@ -118,6 +121,10 @@ func ExportDefinitions(b *broker.Broker, version, vhost string) Definitions {
 		TopicPermissions: []json.RawMessage{}, Parameters: []json.RawMessage{},
 		GlobalParameters: []DefGlobalParam{{Name: "cluster_name", Value: b.ClusterName()}},
 		Policies:         []DefPolicy{}, Queues: []DefQueue{}, Exchanges: []DefExchange{}, Bindings: []DefBinding{},
+	}
+	if vhost == "" {
+		d.Format, d.ClusterName = "cluster", b.ClusterName()
+		d.Explanation = "Definitions of cluster '" + d.ClusterName + "'"
 	}
 	vhosts := b.VHosts()
 	sort.Slice(vhosts, func(i, j int) bool { return vhosts[i].Name < vhosts[j].Name })

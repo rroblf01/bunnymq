@@ -62,7 +62,7 @@ func policyApplies(applyTo, kind, queueType string) bool {
 // policyDefinition returns the definition of the single policy that applies to
 // an object: like RabbitMQ, the matching policy with the highest priority wins
 // and policies are never merged. Ties are broken by name.
-func (v *VHost) policyDefinition(kind, name, queueType string) model.Table {
+func (v *VHost) policyDefinition(kind, name, queueType string) (string, model.Table) {
 	v.mu.RLock()
 	var best *Policy
 	for _, p := range v.policies {
@@ -80,14 +80,14 @@ func (v *VHost) policyDefinition(kind, name, queueType string) model.Table {
 	v.mu.RUnlock()
 	out := model.Table{}
 	if best == nil {
-		return out
+		return "", out
 	}
 	for k, val := range best.Definition {
 		if mapped := policyKey(k); mapped != "" {
 			out[mapped] = val
 		}
 	}
-	return out
+	return best.Name, out
 }
 
 var validApplyTo = map[string]bool{
@@ -159,12 +159,14 @@ func (v *VHost) applyQueuePolicy(q *Queue) {
 	if queueType == "" {
 		queueType = "classic"
 	}
-	q.applyPolicyArgs(v.policyDefinition("queues", q.Name, queueType))
+	name, def := v.policyDefinition("queues", q.Name, queueType)
+	q.applyPolicyArgs(name, def)
 }
 
 func (v *VHost) applyExchangePolicy(e *Exchange) {
-	def := v.policyDefinition("exchanges", e.Name, "")
+	name, def := v.policyDefinition("exchanges", e.Name, "")
 	e.mu.Lock()
+	e.policyName = name
 	e.policyArgs = def
 	e.mu.Unlock()
 }

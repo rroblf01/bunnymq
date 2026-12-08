@@ -39,6 +39,44 @@ type ConnectionInfo struct {
 	State    string         `json:"state"`
 	Since    time.Time      `json:"since"`
 	Details  map[string]any `json:"details,omitempty"`
+
+	// Local is the server side of the socket, used for RabbitMQ-style
+	// connection names ("client:port -> server:port").
+	Local string `json:"local,omitempty"`
+	// ClientProperties are the properties the client sent at connect time.
+	ClientProperties model.Table `json:"client_properties,omitempty"`
+	// Heartbeat and FrameMax are the negotiated tuning values (0 if n/a).
+	Heartbeat  int  `json:"timeout,omitempty"`
+	FrameMax   int  `json:"frame_max,omitempty"`
+	ChannelMax int  `json:"channel_max,omitempty"`
+	TLS        bool `json:"ssl,omitempty"`
+
+	// Close, when set, force-closes the connection with a reason.
+	Close func(reason string) `json:"-"`
+	// ChannelInfo, when set, reports the connection's open channels.
+	ChannelInfo func() []ChannelInfo `json:"-"`
+}
+
+// Name returns the RabbitMQ-style connection name.
+func (c ConnectionInfo) Name() string {
+	if c.Local == "" {
+		return c.Remote
+	}
+	return c.Remote + " -> " + c.Local
+}
+
+// ChannelInfo is a management view of one protocol channel.
+type ChannelInfo struct {
+	Number              int
+	Prefetch            int
+	GlobalPrefetch      int
+	Unacked             int
+	Consumers           int
+	Confirm             bool
+	Transactional       bool
+	UncommittedMessages int
+	UncommittedAcks     int
+	State               string
 }
 
 // SubscriptionInfo is a management-facing view of a protocol subscription or
@@ -237,6 +275,23 @@ func (b *Broker) UpdateConnection(id uint64, fn func(*ConnectionInfo)) {
 	if c, ok := b.conns[id]; ok {
 		fn(c)
 	}
+}
+
+// CloseConnection force-closes a registered connection by ID. It reports
+// false when the connection does not exist or cannot be closed remotely.
+func (b *Broker) CloseConnection(id uint64, reason string) bool {
+	b.mu.RLock()
+	c, ok := b.conns[id]
+	var fn func(string)
+	if ok {
+		fn = c.Close
+	}
+	b.mu.RUnlock()
+	if fn == nil {
+		return false
+	}
+	go fn(reason)
+	return true
 }
 
 // UnregisterConnection removes a connection from the registry.

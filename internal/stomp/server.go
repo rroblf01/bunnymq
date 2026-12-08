@@ -152,6 +152,7 @@ func (c *conn) connect(f *frame) bool {
 	c.connID = c.srv.Broker.RegisterConnection(broker.ConnectionInfo{
 		Protocol: "STOMP", Remote: c.nc.RemoteAddr().String(),
 		User: login, VHost: vhost, State: "running",
+		Local: c.nc.LocalAddr().String(), Close: func(string) { _ = c.nc.Close() },
 		Details: map[string]any{"session_id": c.id, "accept_version": f.headers["accept-version"]},
 	})
 	if c.heartbeatOut > 0 {

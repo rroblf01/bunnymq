@@ -93,7 +93,8 @@ type Queue struct {
 	idleTimer *time.Timer
 	lastUsed  time.Time
 
-	stats QueueStats
+	stats  QueueStats
+	policy string
 }
 
 // QueueStats holds cheap counters used by the management API.
@@ -511,9 +512,10 @@ func (q *Queue) priorityOf(e model.Entry) int {
 // applyPolicyArgs merges policy-provided queue arguments into the effective
 // queue options without changing the declared arguments used for redeclare
 // equivalence checks.
-func (q *Queue) applyPolicyArgs(def model.Table) {
+func (q *Queue) applyPolicyArgs(policy string, def model.Table) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	q.policy = policy
 	q.Opts = parseQueueOptions(mergePolicyArgs(q.Args, def))
 	q.armIdleLocked()
 	q.scheduleExpiryLocked()
@@ -838,25 +840,81 @@ func (q *Queue) Get(noAck bool) (model.Entry, int, bool) {
 	return model.Entry{}, 0, false
 }
 
-// GetForManagement removes one message, optionally putting it back at the head.
-// It is used by the management API's get-messages operation.
-func (q *Queue) GetForManagement(requeue bool) (model.Entry, bool) {
+// GetMessages removes up to count ready messages for the management API's
+// get-messages operation. With requeue, the messages are put back at the head
+// in their original order and marked redelivered, as RabbitMQ does; the
+// returned copies keep the redelivered flag they had when fetched. remaining
+// is the number of ready messages left after each fetch.
+func (q *Queue) GetMessages(count int, requeue bool) (got []model.Entry, remaining []int) {
+	var gone []model.Entry
+	now := time.Now()
 	q.mu.Lock()
-	if q.readyLenLocked() == 0 {
-		q.mu.Unlock()
-		return model.Entry{}, false
+	q.touchLocked()
+	for len(got) < count && q.readyLenLocked() > 0 {
+		e := q.popLocked()
+		if expired(e, now) {
+			gone = append(gone, e)
+			continue
+		}
+		q.stats.Deliver++
+		got = append(got, e)
+		remaining = append(remaining, q.readyLenLocked())
 	}
-	e := q.popLocked()
 	if requeue {
-		q.prependLocked(e)
-		q.mu.Unlock()
-		return e, true
+		for i := len(got) - 1; i >= 0; i-- {
+			e := got[i]
+			e.Redelivered = true
+			q.prependLocked(e)
+		}
+		for i := range remaining {
+			remaining[i] += len(got)
+		}
 	}
+	q.scheduleExpiryLocked()
+	log := q.log
 	q.mu.Unlock()
-	if q.log != nil {
-		_ = q.log.Ack(e.ID)
+	q.discard(gone, "expired")
+	if requeue {
+		q.cond.Broadcast()
+	} else if log != nil {
+		for _, e := range got {
+			if e.Message.Persistent() {
+				_ = log.Ack(e.ID)
+			}
+		}
+		q.maybeCompact()
 	}
-	return e, true
+	return got, remaining
+}
+
+// QueueInfo is a consistent snapshot of a queue for management and metrics.
+type QueueInfo struct {
+	Ready        int
+	Unacked      int
+	ReadyBytes   int64
+	UnackedBytes int64
+	Consumers    int
+	Stats        QueueStats
+	Options      QueueOptions
+	Policy       string
+	IdleSince    time.Time
+}
+
+// Info returns a snapshot of the queue's counters.
+func (q *Queue) Info() QueueInfo {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	info := QueueInfo{
+		Ready: q.readyLenLocked(), Unacked: len(q.unacked), ReadyBytes: q.bytes,
+		Consumers: len(q.consumers), Stats: q.stats, Options: q.Opts, Policy: q.policy,
+	}
+	for _, e := range q.unacked {
+		info.UnackedBytes += int64(len(e.Message.Body))
+	}
+	if len(q.consumers) == 0 {
+		info.IdleSince = q.lastUsed
+	}
+	return info
 }
 
 // Purge removes ready messages, keeping unacknowledged ones recoverable.
@@ -1086,4 +1144,10 @@ func (q *Queue) HasConsumers() bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	return len(q.consumers) > 0
+}
+
+// ChannelRef is implemented by delivery sinks that belong to a numbered
+// protocol channel, so the management API can say where a consumer lives.
+type ChannelRef interface {
+	ChannelRef() (connID uint64, channel int)
 }

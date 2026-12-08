@@ -213,6 +213,11 @@ func (v *VHost) DeclareQueue(name string, passive, durable, exclusive, autoDelet
 			return nil, errf(CodeAccessRefused, "queue name %q is reserved", name)
 		}
 	}
+	if !passive {
+		if err := validateQueueArgs(v.Name, name, args); err != nil {
+			return nil, err
+		}
+	}
 	v.mu.RLock()
 	existing, ok := v.queues[name]
 	v.mu.RUnlock()
@@ -236,9 +241,6 @@ func (v *VHost) DeclareQueue(name string, passive, durable, exclusive, autoDelet
 	}
 	if strArg(args["x-queue-type"]) == "stream" {
 		return nil, errf(CodeNotImplemented, "stream queues are not supported")
-	}
-	if p := intArg(args["x-max-priority"]); p < 0 || p > 255 {
-		return nil, errf(CodePreconditionFail, "x-max-priority must be between 0 and 255")
 	}
 	q, err := newQueue(v, name, durable, exclusive, autoDelete, args, owner)
 	if err != nil {

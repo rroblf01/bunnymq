@@ -4,19 +4,15 @@ package mgmt
 import (
 	"context"
 	"embed"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"io/fs"
 	"log/slog"
 	"net/http"
-	"net/url"
 	"runtime"
-	"sort"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/rroblf01/bunnymq/internal/auth"
 	"github.com/rroblf01/bunnymq/internal/broker"
@@ -33,6 +29,8 @@ type Server struct {
 	Config  *config.Config
 	Log     *slog.Logger
 	Version string
+
+	rates rates
 }
 
 type ctxKey string
@@ -41,42 +39,153 @@ const userKey ctxKey = "user"
 
 // Handler builds the management HTTP handler.
 func (s *Server) Handler() http.Handler {
+	rt := &router{s: s}
+	s.routes(rt)
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /api/overview", s.handleOverview)
-	mux.HandleFunc("GET /api/connections", s.handleConnections)
-	mux.HandleFunc("GET /api/channels", s.handleChannels)
-	mux.HandleFunc("GET /api/mqtt/sessions", s.handleMQTTSessions)
-	mux.HandleFunc("GET /api/stomp/subscriptions", s.handleSTOMPSubscriptions)
-	mux.HandleFunc("GET /api/amqp10/links", s.handleAMQP10Links)
-	mux.HandleFunc("GET /api/nodes", s.handleNodes)
-	mux.HandleFunc("GET /api/exchanges", s.handleExchanges)
-	mux.HandleFunc("GET /api/queues", s.handleQueues)
-	mux.HandleFunc("GET /api/queues/", s.handleQueuePath)
-	mux.HandleFunc("DELETE /api/queues/", s.handleQueuePath)
-	mux.HandleFunc("POST /api/queues/", s.handleQueuePath)
-	mux.HandleFunc("PUT /api/queues/", s.handleQueuePath)
-	mux.HandleFunc("GET /api/bindings", s.handleBindings)
-	mux.HandleFunc("GET /api/definitions", s.handleDefinitionsGet)
-	mux.HandleFunc("POST /api/definitions", s.handleDefinitionsPost)
-	mux.HandleFunc("GET /api/health/checks/alarms", s.handleAlarms)
-	mux.HandleFunc("GET /api/whoami", s.handleWhoami)
-	mux.HandleFunc("GET /api/users", s.handleUsers)
-	mux.HandleFunc("GET /api/users/{name}", s.handleUserGet)
-	mux.HandleFunc("PUT /api/users/{name}", s.handleUserPut)
-	mux.HandleFunc("DELETE /api/users/{name}", s.handleUserDelete)
-	mux.HandleFunc("GET /api/permissions", s.handlePermissions)
-	mux.HandleFunc("GET /api/permissions/", s.handlePermissionPath)
-	mux.HandleFunc("PUT /api/permissions/", s.handlePermissionPath)
-	mux.HandleFunc("DELETE /api/permissions/", s.handlePermissionPath)
-	mux.HandleFunc("GET /api/policies", s.handlePolicies)
-	mux.HandleFunc("PUT /api/policies/", s.handlePolicyPath)
-	mux.HandleFunc("DELETE /api/policies/", s.handlePolicyPath)
+	mux.Handle("/api/", rt)
 	mux.HandleFunc("GET /metrics", s.handleMetrics)
 	mux.HandleFunc("GET /healthz", s.handleHealth)
 	mux.HandleFunc("GET /readyz", s.handleHealth)
-	mux.HandleFunc("GET /", s.handleUI)
-
+	mux.HandleFunc("/", s.handleUI)
 	return s.authMiddleware(mux)
+}
+
+func (s *Server) routes(rt *router) {
+	const (
+		get, put, post, del          = http.MethodGet, http.MethodPut, http.MethodPost, http.MethodDelete
+		mgmt, monitor, policy, admin = accessManagement, accessMonitoring, accessPolicymaker, accessAdmin
+	)
+	rt.handle(get, "overview", mgmt, s.handleOverview)
+	rt.handle(get, "whoami", mgmt, s.handleWhoami)
+	rt.handle(get, "auth", mgmt, s.handleAuth)
+	rt.handle(get, "extensions", mgmt, s.handleExtensions)
+	rt.handle(get, "cluster-name", mgmt, s.handleClusterNameGet)
+	rt.handle(put, "cluster-name", admin, s.handleClusterNamePut)
+	rt.handle(get, "nodes", monitor, s.handleNodes)
+	rt.handle(get, "nodes/{node}", monitor, s.handleNodeGet)
+	rt.handle(get, "nodes/{node}/memory", monitor, s.handleNodeMemory)
+	rt.handle(get, "feature-flags", admin, s.handleFeatureFlags)
+	rt.handle(put, "feature-flags/{name}/enable", admin, s.handleFeatureFlagEnable)
+
+	rt.handle(get, "definitions", admin, s.handleDefinitionsGet)
+	rt.handle(post, "definitions", admin, s.handleDefinitionsPost)
+	rt.handle(get, "definitions/{vhost}", admin, s.handleDefinitionsGet)
+	rt.handle(post, "definitions/{vhost}", admin, s.handleDefinitionsPost)
+
+	rt.handle(get, "connections", mgmt, s.handleConnections)
+	rt.handle(get, "connections/{name}", mgmt, s.handleConnectionGet)
+	rt.handle(del, "connections/{name}", mgmt, s.handleConnectionDelete)
+	rt.handle(get, "connections/{name}/channels", mgmt, s.handleConnectionChannels)
+	rt.handle(get, "channels", mgmt, s.handleChannels)
+	rt.handle(get, "channels/{name}", mgmt, s.handleChannelGet)
+	rt.handle(get, "consumers", mgmt, s.handleConsumers)
+	rt.handle(get, "consumers/{vhost}", mgmt, s.handleConsumers)
+
+	rt.handle(get, "vhosts", mgmt, s.handleVHosts)
+	rt.handle(get, "vhosts/{vhost}", mgmt, s.handleVHostGet)
+	rt.handle(put, "vhosts/{vhost}", admin, s.handleVHostPut)
+	rt.handle(del, "vhosts/{vhost}", admin, s.handleVHostDelete)
+	rt.handle(get, "vhosts/{vhost}/permissions", admin, s.handleVHostPermissions)
+	rt.handle(get, "vhosts/{vhost}/topic-permissions", admin, emptyList)
+	rt.handle(get, "vhosts/{vhost}/connections", mgmt, s.handleConnections)
+	rt.handle(get, "vhosts/{vhost}/channels", mgmt, s.handleVHostChannels)
+	rt.handle(post, "vhosts/{vhost}/start/{node}", admin, s.handleHealthOK)
+
+	rt.handle(get, "exchanges", mgmt, s.handleExchanges)
+	rt.handle(get, "exchanges/{vhost}", mgmt, s.handleExchanges)
+	rt.handle(get, "exchanges/{vhost}/{name}", mgmt, s.handleExchangeGet)
+	rt.handle(put, "exchanges/{vhost}/{name}", mgmt, s.handleExchangePut)
+	rt.handle(del, "exchanges/{vhost}/{name}", mgmt, s.handleExchangeDelete)
+	rt.handle(get, "exchanges/{vhost}/{name}/bindings/source", mgmt, s.handleExchangeBindings)
+	rt.handle(get, "exchanges/{vhost}/{name}/bindings/destination", mgmt, s.handleExchangeBindings)
+	rt.handle(post, "exchanges/{vhost}/{name}/publish", mgmt, s.handleExchangePublish)
+
+	rt.handle(get, "queues", mgmt, s.handleQueues)
+	rt.handle(get, "queues/{vhost}", mgmt, s.handleQueues)
+	rt.handle(get, "queues/{vhost}/{name}", mgmt, s.handleQueueGetInfo)
+	rt.handle(put, "queues/{vhost}/{name}", mgmt, s.handleQueuePut)
+	rt.handle(del, "queues/{vhost}/{name}", mgmt, s.handleQueueDelete)
+	rt.handle(get, "queues/{vhost}/{name}/bindings", mgmt, s.handleQueueBindings)
+	rt.handle(del, "queues/{vhost}/{name}/contents", mgmt, s.handleQueuePurge)
+	rt.handle(post, "queues/{vhost}/{name}/purge", mgmt, s.handleQueuePurge)
+	rt.handle(post, "queues/{vhost}/{name}/actions", mgmt, s.handleQueueActions)
+	rt.handle(post, "queues/{vhost}/{name}/get", mgmt, s.handleQueueGet)
+
+	rt.handle(get, "bindings", mgmt, s.handleBindings)
+	rt.handle(get, "bindings/{vhost}", mgmt, s.handleBindings)
+	for _, kind := range []string{"q", "e"} {
+		base := "bindings/{vhost}/e/{source}/" + kind + "/{dest}"
+		rt.handle(get, base, mgmt, withKind(kind, s.handleBindingList))
+		rt.handle(post, base, mgmt, withKind(kind, s.handleBindingCreate))
+		rt.handle(get, base+"/{props}", mgmt, withKind(kind, s.handleBindingGet))
+		rt.handle(del, base+"/{props}", mgmt, withKind(kind, s.handleBindingDelete))
+	}
+
+	rt.handle(get, "users", admin, s.handleUsers)
+	rt.handle(get, "users/without-permissions", admin, s.handleUsersWithoutPermissions)
+	rt.handle(post, "users/bulk-delete", admin, s.handleUsersBulkDelete)
+	rt.handle(get, "users/{name}", admin, s.handleUserGet)
+	rt.handle(put, "users/{name}", admin, s.handleUserPut)
+	rt.handle(del, "users/{name}", admin, s.handleUserDelete)
+	rt.handle(get, "users/{name}/permissions", admin, s.handleUserPermissions)
+	rt.handle(get, "users/{name}/topic-permissions", admin, emptyList)
+	rt.handle(get, "permissions", admin, s.handlePermissions)
+	rt.handle(get, "permissions/{vhost}/{user}", admin, s.handlePermissionGet)
+	rt.handle(put, "permissions/{vhost}/{user}", admin, s.handlePermissionPut)
+	rt.handle(del, "permissions/{vhost}/{user}", admin, s.handlePermissionDelete)
+	rt.handle(get, "topic-permissions", admin, emptyList)
+	rt.handle(get, "topic-permissions/{vhost}/{user}", admin, notFoundHandler)
+	rt.handle(put, "topic-permissions/{vhost}/{user}", admin, unsupported("topic permissions"))
+
+	rt.handle(get, "policies", mgmt, s.handlePolicies)
+	rt.handle(get, "policies/{vhost}", mgmt, s.handlePolicies)
+	rt.handle(get, "policies/{vhost}/{name}", mgmt, s.handlePolicyGet)
+	rt.handle(put, "policies/{vhost}/{name}", policy, s.handlePolicyPut)
+	rt.handle(del, "policies/{vhost}/{name}", policy, s.handlePolicyDelete)
+	rt.handle(get, "operator-policies", mgmt, emptyList)
+	rt.handle(get, "operator-policies/{vhost}", mgmt, emptyList)
+	rt.handle(get, "operator-policies/{vhost}/{name}", mgmt, notFoundHandler)
+	rt.handle(put, "operator-policies/{vhost}/{name}", admin, unsupported("operator policies"))
+	rt.handle(get, "parameters", mgmt, emptyList)
+	rt.handle(get, "parameters/{component}", mgmt, emptyList)
+	rt.handle(get, "parameters/{component}/{vhost}", mgmt, emptyList)
+	rt.handle(get, "parameters/{component}/{vhost}/{name}", mgmt, notFoundHandler)
+	rt.handle(put, "parameters/{component}/{vhost}/{name}", policy, unsupported("runtime parameters (federation, shovel)"))
+	rt.handle(get, "global-parameters", admin, s.handleGlobalParameters)
+	rt.handle(get, "global-parameters/{name}", admin, s.handleGlobalParameterGet)
+	rt.handle(put, "global-parameters/{name}", admin, s.handleGlobalParameterPut)
+	rt.handle(get, "vhost-limits", mgmt, emptyList)
+	rt.handle(get, "vhost-limits/{vhost}", mgmt, emptyList)
+	rt.handle(put, "vhost-limits/{vhost}/{name}", admin, unsupported("virtual host limits"))
+	rt.handle(get, "user-limits", admin, emptyList)
+	rt.handle(get, "user-limits/{user}", admin, emptyList)
+	rt.handle(put, "user-limits/{user}/{name}", admin, unsupported("user limits"))
+
+	rt.handle(get, "aliveness-test/{vhost}", mgmt, s.handleAliveness)
+	rt.handle(get, "healthchecks/node", mgmt, s.handleHealthOK)
+	rt.handle(get, "healthchecks/node/{node}", mgmt, s.handleHealthOK)
+	for _, check := range []string{"alarms", "local-alarms", "virtual-hosts", "node-is-quorum-critical",
+		"node-is-mirror-sync-critical", "is-in-service", "ready-to-serve-clients", "metadata-store/initialized",
+		"metadata-store/initialized/with-data", "below-node-connection-limit"} {
+		rt.handle(get, "health/checks/"+check, mgmt, s.handleHealthOK)
+	}
+	rt.handle(get, "health/checks/certificate-expiration/{within}/{unit}", mgmt, s.handleHealthOK)
+	rt.handle(get, "health/checks/port-listener/{port}", mgmt, s.handlePortListener)
+	rt.handle(get, "health/checks/protocol-listener/{protocol}", mgmt, s.handleProtocolListener)
+	rt.handle(post, "rebalance/queues", admin, s.handleHealthOK)
+
+	rt.handle(get, "mqtt/sessions", mgmt, s.handleMQTTSessions)
+	rt.handle(get, "stomp/subscriptions", mgmt, s.handleSTOMPSubscriptions)
+	rt.handle(get, "amqp10/links", mgmt, s.handleAMQP10Links)
+}
+
+// withKind records whether a binding route's destination is a queue (q) or
+// an exchange (e).
+func withKind(kind string, h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		r.SetPathValue("kind", kind)
+		h(w, r)
+	}
 }
 
 func (s *Server) authMiddleware(next http.Handler) http.Handler {
@@ -96,10 +205,6 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "not_authorized", "reason": "Not management user"})
 			return
 		}
-		if !s.authorized(u, r) {
-			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "not_authorized", "reason": "Not administrator user"})
-			return
-		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), userKey, u)))
 	})
 }
@@ -116,46 +221,6 @@ func (s *Server) isAdmin(user string) bool {
 	return s.Broker.Auth().HasTag(user, auth.TagAdministrator)
 }
 
-// authorized applies RabbitMQ's tag model to an API request: users,
-// permissions and definitions need administrator; policy changes need
-// policymaker; objects in a vhost need access to that vhost.
-func (s *Server) authorized(user string, r *http.Request) bool {
-	if s.isAdmin(user) {
-		return true
-	}
-	path := r.URL.Path
-	switch {
-	case path == "/api/whoami", path == "/api/overview":
-		return true
-	case strings.HasPrefix(path, "/api/users"), strings.HasPrefix(path, "/api/permissions"),
-		strings.HasPrefix(path, "/api/definitions"):
-		return false
-	case strings.HasPrefix(path, "/api/policies/") && r.Method != http.MethodGet:
-		if !s.Broker.Auth().HasTag(user, auth.TagPolicymaker) {
-			return false
-		}
-		return s.canAccessVHost(user, firstPathSegment(r.URL.EscapedPath(), "/api/policies/"))
-	case strings.HasPrefix(path, "/api/queues/"):
-		return s.canAccessVHost(user, firstPathSegment(r.URL.EscapedPath(), "/api/queues/"))
-	}
-	return true
-}
-
-func (s *Server) canAccessVHost(user, vhost string) bool {
-	if vhost == "" {
-		return true
-	}
-	return s.isAdmin(user) || s.Broker.Auth().HasTag(user, auth.TagMonitoring) || s.Broker.Auth().HasVHost(user, vhost)
-}
-
-func firstPathSegment(escaped, prefix string) string {
-	seg, _, _ := strings.Cut(strings.TrimPrefix(escaped, prefix), "/")
-	if v, err := url.PathUnescape(seg); err == nil {
-		return v
-	}
-	return seg
-}
-
 func remoteAddr(s string) netAddr { return netAddr(s) }
 
 type netAddr string
@@ -167,10 +232,6 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
-}
-
-func apiError(w http.ResponseWriter, status int, reason string) {
-	writeJSON(w, status, map[string]any{"error": "bad_request", "reason": reason})
 }
 
 func (s *Server) handleUI(w http.ResponseWriter, r *http.Request) {
@@ -187,18 +248,17 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.WriteString(w, "ok\n")
 }
 
-func (s *Server) handleAlarms(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, map[string]any{"status": "ok"})
-}
-
 func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	b := s.Broker
-	queues := 0
-	ready := 0
-	unacked := 0
-	consumers := 0
-	exchanges := 0
+	user := currentUser(r)
+	queues, ready, unacked, consumers, exchanges := 0, 0, 0, 0, 0
+	var vhosts []*broker.VHost
 	for _, v := range b.VHosts() {
+		if s.canSeeVHost(user, v.Name) {
+			vhosts = append(vhosts, v)
+		}
+	}
+	for _, v := range vhosts {
 		for _, q := range v.Queues() {
 			queues++
 			a, c := q.Depth()
@@ -208,33 +268,42 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		}
 		exchanges += len(v.Exchanges())
 	}
-	conns := b.Connections()
-	writeJSON(w, 200, map[string]any{
-		"management_version": s.Version,
-		"rabbitmq_version":   s.Version,
-		"product_name":       "BunnyMQ",
-		"product_version":    s.Version,
-		"cluster_name":       s.Config.NodeName,
-		"node":               s.Config.NodeName,
+	conns := s.visibleConnections(r)
+	st := b.Stats()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"management_version": s.Version, "rabbitmq_version": s.Version,
+		"product_name": "BunnyMQ", "product_version": s.Version,
+		"erlang_version": "none", "erlang_full_version": "none (BunnyMQ is written in Go)",
+		"cluster_name": b.ClusterName(), "node": s.node(),
+		"rates_mode": "basic", "disable_stats": false, "enable_queue_totals": true,
+		"default_queue_type": "classic", "cluster_tags": []any{}, "node_tags": []any{},
+		"crypto_lib_version": "Go " + runtime.Version(), "require_definition_json_extension": false,
+		"sample_retention_policies": map[string]any{
+			"global": []int{600, 60, 5}, "basic": []int{600, 60}, "detailed": []int{600},
+		},
+		"is_op_policy_updating_enabled": false,
+		"exchange_types": []map[string]any{
+			{"name": "direct", "enabled": true}, {"name": "fanout", "enabled": true},
+			{"name": "headers", "enabled": true}, {"name": "topic", "enabled": true},
+		},
 		"object_totals": map[string]any{
-			"connections": len(conns),
-			"channels":    totalChannels(conns),
-			"exchanges":   exchanges,
-			"queues":      queues,
-			"consumers":   consumers,
+			"connections": len(conns), "channels": totalChannels(conns),
+			"exchanges": exchanges, "queues": queues, "consumers": consumers,
 		},
 		"queue_totals": map[string]any{
-			"messages":                ready + unacked,
-			"messages_ready":          ready,
-			"messages_unacknowledged": unacked,
+			"messages": ready + unacked, "messages_ready": ready, "messages_unacknowledged": unacked,
+			"messages_details":                map[string]any{"rate": s.rates.rate("overview/messages", uint64(ready+unacked))},
+			"messages_ready_details":          map[string]any{"rate": s.rates.rate("overview/ready", uint64(ready))},
+			"messages_unacknowledged_details": map[string]any{"rate": s.rates.rate("overview/unacked", uint64(unacked))},
 		},
-		"message_stats": map[string]any{
-			"publish": b.Stats().Published.Load(),
-			"deliver": b.Stats().Delivered.Load(),
-			"ack":     b.Stats().Acked.Load(),
-		},
-		"listeners": s.listeners(),
-		"contexts":  []any{},
+		"message_stats": s.stats("overview", map[string]uint64{
+			"publish": st.Published.Load(), "deliver_get": st.Delivered.Load(),
+			"deliver": st.Delivered.Load(), "ack": st.Acked.Load(),
+		}),
+		"churn_rates":               map[string]any{},
+		"statistics_db_event_queue": 0,
+		"listeners":                 s.listeners(),
+		"contexts":                  s.contexts(),
 	})
 }
 
@@ -246,6 +315,9 @@ func totalChannels(conns []broker.ConnectionInfo) int {
 	return n
 }
 
+// listeners reports the enabled listeners like RabbitMQ's overview does. TLS
+// listeners are only reported when a certificate is configured, because they
+// are not started without one.
 func (s *Server) listeners() []map[string]any {
 	out := []map[string]any{}
 	add := func(name, addr string) {
@@ -256,18 +328,43 @@ func (s *Server) listeners() []map[string]any {
 		if err != nil {
 			return
 		}
+		if host == "" {
+			host = "::"
+		}
 		out = append(out, map[string]any{
-			"node": s.Config.NodeName, "protocol": name,
-			"ip_address": host, "port": port,
+			"node": s.node(), "protocol": name, "ip_address": host, "port": port,
 		})
 	}
-	add("amqp", s.Config.AMQPListen)
-	add("mqtt", s.Config.MQTTListen)
-	add("stomp", s.Config.STOMPListen)
-	add("http", s.Config.MGMTListen)
-	add("web-stomp", s.Config.WebSTOMPListen)
-	add("web-mqtt", s.Config.WebMQTTListen)
+	cfg := s.Config
+	tls := cfg.TLSCert != "" && cfg.TLSKey != ""
+	add("amqp", cfg.AMQPListen)
+	if tls {
+		add("amqp/ssl", cfg.AMQPTLSListen)
+	}
+	add("mqtt", cfg.MQTTListen)
+	if tls {
+		add("mqtt/ssl", cfg.MQTTTLSListen)
+	}
+	add("stomp", cfg.STOMPListen)
+	if tls {
+		add("stomp/ssl", cfg.STOMPTLSListen)
+	}
+	add("http", cfg.MGMTListen)
+	add("http/web-stomp", cfg.WebSTOMPListen)
+	add("http/web-mqtt", cfg.WebMQTTListen)
+	add("http/prometheus", cfg.PrometheusListen)
 	return out
+}
+
+func (s *Server) contexts() []map[string]any {
+	host, port, err := splitHostPort(s.Config.MGMTListen)
+	if err != nil {
+		return []map[string]any{}
+	}
+	if host == "" {
+		host = "::"
+	}
+	return []map[string]any{{"node": s.node(), "description": "RabbitMQ Management", "path": "/", "ip": host, "port": strconv.Itoa(port)}}
 }
 
 func splitHostPort(addr string) (string, int, error) {
@@ -285,33 +382,6 @@ func netSplitHostPort(addr string) (string, string, error) {
 		return addr, "", fmt.Errorf("invalid address")
 	}
 	return addr[:i], addr[i+1:], nil
-}
-
-func (s *Server) handleConnections(w http.ResponseWriter, r *http.Request) {
-	conns := s.Broker.Connections()
-	out := make([]map[string]any, 0, len(conns))
-	for _, c := range conns {
-		out = append(out, map[string]any{
-			"name": c.Remote, "node": s.Config.NodeName, "user": c.User,
-			"vhost": c.VHost, "protocol": c.Protocol, "channels": c.Channels,
-			"state": c.State, "connected_at": c.Since.UnixMilli(),
-			"peer_host": hostOnly(c.Remote), "host": hostOnly(c.Remote),
-			"details": nonNilMap(c.Details),
-		})
-	}
-	writeJSON(w, 200, out)
-}
-
-func hostOnly(addr string) string {
-	host, _, err := netSplitHostPort(addr)
-	if err != nil {
-		return addr
-	}
-	return host
-}
-
-func (s *Server) handleChannels(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, []any{})
 }
 
 func nonNilMap(m map[string]any) map[string]any {
@@ -390,68 +460,6 @@ func (s *Server) handleAMQP10Links(w http.ResponseWriter, r *http.Request) {
 	s.protocolSubscriptions(w, "AMQP 1.0")
 }
 
-func (s *Server) handleNodes(w http.ResponseWriter, r *http.Request) {
-	var m runtime.MemStats
-	runtime.ReadMemStats(&m)
-	writeJSON(w, 200, []map[string]any{{
-		"name": s.Config.NodeName, "type": "disc", "running": true,
-		"mem_used": m.Alloc, "mem_limit": m.Sys, "uptime": time.Since(s.Broker.Stats().Started).Milliseconds(),
-		"versions": map[string]any{"rabbitmq": s.Version, "erlang": "none", "go": runtime.Version()},
-		"os":       map[string]any{"name": runtime.GOOS, "arch": runtime.GOARCH},
-	}})
-}
-
-func (s *Server) handleExchanges(w http.ResponseWriter, r *http.Request) {
-	out := []map[string]any{}
-	for _, v := range s.Broker.VHosts() {
-		for _, e := range v.Exchanges() {
-			out = append(out, map[string]any{
-				"name": e.Name, "vhost": v.Name, "type": e.Type,
-				"durable": e.Durable, "auto_delete": e.AutoDelete,
-				"internal": e.Internal, "arguments": nonNilTable(e.Args),
-			})
-		}
-	}
-	sort.Slice(out, func(i, j int) bool {
-		a := fmt.Sprint(out[i]["vhost"], out[i]["name"])
-		b := fmt.Sprint(out[j]["vhost"], out[j]["name"])
-		return a < b
-	})
-	writeJSON(w, 200, out)
-}
-
-func (s *Server) handleQueues(w http.ResponseWriter, r *http.Request) {
-	out := []map[string]any{}
-	for _, v := range s.Broker.VHosts() {
-		for _, q := range v.Queues() {
-			out = append(out, queueJSON(v, q))
-		}
-	}
-	writeJSON(w, 200, out)
-}
-
-func queueJSON(v *broker.VHost, q *broker.Queue) map[string]any {
-	ready, unacked := q.Depth()
-	consumers := q.Consumers()
-	details := make([]map[string]any, 0, len(consumers))
-	for _, c := range consumers {
-		details = append(details, map[string]any{
-			"consumer_tag": c.Tag, "ack_required": !c.NoAck,
-			"exclusive": c.Exclusive, "prefetch_count": c.Prefetch,
-			"priority": c.Priority,
-		})
-	}
-	opts := q.Options()
-	return map[string]any{
-		"name": q.Name, "vhost": v.Name, "node": "bunnymq",
-		"durable": q.Durable, "auto_delete": q.AutoDelete, "exclusive": q.Exclusive,
-		"arguments": nonNilTable(q.Args), "type": opts.QueueType,
-		"state": "running", "messages": ready + unacked,
-		"messages_ready": ready, "messages_unacknowledged": unacked,
-		"consumers": len(consumers), "consumer_details": details,
-	}
-}
-
 func nonNilTable(t model.Table) model.Table {
 	if t == nil {
 		return model.Table{}
@@ -459,199 +467,36 @@ func nonNilTable(t model.Table) model.Table {
 	return t
 }
 
-func (s *Server) findQueue(vhost, name string) (*broker.VHost, *broker.Queue, bool) {
-	v, ok := s.Broker.VHost(vhost)
-	if !ok {
-		return nil, nil, false
-	}
-	q, ok := v.Queue(name)
-	return v, q, ok
-}
-
-// handleQueuePath parses /api/queues/<url-escaped-vhost>/<url-escaped-name>
-// and its subresources. Encoding the vhost as %2F is the RabbitMQ convention.
-func (s *Server) handleQueuePath(w http.ResponseWriter, r *http.Request) {
-	escaped := strings.TrimPrefix(r.URL.EscapedPath(), "/api/queues/")
-	if escaped == "" {
-		s.handleQueues(w, r)
-		return
-	}
-	parts := strings.Split(escaped, "/")
-	for i := range parts {
-		if v, err := url.PathUnescape(parts[i]); err == nil {
-			parts[i] = v
-		}
-	}
-	if len(parts) < 2 {
-		apiError(w, 404, "queue not found")
-		return
-	}
-	vhost, name := parts[0], parts[1]
-	switch {
-	case len(parts) == 2 && r.Method == http.MethodGet:
-		s.handleQueue(w, r, vhost, name)
-	case len(parts) == 2 && r.Method == http.MethodDelete:
-		s.handleQueueDelete(w, r, vhost, name)
-	case len(parts) == 2 && r.Method == http.MethodPut:
-		s.handleQueuePut(w, r, vhost, name)
-	case len(parts) == 3 && parts[2] == "get" && r.Method == http.MethodPost:
-		s.handleQueueGet(w, r, vhost, name)
-	case len(parts) == 3 && parts[2] == "contents" && r.Method == http.MethodDelete:
-		s.handleQueuePurge(w, r, vhost, name)
-	case len(parts) == 3 && parts[2] == "purge" && r.Method == http.MethodPost:
-		s.handleQueuePurge(w, r, vhost, name)
-	default:
-		apiError(w, 404, "not found")
-	}
-}
-
-func (s *Server) handleQueue(w http.ResponseWriter, r *http.Request, vhost, name string) {
-	v, q, ok := s.findQueue(vhost, name)
-	if !ok {
-		apiError(w, 404, "queue not found")
-		return
-	}
-	writeJSON(w, 200, queueJSON(v, q))
-}
-
-func (s *Server) handleQueuePut(w http.ResponseWriter, r *http.Request, vhost, name string) {
-	v, ok := s.Broker.VHost(vhost)
-	if !ok {
-		apiError(w, 404, "vhost not found")
-		return
-	}
-	var req struct {
-		Durable    bool        `json:"durable"`
-		AutoDelete bool        `json:"auto_delete"`
-		Arguments  model.Table `json:"arguments"`
-	}
-	body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
-	if len(body) > 0 {
-		if err := json.Unmarshal(body, &req); err != nil {
-			apiError(w, 400, err.Error())
+func (s *Server) handleDefinitionsGet(w http.ResponseWriter, r *http.Request) {
+	vhost := r.PathValue("vhost")
+	if vhost != "" {
+		if _, ok := s.Broker.VHost(vhost); !ok {
+			notFound(w)
 			return
 		}
 	}
-	_, err := v.DeclareQueue(name, false, req.Durable, false, req.AutoDelete, req.Arguments, "")
-	if err != nil {
-		apiError(w, 409, err.Text)
-		return
-	}
-	w.WriteHeader(http.StatusCreated)
-}
-
-func (s *Server) handleQueueDelete(w http.ResponseWriter, r *http.Request, vhost, name string) {
-	v, _, ok := s.findQueue(vhost, name)
-	if !ok {
-		apiError(w, 404, "queue not found")
-		return
-	}
-	ifUnused := r.URL.Query().Get("if-unused") == "true"
-	ifEmpty := r.URL.Query().Get("if-empty") == "true"
-	if err := v.DeleteQueue(name, ifUnused, ifEmpty); err != nil {
-		apiError(w, 409, err.Text)
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
-}
-
-func (s *Server) handleQueuePurge(w http.ResponseWriter, r *http.Request, vhost, name string) {
-	v, _, ok := s.findQueue(vhost, name)
-	if !ok {
-		apiError(w, 404, "queue not found")
-		return
-	}
-	n, err := v.PurgeQueue(name)
-	if err != nil {
-		apiError(w, 409, err.Text)
-		return
-	}
-	writeJSON(w, 200, map[string]any{"messages": n})
-}
-
-func (s *Server) handleQueueGet(w http.ResponseWriter, r *http.Request, vhost, name string) {
-	_, q, ok := s.findQueue(vhost, name)
-	if !ok {
-		apiError(w, 404, "queue not found")
-		return
-	}
-	var req struct {
-		Count    int    `json:"count"`
-		AckMode  string `json:"ackmode"`
-		Encoding string `json:"encoding"`
-	}
-	body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
-	if len(body) > 0 {
-		_ = json.Unmarshal(body, &req)
-	}
-	if req.Count <= 0 {
-		req.Count = 1
-	}
-	if req.Count > 1000 {
-		req.Count = 1000
-	}
-	requeue := true
-	switch req.AckMode {
-	case "ack_requeue_false", "reject_requeue_false":
-		requeue = false
-	}
-	out := []map[string]any{}
-	for i := 0; i < req.Count; i++ {
-		e, ok := q.GetForManagement(requeue)
-		if !ok {
-			break
-		}
-		var payload string
-		encoding := "string"
-		if req.Encoding == "base64" {
-			payload = base64.StdEncoding.EncodeToString(e.Message.Body)
-			encoding = "base64"
-		} else {
-			payload = string(e.Message.Body)
-		}
-		ready, _ := q.Depth()
-		out = append(out, map[string]any{
-			"payload": payload, "payload_encoding": encoding,
-			"exchange": e.Message.Exchange, "routing_key": e.Message.RoutingKey,
-			"properties": e.Message.Properties, "headers": nonNilTable(e.Message.Properties.Headers),
-			"message_count": ready,
-		})
-	}
-	writeJSON(w, 200, out)
-}
-
-func (s *Server) handleBindings(w http.ResponseWriter, r *http.Request) {
-	out := []map[string]any{}
-	for _, v := range s.Broker.VHosts() {
-		for _, e := range v.Exchanges() {
-			for _, b := range e.Bindings() {
-				out = append(out, map[string]any{
-					"source": e.Name, "vhost": v.Name, "destination": b.Destination,
-					"destination_type": b.DestinationType, "routing_key": b.RoutingKey,
-					"arguments": nonNilTable(b.Args), "properties_key": b.RoutingKey,
-				})
-			}
-		}
-	}
-	writeJSON(w, 200, out)
-}
-
-func (s *Server) handleDefinitionsGet(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, ExportDefinitions(s.Broker, s.Version, ""))
+	writeJSON(w, http.StatusOK, ExportDefinitions(s.Broker, s.Version, vhost))
 }
 
 func (s *Server) handleDefinitionsPost(w http.ResponseWriter, r *http.Request) {
+	vhost := r.PathValue("vhost")
+	if vhost != "" {
+		if _, ok := s.Broker.VHost(vhost); !ok {
+			notFound(w)
+			return
+		}
+	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, 64<<20))
 	if err != nil {
-		apiError(w, 400, err.Error())
+		badRequest(w, err.Error())
 		return
 	}
-	warnings, err := ImportDefinitions(s.Broker, body, "")
+	warnings, err := ImportDefinitions(s.Broker, body, vhost)
 	for _, warning := range warnings {
 		s.logWarn("definitions import", "warning", warning)
 	}
 	if err != nil {
-		apiError(w, 400, err.Error())
+		badRequest(w, err.Error())
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -664,12 +509,12 @@ func (s *Server) logWarn(msg string, args ...any) {
 }
 
 func (s *Server) handleWhoami(w http.ResponseWriter, r *http.Request) {
-	user, _ := r.Context().Value(userKey).(string)
+	user := currentUser(r)
 	tags := []string{}
-	if u, ok := s.Broker.Auth().Get(user); ok {
+	if u, ok := s.Broker.Auth().Get(user); ok && u.Tags != nil {
 		tags = u.Tags
 	}
-	writeJSON(w, 200, map[string]any{"name": user, "tags": tags, "is_admin": s.isAdmin(user)})
+	writeJSON(w, http.StatusOK, map[string]any{"name": user, "tags": tags, "is_admin": s.isAdmin(user), "is_internal_user": true})
 }
 
 func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
@@ -677,7 +522,31 @@ func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
 	for _, u := range s.Broker.Auth().List() {
 		out = append(out, userJSON(u))
 	}
-	writeJSON(w, 200, out)
+	writeList(w, r, out)
+}
+
+func (s *Server) handleUsersWithoutPermissions(w http.ResponseWriter, r *http.Request) {
+	out := []map[string]any{}
+	for _, u := range s.Broker.Auth().List() {
+		if len(u.Permissions) == 0 {
+			out = append(out, userJSON(u))
+		}
+	}
+	writeList(w, r, out)
+}
+
+func (s *Server) handleUsersBulkDelete(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Users []string `json:"users"`
+	}
+	if err := readBody(r, &req); err != nil {
+		badRequest(w, err.Error())
+		return
+	}
+	for _, name := range req.Users {
+		_ = s.Broker.Auth().Delete(name)
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // tagList accepts RabbitMQ's comma-separated tag string or a JSON array.
@@ -705,10 +574,10 @@ func (t *tagList) UnmarshalJSON(b []byte) error {
 func (s *Server) handleUserGet(w http.ResponseWriter, r *http.Request) {
 	u, ok := s.Broker.Auth().Get(r.PathValue("name"))
 	if !ok {
-		writeJSON(w, 404, map[string]any{"error": "Object Not Found", "reason": "Not Found"})
+		notFound(w)
 		return
 	}
-	writeJSON(w, 200, userJSON(u))
+	writeJSON(w, http.StatusOK, userJSON(u))
 }
 
 func userJSON(u auth.User) map[string]any {
@@ -720,7 +589,7 @@ func userJSON(u auth.User) map[string]any {
 	if tags == nil {
 		tags = []string{}
 	}
-	out := map[string]any{"name": u.Name, "tags": tags, "password_hash": hash}
+	out := map[string]any{"name": u.Name, "tags": tags, "password_hash": hash, "limits": map[string]any{}}
 	if algorithm != "" {
 		out["hashing_algorithm"] = algorithm
 	}
@@ -740,13 +609,13 @@ func (s *Server) handleUserPut(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 	if len(body) > 0 {
 		if err := json.Unmarshal(body, &req); err != nil {
-			apiError(w, 400, err.Error())
+			badRequest(w, err.Error())
 			return
 		}
 	}
 	_, existed := s.Broker.Auth().Get(name)
 	if !existed && req.Password == nil && req.PasswordHash == nil {
-		apiError(w, 400, "password or password_hash must be set")
+		badRequest(w, "password or password_hash must be set")
 		return
 	}
 	err := s.Broker.Auth().Update(name, func(u *auth.User) error {
@@ -760,7 +629,7 @@ func (s *Server) handleUserPut(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 	if err != nil {
-		apiError(w, 400, err.Error())
+		badRequest(w, err.Error())
 		return
 	}
 	if existed {
@@ -770,47 +639,54 @@ func (s *Server) handleUserPut(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusCreated)
 }
 
-// handlePermissionPath serves /api/permissions/<escaped-vhost>/<user>. The
-// path is split before unescaping so the default vhost can be written %2F.
-func (s *Server) handlePermissionPath(w http.ResponseWriter, r *http.Request) {
-	parts := strings.Split(strings.TrimPrefix(r.URL.EscapedPath(), "/api/permissions/"), "/")
-	if len(parts) != 2 {
-		writeJSON(w, 404, map[string]any{"error": "Object Not Found", "reason": "Not Found"})
+func (s *Server) handleUserDelete(w http.ResponseWriter, r *http.Request) {
+	if err := s.Broker.Auth().Delete(r.PathValue("name")); err != nil {
+		notFound(w)
 		return
 	}
-	for i := range parts {
-		if v, err := url.PathUnescape(parts[i]); err == nil {
-			parts[i] = v
-		}
-	}
-	vhost, user := parts[0], parts[1]
-	switch r.Method {
-	case http.MethodGet:
-		s.handlePermissionGet(w, vhost, user)
-	case http.MethodPut:
-		s.handlePermissionPut(w, r, vhost, user)
-	default:
-		s.handlePermissionDelete(w, vhost, user)
-	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *Server) handlePermissionGet(w http.ResponseWriter, vhost, user string) {
-	u, ok := s.Broker.Auth().Get(user)
-	if ok {
+func (s *Server) handleUserPermissions(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.Broker.Auth().Get(r.PathValue("name"))
+	if !ok {
+		notFound(w)
+		return
+	}
+	out := []map[string]any{}
+	for _, p := range u.Permissions {
+		out = append(out, permissionJSON(u.Name, p))
+	}
+	writeList(w, r, out)
+}
+
+func (s *Server) handlePermissions(w http.ResponseWriter, r *http.Request) {
+	out := []map[string]any{}
+	for _, u := range s.Broker.Auth().List() {
+		for _, p := range u.Permissions {
+			out = append(out, permissionJSON(u.Name, p))
+		}
+	}
+	writeList(w, r, out)
+}
+
+func (s *Server) handlePermissionGet(w http.ResponseWriter, r *http.Request) {
+	vhost, user := r.PathValue("vhost"), r.PathValue("user")
+	if u, ok := s.Broker.Auth().Get(user); ok {
 		for _, p := range u.Permissions {
 			if p.VHost == vhost {
-				writeJSON(w, 200, map[string]any{"user": u.Name, "vhost": p.VHost,
-					"configure": p.Configure, "write": p.Write, "read": p.Read})
+				writeJSON(w, http.StatusOK, permissionJSON(u.Name, p))
 				return
 			}
 		}
 	}
-	writeJSON(w, 404, map[string]any{"error": "Object Not Found", "reason": "Not Found"})
+	notFound(w)
 }
 
-func (s *Server) handlePermissionPut(w http.ResponseWriter, r *http.Request, vhost, user string) {
+func (s *Server) handlePermissionPut(w http.ResponseWriter, r *http.Request) {
+	vhost, user := r.PathValue("vhost"), r.PathValue("user")
 	if _, ok := s.Broker.VHost(vhost); !ok {
-		apiError(w, 400, "vhost "+vhost+" does not exist")
+		badRequest(w, "vhost "+vhost+" does not exist")
 		return
 	}
 	var req struct {
@@ -818,20 +694,18 @@ func (s *Server) handlePermissionPut(w http.ResponseWriter, r *http.Request, vho
 		Write     string `json:"write"`
 		Read      string `json:"read"`
 	}
-	body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
-	if err := json.Unmarshal(body, &req); err != nil {
-		apiError(w, 400, err.Error())
+	if err := readBody(r, &req); err != nil {
+		badRequest(w, err.Error())
 		return
 	}
-	u, ok := s.Broker.Auth().Get(user)
 	existed := false
-	if ok {
+	if u, ok := s.Broker.Auth().Get(user); ok {
 		for _, p := range u.Permissions {
 			existed = existed || p.VHost == vhost
 		}
 	}
 	if err := s.Broker.Auth().SetPermission(user, auth.Permission{VHost: vhost, Configure: req.Configure, Write: req.Write, Read: req.Read}); err != nil {
-		apiError(w, 400, err.Error())
+		badRequest(w, err.Error())
 		return
 	}
 	if existed {
@@ -841,43 +715,39 @@ func (s *Server) handlePermissionPut(w http.ResponseWriter, r *http.Request, vho
 	w.WriteHeader(http.StatusCreated)
 }
 
-func (s *Server) handlePermissionDelete(w http.ResponseWriter, vhost, user string) {
-	if err := s.Broker.Auth().DeletePermission(user, vhost); err != nil {
-		writeJSON(w, 404, map[string]any{"error": "Object Not Found", "reason": "Not Found"})
+func (s *Server) handlePermissionDelete(w http.ResponseWriter, r *http.Request) {
+	if err := s.Broker.Auth().DeletePermission(r.PathValue("user"), r.PathValue("vhost")); err != nil {
+		notFound(w)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *Server) handleUserDelete(w http.ResponseWriter, r *http.Request) {
-	if err := s.Broker.Auth().Delete(r.PathValue("name")); err != nil {
-		apiError(w, 404, err.Error())
+func (s *Server) handlePolicies(w http.ResponseWriter, r *http.Request) {
+	vhosts, ok := s.visibleVHosts(r)
+	if !ok {
+		notFound(w)
 		return
 	}
-	writeJSON(w, 204, nil)
-}
-
-func (s *Server) handlePermissions(w http.ResponseWriter, r *http.Request) {
 	out := []map[string]any{}
-	for _, u := range s.Broker.Auth().List() {
-		for _, p := range u.Permissions {
-			out = append(out, map[string]any{
-				"user": u.Name, "vhost": p.VHost, "configure": p.Configure,
-				"write": p.Write, "read": p.Read,
-			})
-		}
-	}
-	writeJSON(w, 200, out)
-}
-
-func (s *Server) handlePolicies(w http.ResponseWriter, r *http.Request) {
-	out := []map[string]any{}
-	for _, v := range s.Broker.VHosts() {
+	for _, v := range vhosts {
 		for _, p := range v.Policies() {
 			out = append(out, policyJSON(v.Name, p))
 		}
 	}
-	writeJSON(w, 200, out)
+	writeList(w, r, out)
+}
+
+func (s *Server) handlePolicyGet(w http.ResponseWriter, r *http.Request) {
+	if v, ok := s.Broker.VHost(r.PathValue("vhost")); ok {
+		for _, p := range v.Policies() {
+			if p.Name == r.PathValue("name") {
+				writeJSON(w, http.StatusOK, policyJSON(v.Name, p))
+				return
+			}
+		}
+	}
+	notFound(w)
 }
 
 func policyJSON(vhost string, p broker.Policy) map[string]any {
@@ -888,28 +758,10 @@ func policyJSON(vhost string, p broker.Policy) map[string]any {
 	}
 }
 
-func (s *Server) handlePolicyPath(w http.ResponseWriter, r *http.Request) {
-	parts := strings.Split(strings.TrimPrefix(r.URL.EscapedPath(), "/api/policies/"), "/")
-	for i := range parts {
-		if v, err := url.PathUnescape(parts[i]); err == nil {
-			parts[i] = v
-		}
-	}
-	if len(parts) != 2 {
-		apiError(w, 404, "policy not found")
-		return
-	}
-	if r.Method == http.MethodPut {
-		s.handlePolicyPut(w, r, parts[0], parts[1])
-	} else {
-		s.handlePolicyDelete(w, r, parts[0], parts[1])
-	}
-}
-
-func (s *Server) handlePolicyPut(w http.ResponseWriter, r *http.Request, vhost, name string) {
-	v, ok := s.Broker.VHost(vhost)
+func (s *Server) handlePolicyPut(w http.ResponseWriter, r *http.Request) {
+	v, ok := s.Broker.VHost(r.PathValue("vhost"))
 	if !ok {
-		apiError(w, 404, "vhost not found")
+		notFound(w)
 		return
 	}
 	var req struct {
@@ -918,34 +770,46 @@ func (s *Server) handlePolicyPut(w http.ResponseWriter, r *http.Request, vhost, 
 		Priority   int         `json:"priority"`
 		Definition model.Table `json:"definition"`
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
-	if err != nil {
-		apiError(w, 400, err.Error())
+	if err := readBody(r, &req); err != nil {
+		badRequest(w, err.Error())
 		return
 	}
-	if err := json.Unmarshal(body, &req); err != nil {
-		apiError(w, 400, err.Error())
-		return
+	name := r.PathValue("name")
+	existed := false
+	for _, p := range v.Policies() {
+		existed = existed || p.Name == name
 	}
-	p := broker.Policy{Name: name, Pattern: req.Pattern, ApplyTo: req.ApplyTo, Priority: req.Priority, Definition: req.Definition}
+	p := broker.Policy{Name: name, Pattern: req.Pattern, ApplyTo: req.ApplyTo, Priority: req.Priority, Definition: normalizeTable(req.Definition)}
 	if err := v.SetPolicy(p); err != nil {
-		apiError(w, 409, err.Text)
+		brokerError(w, err)
+		return
+	}
+	if existed {
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	w.WriteHeader(http.StatusCreated)
 }
 
-func (s *Server) handlePolicyDelete(w http.ResponseWriter, r *http.Request, vhost, name string) {
-	v, ok := s.Broker.VHost(vhost)
+func (s *Server) handlePolicyDelete(w http.ResponseWriter, r *http.Request) {
+	v, ok := s.Broker.VHost(r.PathValue("vhost"))
 	if !ok {
-		apiError(w, 404, "vhost not found")
+		notFound(w)
 		return
 	}
-	if err := v.DeletePolicy(name); err != nil {
-		apiError(w, 404, err.Text)
+	if err := v.DeletePolicy(r.PathValue("name")); err != nil {
+		notFound(w)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleVHostChannels(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.Broker.VHost(r.PathValue("vhost")); !ok {
+		notFound(w)
+		return
+	}
+	writeList(w, r, s.channels(r))
 }
 
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
