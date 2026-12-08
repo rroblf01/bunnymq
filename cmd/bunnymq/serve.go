@@ -1,0 +1,314 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/rroblf01/bunnymq/internal/amqp"
+	"github.com/rroblf01/bunnymq/internal/amqp10"
+	"github.com/rroblf01/bunnymq/internal/auth"
+	"github.com/rroblf01/bunnymq/internal/broker"
+	"github.com/rroblf01/bunnymq/internal/config"
+	"github.com/rroblf01/bunnymq/internal/mgmt"
+	"github.com/rroblf01/bunnymq/internal/mqtt"
+	"github.com/rroblf01/bunnymq/internal/stomp"
+	"github.com/rroblf01/bunnymq/internal/store"
+	"github.com/rroblf01/bunnymq/internal/transport"
+	"github.com/rroblf01/bunnymq/internal/websocket"
+)
+
+// legacyDataDir is where BunnyMQ v1.0 images kept their data.
+const legacyDataDir = "/var/lib/bunnymq"
+
+func runServeArgs(args []string) {
+	fs := flag.NewFlagSet("serve", flag.ExitOnError)
+	cfgPath := fs.String("config", "", "path to a BunnyMQ JSON configuration file")
+	_ = fs.Parse(args)
+	runServe(*cfgPath)
+}
+
+func loadConfig(path string) *config.Config {
+	cfg, err := config.Load(path)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "config:", err)
+		os.Exit(1)
+	}
+	if cfg.PasswordHashing != "" {
+		auth.HashingModule = cfg.PasswordHashing
+	}
+	return cfg
+}
+
+func seedUsers(cfg *config.Config) []auth.SeedUser {
+	var seeds []auth.SeedUser
+	// Like RabbitMQ, the default user is not created when boot definitions
+	// declare users.
+	if cfg.LoadDefinitions == "" || !mgmt.DefinitionsHaveUsers(cfg.LoadDefinitions) {
+		seeds = append(seeds, auth.SeedUser{
+			Name: cfg.DefaultUser, Password: cfg.DefaultPass, VHost: cfg.DefaultVHost,
+			Tags:      cfg.DefaultUserTags,
+			Configure: cfg.DefaultPermissions.Configure,
+			Write:     cfg.DefaultPermissions.Write,
+			Read:      cfg.DefaultPermissions.Read,
+		})
+	}
+	for _, u := range cfg.Users {
+		seeds = append(seeds, auth.SeedUser{Name: u.Name, Password: u.Password, VHost: u.VHost})
+	}
+	return seeds
+}
+
+// openBroker opens the data directory, users and broker core.
+func openBroker(cfg *config.Config) (*broker.Broker, error) {
+	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
+		return nil, fmt.Errorf("cannot create data directory: %w", err)
+	}
+	au, err := auth.New(cfg.DataDir, seedUsers(cfg), cfg.LoopbackUsers)
+	if err != nil {
+		return nil, fmt.Errorf("cannot initialize users: %w", err)
+	}
+	st, err := store.New(cfg.DataDir)
+	if err != nil {
+		return nil, fmt.Errorf("cannot initialize store: %w", err)
+	}
+	return broker.New(broker.Config{DefaultVHost: cfg.DefaultVHost, SyncWrites: cfg.SyncWrites, NodeName: cfg.NodeName}, st, au)
+}
+
+// resolveDataDir keeps data written by BunnyMQ v1.0 images in use, and warns
+// when a volume holds RabbitMQ's own data, which BunnyMQ cannot read.
+func resolveDataDir(cfg *config.Config, logger *slog.Logger) {
+	if !exists(filepath.Join(cfg.DataDir, "meta.json")) && cfg.DataDir != legacyDataDir &&
+		exists(filepath.Join(legacyDataDir, "meta.json")) {
+		logger.Warn("using data written by an earlier BunnyMQ release; move it to the new data directory",
+			"data_dir", legacyDataDir, "new_data_dir", cfg.DataDir)
+		cfg.DataDir = legacyDataDir
+	}
+	for _, dir := range []string{filepath.Join(cfg.DataDir, "mnesia"), filepath.Join(filepath.Dir(cfg.DataDir), "mnesia")} {
+		if exists(dir) {
+			logger.Warn("found a RabbitMQ data directory; BunnyMQ cannot read RabbitMQ's database. "+
+				"Export definitions from RabbitMQ (rabbitmqctl export_definitions) and load them with load_definitions",
+				"path", dir)
+		}
+	}
+}
+
+func exists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+func buildTLS(cfg *config.Config) (*tls.Config, error) {
+	if cfg.TLSCert == "" || cfg.TLSKey == "" {
+		return nil, nil
+	}
+	cert, err := tls.LoadX509KeyPair(cfg.TLSCert, cfg.TLSKey)
+	if err != nil {
+		return nil, err
+	}
+	tc := &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
+	if cfg.TLSClientCA != "" {
+		pem, err := os.ReadFile(cfg.TLSClientCA)
+		if err != nil {
+			return nil, err
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(pem) {
+			return nil, errors.New("no certificates found in " + cfg.TLSClientCA)
+		}
+		tc.ClientCAs = pool
+		// ssl_options.verify / fail_if_no_peer_cert, as in RabbitMQ.
+		switch {
+		case cfg.TLSVerifyPeer && cfg.TLSFailIfNoPeerCert:
+			tc.ClientAuth = tls.RequireAndVerifyClientCert
+		case cfg.TLSVerifyPeer:
+			tc.ClientAuth = tls.VerifyClientCertIfGiven
+		}
+	}
+	return tc, nil
+}
+
+func vhostOr(v, fallback string) string {
+	if v == "" {
+		return fallback
+	}
+	return v
+}
+
+func runServe(cfgPath string) {
+	cfg := loadConfig(cfgPath)
+	logger := newLogger(cfg.LogLevel)
+	logger.Info("starting BunnyMQ", "version", version, "node", cfg.NodeName)
+	for _, w := range cfg.Warnings {
+		logger.Warn("configuration", "warning", w)
+	}
+	resolveDataDir(cfg, logger)
+	logger.Info("data directory", "path", cfg.DataDir)
+
+	b, err := openBroker(cfg)
+	if err != nil {
+		logger.Error("cannot start", "error", err)
+		os.Exit(1)
+	}
+	if cfg.ClusterName != "" {
+		_ = b.SetClusterName(cfg.ClusterName)
+	}
+	for _, v := range cfg.VHosts {
+		if v != "" {
+			_ = b.DeclareVHost(v)
+		}
+	}
+	if cfg.LoadDefinitions != "" {
+		warnings, err := mgmt.LoadDefinitionsPath(b, cfg.LoadDefinitions)
+		for _, w := range warnings {
+			logger.Warn("definitions", "warning", w)
+		}
+		if err != nil {
+			logger.Error("cannot load definitions", "path", cfg.LoadDefinitions, "error", err)
+			os.Exit(1)
+		}
+		logger.Info("definitions loaded", "path", cfg.LoadDefinitions)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	tlsCfg, err := buildTLS(cfg)
+	if err != nil {
+		logger.Error("cannot load TLS configuration", "error", err)
+		os.Exit(1)
+	}
+
+	amqpSrv := &amqp.Server{
+		Broker: b,
+		Config: amqp.ServerConfig{
+			FrameMax: cfg.FrameMax, ChannelMax: cfg.ChannelMax,
+			Heartbeat: cfg.Heartbeat, MaxMessageSize: cfg.MaxMessageSize,
+			Version: version, NodeName: cfg.NodeName, ClusterName: b.ClusterName(),
+		},
+	}
+	amqp10Srv := &amqp10.Server{Broker: b, VHost: cfg.DefaultVHost, Version: version, Log: logger, MaxFrame: cfg.FrameMax}
+	mqttSrv := &mqtt.Server{Broker: b, VHost: vhostOr(cfg.MQTTVHost, cfg.DefaultVHost), Version: version, Log: logger}
+	stompSrv := &stomp.Server{Broker: b, VHost: vhostOr(cfg.STOMPVHost, cfg.DefaultVHost), Version: version, Log: logger}
+
+	var wg sync.WaitGroup
+	var startErr error
+	var startMu sync.Mutex
+	listen := func(name, addr string, tc *tls.Config, h transport.Handler) {
+		if addr == "" {
+			return
+		}
+		ln, err := transport.Bind(addr, tc)
+		if err != nil {
+			startMu.Lock()
+			startErr = fmt.Errorf("%s listener %s: %w", name, addr, err)
+			startMu.Unlock()
+			return
+		}
+		logger.Info("started listener", "protocol", name, "addr", addr, "tls", tc != nil)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			transport.Serve(ctx, ln, logger, h)
+		}()
+	}
+	listen("amqp", cfg.AMQPListen, nil, transport.ServeAMQP(amqpSrv, amqp10Srv.Serve, logger))
+	listen("mqtt", cfg.MQTTListen, nil, transport.ServePlain(mqttSrv.Serve))
+	listen("stomp", cfg.STOMPListen, nil, transport.ServePlain(stompSrv.Serve))
+	if tlsCfg != nil {
+		listen("amqp/ssl", cfg.AMQPTLSListen, tlsCfg, transport.ServeAMQP(amqpSrv, amqp10Srv.Serve, logger))
+		listen("mqtt/ssl", cfg.MQTTTLSListen, tlsCfg, transport.ServePlain(mqttSrv.Serve))
+		listen("stomp/ssl", cfg.STOMPTLSListen, tlsCfg, transport.ServePlain(stompSrv.Serve))
+	}
+
+	var httpServers []*http.Server
+	serveHTTP := func(name, addr string, tc *tls.Config, h http.Handler) {
+		if addr == "" {
+			return
+		}
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			startMu.Lock()
+			startErr = fmt.Errorf("%s listener %s: %w", name, addr, err)
+			startMu.Unlock()
+			return
+		}
+		if tc != nil {
+			ln = tls.NewListener(ln, tc)
+		}
+		srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second}
+		httpServers = append(httpServers, srv)
+		logger.Info("started listener", "protocol", name, "addr", addr, "tls", tc != nil)
+		go func() {
+			if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				logger.Error("http server failed", "protocol", name, "error", err)
+			}
+		}()
+	}
+	wsHandler := func(protocols []string, serve func(*websocket.Conn)) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ws, err := websocket.Upgrade(w, r, protocols)
+			if err != nil {
+				return
+			}
+			serve(ws)
+		})
+	}
+	serveHTTP("http/web-stomp", cfg.WebSTOMPListen, tlsCfg, wsHandler([]string{"v12.stomp", "v11.stomp", "v10.stomp"}, func(ws *websocket.Conn) {
+		stompSrv.Serve(ws, bufio.NewReader(ws))
+	}))
+	serveHTTP("http/web-mqtt", cfg.WebMQTTListen, tlsCfg, wsHandler([]string{"mqtt", "mqttv3.1", "mqttv3.1.1"}, func(ws *websocket.Conn) {
+		mqttSrv.Serve(ws, bufio.NewReader(ws))
+	}))
+	m := &mgmt.Server{Broker: b, Config: cfg, Log: logger, Version: version}
+	serveHTTP("http", cfg.MGMTListen, nil, m.Handler())
+
+	if startErr != nil {
+		logger.Error("cannot start", "error", startErr)
+		b.Close()
+		os.Exit(1)
+	}
+	// Tools such as Testcontainers wait for this line, as printed by RabbitMQ.
+	logger.Info(fmt.Sprintf("Server startup complete; %d plugins started.", len(cfg.EnabledPlugins)),
+		"plugins", strings.Join(cfg.EnabledPlugins, ","))
+
+	<-ctx.Done()
+	logger.Info("shutting down")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for _, srv := range httpServers {
+		_ = srv.Shutdown(shutdownCtx)
+	}
+	b.Close()
+	wg.Wait()
+	logger.Info("stopped")
+}
+
+func newLogger(level string) *slog.Logger {
+	var l slog.Level
+	switch strings.ToLower(level) {
+	case "debug":
+		l = slog.LevelDebug
+	case "warn":
+		l = slog.LevelWarn
+	case "error":
+		l = slog.LevelError
+	default:
+		l = slog.LevelInfo
+	}
+	return slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: l}))
+}

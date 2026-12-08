@@ -6,12 +6,34 @@ import (
 	"testing"
 )
 
+// isolate points every RabbitMQ file location at an empty directory so tests
+// never read the host's /etc/rabbitmq.
+func isolate(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("RABBITMQ_CONFIG_FILE", filepath.Join(dir, "rabbitmq.conf"))
+	t.Setenv("RABBITMQ_CONFIG_FILES", filepath.Join(dir, "conf.d"))
+	t.Setenv("RABBITMQ_ENABLED_PLUGINS_FILE", filepath.Join(dir, "enabled_plugins"))
+	return dir
+}
+
+func write(t *testing.T, path, data string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestDefaults(t *testing.T) {
+	isolate(t)
 	cfg, err := Load("")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.AMQPListen != "0.0.0.0:5672" || cfg.DefaultUser != "guest" {
+	if cfg.AMQPListen != ":5672" || cfg.PrometheusListen != ":15692" || cfg.DefaultUser != "guest" {
 		t.Fatalf("unexpected defaults %#v", cfg)
 	}
 	if cfg.DataDir == "" || cfg.FrameMax < 4096 {
@@ -20,7 +42,7 @@ func TestDefaults(t *testing.T) {
 }
 
 func TestFileAndEnvironment(t *testing.T) {
-	dir := t.TempDir()
+	dir := isolate(t)
 	path := filepath.Join(dir, "config.json")
 	if err := os.WriteFile(path, []byte(`{"default_user":"app","data_dir":"`+dir+`"}`), 0o600); err != nil {
 		t.Fatal(err)
@@ -40,11 +62,142 @@ func TestFileAndEnvironment(t *testing.T) {
 }
 
 func TestEmptyFile(t *testing.T) {
+	isolate(t)
 	path := filepath.Join(t.TempDir(), "empty.json")
 	if err := os.WriteFile(path, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := Load(path); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestRabbitConf(t *testing.T) {
+	dir := isolate(t)
+	write(t, filepath.Join(dir, "rabbitmq.conf"), `
+# Written for RabbitMQ.
+listeners.tcp.default = 5673
+listeners.ssl.default = 5674
+ssl_options.certfile = /certs/server.pem
+ssl_options.keyfile  = /certs/server.key
+ssl_options.verify   = verify_peer
+ssl_options.fail_if_no_peer_cert = true
+management.tcp.port = 15673
+prometheus.tcp.port = 15693
+default_user = admin
+default_pass = s3cret
+default_vhost = app
+default_user_tags.administrator = true
+default_user_tags.monitoring = true
+default_permissions.write = ^app
+loopback_users.guest = false
+heartbeat = 30
+frame_max = 65536
+cluster_name = prod
+load_definitions = /etc/rabbitmq/definitions.json
+mqtt.vhost = iot
+stomp.default_vhost = web
+log.console.level = debug
+vm_memory_high_watermark.relative = 0.6
+deprecated_features.permit.transient_nonexcl_queues = true
+federation.something = 1
+`)
+	write(t, filepath.Join(dir, "conf.d", "20-override.conf"), "heartbeat = 10\n")
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	checks := map[string][2]any{
+		"amqp":        {cfg.AMQPListen, ":5673"},
+		"amqps":       {cfg.AMQPTLSListen, ":5674"},
+		"mgmt":        {cfg.MGMTListen, ":15673"},
+		"prometheus":  {cfg.PrometheusListen, ":15693"},
+		"user":        {cfg.DefaultUser, "admin"},
+		"pass":        {cfg.DefaultPass, "s3cret"},
+		"vhost":       {cfg.DefaultVHost, "app"},
+		"write":       {cfg.DefaultPermissions.Write, "^app"},
+		"configure":   {cfg.DefaultPermissions.Configure, ".*"},
+		"heartbeat":   {cfg.Heartbeat, uint16(10)},
+		"frame_max":   {cfg.FrameMax, uint32(65536)},
+		"cluster":     {cfg.ClusterName, "prod"},
+		"definitions": {cfg.LoadDefinitions, "/etc/rabbitmq/definitions.json"},
+		"mqtt vhost":  {cfg.MQTTVHost, "iot"},
+		"stomp vhost": {cfg.STOMPVHost, "web"},
+		"log":         {cfg.LogLevel, "debug"},
+		"cert":        {cfg.TLSCert, "/certs/server.pem"},
+		"verify":      {cfg.TLSVerifyPeer, true},
+		"fail":        {cfg.TLSFailIfNoPeerCert, true},
+		"watermark":   {cfg.Pending["vm_memory_high_watermark.relative"], "0.6"},
+	}
+	for name, c := range checks {
+		if c[0] != c[1] {
+			t.Errorf("%s = %#v, want %#v", name, c[0], c[1])
+		}
+	}
+	if len(cfg.DefaultUserTags) != 2 {
+		t.Errorf("tags = %v", cfg.DefaultUserTags)
+	}
+	if len(cfg.Warnings) != 1 {
+		t.Errorf("warnings = %v, want only the federation setting", cfg.Warnings)
+	}
+}
+
+func TestListenersCanBeDisabled(t *testing.T) {
+	dir := isolate(t)
+	write(t, filepath.Join(dir, "rabbitmq.conf"), "listeners.tcp = none\nlisteners.tcp.local = 127.0.0.1:5672\n")
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AMQPListen != "127.0.0.1:5672" {
+		t.Fatalf("amqp listener = %q", cfg.AMQPListen)
+	}
+}
+
+func TestEnabledPluginsControlListeners(t *testing.T) {
+	dir := isolate(t)
+	write(t, filepath.Join(dir, "enabled_plugins"), "[rabbitmq_management,rabbitmq_web_mqtt,rabbitmq_shovel].\n")
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.MGMTListen == "" || cfg.MQTTListen == "" || cfg.WebMQTTListen == "" {
+		t.Fatalf("enabled listeners missing: %#v", cfg)
+	}
+	if cfg.STOMPListen != "" || cfg.WebSTOMPListen != "" || cfg.PrometheusListen != "" {
+		t.Fatalf("disabled plugins still listen: stomp=%q web-stomp=%q prometheus=%q", cfg.STOMPListen, cfg.WebSTOMPListen, cfg.PrometheusListen)
+	}
+	if len(cfg.Warnings) != 1 {
+		t.Fatalf("warnings = %v, want the unsupported shovel plugin", cfg.Warnings)
+	}
+}
+
+func TestRabbitMQEnvironment(t *testing.T) {
+	dir := isolate(t)
+	write(t, filepath.Join(dir, "pass"), "from-secret\n")
+	t.Setenv("RABBITMQ_DEFAULT_USER", "envuser")
+	t.Setenv("RABBITMQ_DEFAULT_PASS_FILE", filepath.Join(dir, "pass"))
+	t.Setenv("RABBITMQ_DEFAULT_VHOST", "envvhost")
+	t.Setenv("RABBITMQ_NODENAME", "rabbit@node1")
+	t.Setenv("RABBITMQ_NODE_PORT", "5680")
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.DefaultUser != "envuser" || cfg.DefaultPass != "from-secret" || cfg.DefaultVHost != "envvhost" {
+		t.Fatalf("unexpected credentials %q/%q/%q", cfg.DefaultUser, cfg.DefaultPass, cfg.DefaultVHost)
+	}
+	if cfg.NodeName != "rabbit@node1" || cfg.AMQPListen != ":5680" {
+		t.Fatalf("node=%q amqp=%q", cfg.NodeName, cfg.AMQPListen)
+	}
+}
+
+func TestParseEnabledPlugins(t *testing.T) {
+	got := ParseEnabledPlugins("[rabbitmq_management, rabbitmq_mqtt,\n 'rabbitmq_stomp'].")
+	if len(got) != 3 || got[2] != "rabbitmq_stomp" {
+		t.Fatalf("plugins = %v", got)
+	}
+	if FormatEnabledPlugins(got) != "[rabbitmq_management,rabbitmq_mqtt,rabbitmq_stomp].\n" {
+		t.Fatal("unexpected format")
 	}
 }

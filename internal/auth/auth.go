@@ -21,8 +21,6 @@ import (
 	"sync"
 )
 
-const hashIterations = 120000
-
 // Permission grants configure/write/read access to a virtual host using regular
 // expressions, mirroring RabbitMQ's permission model.
 type Permission struct {
@@ -46,6 +44,8 @@ type SeedUser struct {
 	Password string
 	VHost    string
 	Tags     []string
+	// Configure, Write and Read default to ".*" when empty.
+	Configure, Write, Read string
 }
 
 // Management user tags, as in RabbitMQ.
@@ -90,7 +90,10 @@ func New(dataDir string, seeds []SeedUser, loopbackUsers []string) (*Store, erro
 				Name: seed.Name,
 				Tags: seed.Tags,
 				Permissions: []Permission{{
-					VHost: vhost, Configure: ".*", Write: ".*", Read: ".*",
+					VHost:     vhost,
+					Configure: orAll(seed.Configure),
+					Write:     orAll(seed.Write),
+					Read:      orAll(seed.Read),
 				}},
 			}
 			if err := SetPassword(u, seed.Password); err != nil {
@@ -113,6 +116,13 @@ func New(dataDir string, seeds []SeedUser, loopbackUsers []string) (*Store, erro
 		}
 	}
 	return s, nil
+}
+
+func orAll(pattern string) string {
+	if pattern == "" {
+		return ".*"
+	}
+	return pattern
 }
 
 func (s *Store) anyAdministratorLocked() bool {
@@ -203,6 +213,27 @@ func (s *Store) SetPermission(name string, p Permission) error {
 	}
 	u.Permissions = append(perms, p)
 	return s.saveLocked()
+}
+
+// DeleteVHostPermissions revokes every user's permissions on a vhost.
+func (s *Store) DeleteVHostPermissions(vhost string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	changed := false
+	for _, u := range s.users {
+		perms := u.Permissions[:0]
+		for _, p := range u.Permissions {
+			if p.VHost == vhost {
+				changed = true
+				continue
+			}
+			perms = append(perms, p)
+		}
+		u.Permissions = perms
+	}
+	if changed {
+		_ = s.saveLocked()
+	}
 }
 
 // DeletePermission revokes a user's permissions in a virtual host.
@@ -415,17 +446,36 @@ func (s *Store) SetPassword(name, password string) error {
 	return s.saveLocked()
 }
 
+// HashingModule is the algorithm used for new passwords, as RabbitMQ's
+// password_hashing_module setting. Like RabbitMQ it defaults to salted
+// SHA-256, so exported definitions can be imported by RabbitMQ.
+var HashingModule = RabbitSHA256
+
 // SetPassword hashes and stores a password on a user value.
 func SetPassword(u *User, password string) error {
-	salt := make([]byte, 16)
+	return SetPasswordWith(u, HashingModule, password)
+}
+
+// SetPasswordWith hashes a password with a RabbitMQ hashing algorithm: a
+// random 4-byte salt followed by hash(salt + password), base64-encoded.
+func SetPasswordWith(u *User, algorithm, password string) error {
+	sum, ok := hashers[algorithm]
+	if !ok {
+		return fmt.Errorf("auth: unsupported hashing algorithm %q", algorithm)
+	}
+	salt := make([]byte, 4)
 	if _, err := rand.Read(salt); err != nil {
 		return err
 	}
-	sum := pbkdf2SHA256([]byte(password), salt, hashIterations, 32)
-	u.Password = fmt.Sprintf("pbkdf2_sha256$%d$%s$%s", hashIterations,
-		base64.RawStdEncoding.EncodeToString(salt),
-		base64.RawStdEncoding.EncodeToString(sum))
+	raw := append(salt, sum(append(append([]byte(nil), salt...), password...))...)
+	u.Password = algorithm + "$" + base64.StdEncoding.EncodeToString(raw)
 	return nil
+}
+
+var hashers = map[string]func([]byte) []byte{
+	RabbitSHA256: func(b []byte) []byte { h := sha256.Sum256(b); return h[:] },
+	RabbitSHA512: func(b []byte) []byte { h := sha512.Sum512(b); return h[:] },
+	RabbitMD5:    func(b []byte) []byte { h := md5.Sum(b); return h[:] },
 }
 
 // RabbitMQ password hashing algorithms accepted in imported definitions.
@@ -472,12 +522,8 @@ func VerifyPassword(u *User, password string) bool {
 	switch algorithm {
 	case "pbkdf2_sha256":
 		return verifyPBKDF2(rest, password)
-	case RabbitSHA256:
-		return verifySalted(rest, password, func(b []byte) []byte { h := sha256.Sum256(b); return h[:] })
-	case RabbitSHA512:
-		return verifySalted(rest, password, func(b []byte) []byte { h := sha512.Sum512(b); return h[:] })
-	case RabbitMD5:
-		return verifySalted(rest, password, func(b []byte) []byte { h := md5.Sum(b); return h[:] })
+	case RabbitSHA256, RabbitSHA512, RabbitMD5:
+		return verifySalted(rest, password, hashers[algorithm])
 	}
 	return false
 }

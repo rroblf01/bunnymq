@@ -637,61 +637,7 @@ func (s *Server) handleBindings(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDefinitionsGet(w http.ResponseWriter, r *http.Request) {
-	def := map[string]any{
-		"rabbitmq_version": s.Version,
-		"product_name":     "BunnyMQ",
-		"vhosts":           []any{},
-		"exchanges":        []any{},
-		"queues":           []any{},
-		"bindings":         []any{},
-		"policies":         []any{},
-		"users":            []any{},
-		"permissions":      []any{},
-	}
-	var vhosts, exchanges, queues, bindings, policies, users, permissions []any
-	for _, v := range s.Broker.VHosts() {
-		vhosts = append(vhosts, map[string]any{"name": v.Name})
-		for _, p := range v.Policies() {
-			policies = append(policies, policyJSON(v.Name, p))
-		}
-		for _, e := range v.Exchanges() {
-			exchanges = append(exchanges, map[string]any{
-				"name": e.Name, "vhost": v.Name, "type": e.Type, "durable": e.Durable,
-				"auto_delete": e.AutoDelete, "internal": e.Internal, "arguments": nonNilTable(e.Args),
-			})
-			for _, b := range e.Bindings() {
-				bindings = append(bindings, map[string]any{
-					"source": e.Name, "vhost": v.Name, "destination": b.Destination,
-					"destination_type": b.DestinationType, "routing_key": b.RoutingKey,
-					"arguments": nonNilTable(b.Args),
-				})
-			}
-		}
-		for _, q := range v.Queues() {
-			queues = append(queues, map[string]any{
-				"name": q.Name, "vhost": v.Name, "durable": q.Durable,
-				"auto_delete": q.AutoDelete, "exclusive": q.Exclusive,
-				"arguments": nonNilTable(q.Args),
-			})
-		}
-	}
-	for _, u := range s.Broker.Auth().List() {
-		users = append(users, userJSON(u))
-		for _, p := range u.Permissions {
-			permissions = append(permissions, map[string]any{
-				"user": u.Name, "vhost": p.VHost, "configure": p.Configure,
-				"write": p.Write, "read": p.Read,
-			})
-		}
-	}
-	def["vhosts"] = vhosts
-	def["exchanges"] = exchanges
-	def["queues"] = queues
-	def["bindings"] = bindings
-	def["policies"] = policies
-	def["users"] = users
-	def["permissions"] = permissions
-	writeJSON(w, 200, def)
+	writeJSON(w, 200, ExportDefinitions(s.Broker, s.Version, ""))
 }
 
 func (s *Server) handleDefinitionsPost(w http.ResponseWriter, r *http.Request) {
@@ -700,149 +646,21 @@ func (s *Server) handleDefinitionsPost(w http.ResponseWriter, r *http.Request) {
 		apiError(w, 400, err.Error())
 		return
 	}
-	var def struct {
-		Version   int                    `json:"version"`
-		VHosts    []broker.VHostSnapshot `json:"vhosts"`
-		Exchanges []struct {
-			Name       string      `json:"name"`
-			VHost      string      `json:"vhost"`
-			Type       string      `json:"type"`
-			Durable    bool        `json:"durable"`
-			AutoDelete bool        `json:"auto_delete"`
-			Internal   bool        `json:"internal"`
-			Arguments  model.Table `json:"arguments"`
-		} `json:"exchanges"`
-		Queues []struct {
-			Name       string      `json:"name"`
-			VHost      string      `json:"vhost"`
-			Durable    bool        `json:"durable"`
-			AutoDelete bool        `json:"auto_delete"`
-			Exclusive  bool        `json:"exclusive"`
-			Arguments  model.Table `json:"arguments"`
-		} `json:"queues"`
-		Bindings []struct {
-			Source          string      `json:"source"`
-			VHost           string      `json:"vhost"`
-			Destination     string      `json:"destination"`
-			DestinationType string      `json:"destination_type"`
-			RoutingKey      string      `json:"routing_key"`
-			Arguments       model.Table `json:"arguments"`
-		} `json:"bindings"`
-		Policies []struct {
-			Name       string      `json:"name"`
-			VHost      string      `json:"vhost"`
-			Pattern    string      `json:"pattern"`
-			ApplyTo    string      `json:"apply-to"`
-			Priority   int         `json:"priority"`
-			Definition model.Table `json:"definition"`
-		} `json:"policies"`
-		Users []struct {
-			Name             string  `json:"name"`
-			PasswordHash     string  `json:"password_hash"`
-			HashingAlgorithm string  `json:"hashing_algorithm"`
-			Tags             tagList `json:"tags"`
-		} `json:"users"`
-		Permissions []struct {
-			User      string `json:"user"`
-			VHost     string `json:"vhost"`
-			Configure string `json:"configure"`
-			Write     string `json:"write"`
-			Read      string `json:"read"`
-		} `json:"permissions"`
+	warnings, err := ImportDefinitions(s.Broker, body, "")
+	for _, warning := range warnings {
+		s.logWarn("definitions import", "warning", warning)
 	}
-	if err := json.Unmarshal(body, &def); err != nil {
+	if err != nil {
 		apiError(w, 400, err.Error())
 		return
 	}
-	if def.Version > 0 && len(def.VHosts) > 0 {
-		if err := s.Broker.Import(broker.Snapshot{Version: def.Version, VHosts: def.VHosts}); err != nil {
-			apiError(w, 409, err.Error())
-			return
-		}
-		writeJSON(w, 200, map[string]any{"status": "ok"})
-		return
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) logWarn(msg string, args ...any) {
+	if s.Log != nil {
+		s.Log.Warn(msg, args...)
 	}
-	// Flat RabbitMQ-style definitions.
-	var flat struct {
-		VHosts []struct {
-			Name string `json:"name"`
-		} `json:"vhosts"`
-	}
-	_ = json.Unmarshal(body, &flat)
-	for _, vh := range flat.VHosts {
-		if vh.Name != "" {
-			_ = s.Broker.DeclareVHost(vh.Name)
-		}
-	}
-	for _, e := range def.Exchanges {
-		v, ok := s.Broker.VHost(e.VHost)
-		if !ok {
-			_ = s.Broker.DeclareVHost(e.VHost)
-			v, _ = s.Broker.VHost(e.VHost)
-		}
-		if _, err := v.DeclareExchange(e.Name, e.Type, false, e.Durable, e.AutoDelete, e.Internal, e.Arguments); err != nil {
-			apiError(w, 409, err.Text)
-			return
-		}
-	}
-	for _, q := range def.Queues {
-		v, ok := s.Broker.VHost(q.VHost)
-		if !ok {
-			_ = s.Broker.DeclareVHost(q.VHost)
-			v, _ = s.Broker.VHost(q.VHost)
-		}
-		if _, err := v.DeclareQueue(q.Name, false, q.Durable, q.Exclusive, q.AutoDelete, q.Arguments, ""); err != nil {
-			apiError(w, 409, err.Text)
-			return
-		}
-	}
-	for _, b := range def.Bindings {
-		v, ok := s.Broker.VHost(b.VHost)
-		if !ok {
-			continue
-		}
-		var err *broker.Error
-		if b.DestinationType == "exchange" {
-			err = v.BindExchange(b.Destination, b.Source, b.RoutingKey, b.Arguments)
-		} else {
-			err = v.BindQueue(b.Destination, b.Source, b.RoutingKey, b.Arguments)
-		}
-		if err != nil {
-			apiError(w, 409, err.Text)
-			return
-		}
-	}
-	for _, p := range def.Policies {
-		v, ok := s.Broker.VHost(p.VHost)
-		if !ok {
-			continue
-		}
-		if err := v.SetPolicy(broker.Policy{Name: p.Name, Pattern: p.Pattern, ApplyTo: p.ApplyTo, Priority: p.Priority, Definition: p.Definition}); err != nil {
-			apiError(w, 409, err.Text)
-			return
-		}
-	}
-	for _, du := range def.Users {
-		du := du
-		err := s.Broker.Auth().Update(du.Name, func(u *auth.User) error {
-			u.Tags = du.Tags
-			return auth.SetPasswordHash(u, du.HashingAlgorithm, du.PasswordHash)
-		})
-		if err != nil {
-			apiError(w, 400, err.Error())
-			return
-		}
-	}
-	for _, p := range def.Permissions {
-		if _, ok := s.Broker.VHost(p.VHost); !ok {
-			_ = s.Broker.DeclareVHost(p.VHost)
-		}
-		if err := s.Broker.Auth().SetPermission(p.User, auth.Permission{VHost: p.VHost, Configure: p.Configure, Write: p.Write, Read: p.Read}); err != nil {
-			apiError(w, 400, err.Error())
-			return
-		}
-	}
-	writeJSON(w, 200, map[string]any{"status": "ok"})
 }
 
 func (s *Server) handleWhoami(w http.ResponseWriter, r *http.Request) {

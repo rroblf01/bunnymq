@@ -77,7 +77,30 @@ type Broker struct {
 	nextSub  atomic.Uint64
 
 	stats Stats
+
+	clusterName string
 }
+
+// ClusterName returns the cluster name reported by the management API.
+func (b *Broker) ClusterName() string {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.clusterName == "" {
+		return b.cfg.NodeName
+	}
+	return b.clusterName
+}
+
+// SetClusterName changes and persists the cluster name.
+func (b *Broker) SetClusterName(name string) error {
+	b.mu.Lock()
+	b.clusterName = name
+	b.mu.Unlock()
+	return b.save()
+}
+
+// NodeName returns the node name.
+func (b *Broker) NodeName() string { return b.cfg.NodeName }
 
 // New creates a broker and restores metadata from dataDir.
 func New(cfg Config, st *store.Store, au *auth.Store) (*Broker, error) {
@@ -170,17 +193,27 @@ func (b *Broker) DeclareVHost(name string) error {
 	return b.save()
 }
 
-// DeleteVHost removes a virtual host.
+// ErrVHostNotFound is returned for operations on a missing virtual host.
+var ErrVHostNotFound = errors.New("broker: vhost not found")
+
+// DeleteVHost removes a virtual host, its queues (including their durable
+// message logs) and every permission granted on it.
 func (b *Broker) DeleteVHost(name string) error {
 	b.mu.Lock()
 	v, ok := b.vhosts[name]
 	if !ok {
 		b.mu.Unlock()
-		return errors.New("broker: vhost not found")
+		return ErrVHostNotFound
 	}
 	delete(b.vhosts, name)
 	b.mu.Unlock()
+	for _, q := range v.Queues() {
+		_ = v.deleteQueue(q.Name, false, false)
+	}
 	v.Close()
+	if b.auth != nil {
+		b.auth.DeleteVHostPermissions(name)
+	}
 	return b.save()
 }
 
@@ -344,13 +377,15 @@ func (b *Broker) save() error {
 
 // Snapshot is the persisted broker metadata.
 type Snapshot struct {
-	Version int             `json:"version"`
-	VHosts  []VHostSnapshot `json:"vhosts"`
+	Version     int             `json:"version"`
+	ClusterName string          `json:"cluster_name,omitempty"`
+	VHosts      []VHostSnapshot `json:"vhosts"`
 }
 
 // VHostSnapshot is the persisted metadata for one vhost.
 type VHostSnapshot struct {
 	Name      string             `json:"name"`
+	Metadata  VHostMetadata      `json:"metadata,omitempty"`
 	Policies  []Policy           `json:"policies,omitempty"`
 	Exchanges []ExchangeSnapshot `json:"exchanges"`
 	Queues    []QueueSnapshot    `json:"queues"`
@@ -384,9 +419,11 @@ type QueueSnapshot struct {
 }
 
 func (b *Broker) snapshot() Snapshot {
-	snap := Snapshot{Version: 1}
+	b.mu.RLock()
+	snap := Snapshot{Version: 1, ClusterName: b.clusterName}
+	b.mu.RUnlock()
 	for _, v := range b.VHosts() {
-		vs := VHostSnapshot{Name: v.Name, Policies: v.Policies()}
+		vs := VHostSnapshot{Name: v.Name, Metadata: v.Metadata(), Policies: v.Policies()}
 		for _, q := range v.Queues() {
 			// Like RabbitMQ, only durable, non-exclusive queues survive a
 			// restart.
@@ -429,8 +466,10 @@ func (b *Broker) snapshot() Snapshot {
 
 func (b *Broker) restore(snap Snapshot) error {
 	maxID := uint64(0)
+	b.clusterName = snap.ClusterName
 	for _, vs := range snap.VHosts {
 		v := newVHost(b, vs.Name)
+		v.meta = vs.Metadata
 		for _, p := range vs.Policies {
 			p := p
 			v.policies[p.Name] = &p

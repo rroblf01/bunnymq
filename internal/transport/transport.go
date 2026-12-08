@@ -26,23 +26,31 @@ type Servers struct {
 	STOMP Handler
 }
 
-// Listen starts a listener and dispatches connections. It returns when ctx is
-// cancelled or the listener fails.
+// Listen binds addr and serves connections until ctx is cancelled.
 func Listen(ctx context.Context, addr string, tlsConfig *tls.Config, log *slog.Logger, handler Handler) error {
 	if addr == "" {
 		return nil
 	}
-	var ln net.Listener
-	var err error
-	if tlsConfig != nil {
-		ln, err = tls.Listen("tcp", addr, tlsConfig)
-	} else {
-		ln, err = net.Listen("tcp", addr)
-	}
+	ln, err := Bind(addr, tlsConfig)
 	if err != nil {
 		return err
 	}
 	log.Info("listening", "addr", addr, "tls", tlsConfig != nil)
+	Serve(ctx, ln, log, handler)
+	return nil
+}
+
+// Bind opens a listener, wrapping it in TLS when tlsConfig is set. Binding
+// separately from serving lets the broker fail at startup on a busy port.
+func Bind(addr string, tlsConfig *tls.Config) (net.Listener, error) {
+	if tlsConfig != nil {
+		return tls.Listen("tcp", addr, tlsConfig)
+	}
+	return net.Listen("tcp", addr)
+}
+
+// Serve accepts connections until ctx is cancelled or the listener closes.
+func Serve(ctx context.Context, ln net.Listener, log *slog.Logger, handler Handler) {
 	go func() {
 		<-ctx.Done()
 		_ = ln.Close()
@@ -52,13 +60,14 @@ func Listen(ctx context.Context, addr string, tlsConfig *tls.Config, log *slog.L
 		if err != nil {
 			select {
 			case <-ctx.Done():
-				return nil
+				return
 			default:
 			}
 			if errors.Is(err, net.ErrClosed) {
-				return nil
+				return
 			}
-			log.Warn("accept failed", "addr", addr, "error", err)
+			log.Warn("accept failed", "addr", ln.Addr().String(), "error", err)
+			time.Sleep(50 * time.Millisecond)
 			continue
 		}
 		go handler(conn, nil)

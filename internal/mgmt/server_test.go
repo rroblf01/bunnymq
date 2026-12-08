@@ -284,7 +284,7 @@ func TestImportRabbitMQDefinitionsUsers(t *testing.T) {
 	defs := `{"users":[{"name":"imported","password_hash":"%s","hashing_algorithm":"rabbit_password_hashing_sha256","tags":"administrator"}],
 	"permissions":[{"user":"imported","vhost":"/","configure":".*","write":".*","read":".*"}]}`
 	hash := rabbitHash("guest")
-	if res := requestAs(t, ts, "guest", "guest", "POST", "/api/definitions", strings.Replace(defs, "%s", hash, 1)); res.StatusCode != 200 {
+	if res := requestAs(t, ts, "guest", "guest", "POST", "/api/definitions", strings.Replace(defs, "%s", hash, 1)); res.StatusCode/100 != 2 {
 		t.Fatalf("import: status %d", res.StatusCode)
 	}
 	if !b.Auth().Authenticate("imported", "guest", fakeAddr{}) {

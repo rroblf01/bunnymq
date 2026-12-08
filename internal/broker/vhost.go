@@ -12,6 +12,9 @@ type VHost struct {
 	Name   string
 	broker *Broker
 
+	// Metadata shown by the management API and kept in definitions.
+	meta VHostMetadata
+
 	mu        sync.RWMutex
 	exchanges map[string]*Exchange
 	queues    map[string]*Queue
@@ -48,6 +51,30 @@ func (v *VHost) ensureBuiltins() {
 			v.exchanges[b.name] = newExchange(v, b.name, b.typ, true, false, false, model.Table{})
 		}
 	}
+}
+
+// VHostMetadata is the descriptive metadata of a virtual host.
+type VHostMetadata struct {
+	Description      string   `json:"description,omitempty"`
+	Tags             []string `json:"tags,omitempty"`
+	DefaultQueueType string   `json:"default_queue_type,omitempty"`
+}
+
+// Metadata returns the vhost metadata.
+func (v *VHost) Metadata() VHostMetadata {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	m := v.meta
+	m.Tags = append([]string(nil), v.meta.Tags...)
+	return m
+}
+
+// SetMetadata replaces the vhost metadata and persists it.
+func (v *VHost) SetMetadata(m VHostMetadata) {
+	v.mu.Lock()
+	v.meta = m
+	v.mu.Unlock()
+	v.broker.save()
 }
 
 // Exchange looks up an exchange.

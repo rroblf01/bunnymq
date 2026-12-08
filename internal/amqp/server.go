@@ -23,6 +23,7 @@ type ServerConfig struct {
 	MaxMessageSize int64
 	Version        string
 	NodeName       string
+	ClusterName    string
 }
 
 func (c *ServerConfig) defaults() {
@@ -310,6 +311,9 @@ func (c *amqpConn) sendStart() error {
 		"copyright":    "Copyright (c) 2026 Ricardo Robles Fernández",
 		"information":  "https://github.com/rroblf01/bunnymq",
 		"capabilities": caps,
+	}
+	if c.srv.Config.ClusterName != "" {
+		props["cluster_name"] = c.srv.Config.ClusterName
 	}
 	w.Table(props)
 	w.LongStr([]byte("PLAIN AMQPLAIN"))

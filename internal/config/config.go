@@ -5,6 +5,8 @@ package config
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net"
 	"os"
 	"strconv"
 	"strings"
@@ -28,16 +30,32 @@ type Config struct {
 	MGMTListen     string `json:"mgmt_listen"`
 	WebSTOMPListen string `json:"web_stomp_listen"`
 	WebMQTTListen  string `json:"web_mqtt_listen"`
+	// PrometheusListen serves RabbitMQ-compatible metrics (rabbitmq_*), as
+	// the rabbitmq_prometheus plugin does on port 15692.
+	PrometheusListen    string `json:"prometheus_listen"`
+	PrometheusPerObject bool   `json:"prometheus_per_object"`
 
 	DataDir  string `json:"data_dir"`
 	LogLevel string `json:"log_level"`
 
-	DefaultUser   string   `json:"default_user"`
-	DefaultPass   string   `json:"default_pass"`
-	DefaultVHost  string   `json:"default_vhost"`
-	Users         []User   `json:"users"`
-	VHosts        []string `json:"vhosts"`
-	LoopbackUsers []string `json:"loopback_users"`
+	DefaultUser        string      `json:"default_user"`
+	DefaultPass        string      `json:"default_pass"`
+	DefaultVHost       string      `json:"default_vhost"`
+	DefaultUserTags    []string    `json:"default_user_tags"`
+	DefaultPermissions Permissions `json:"default_permissions"`
+	Users              []User      `json:"users"`
+	VHosts             []string    `json:"vhosts"`
+	LoopbackUsers      []string    `json:"loopback_users"`
+
+	// MQTTVHost and STOMPVHost are the vhosts used by MQTT and STOMP
+	// connections (mqtt.vhost and stomp.default_vhost); empty means the
+	// default vhost.
+	MQTTVHost  string `json:"mqtt_vhost"`
+	STOMPVHost string `json:"stomp_vhost"`
+
+	ClusterName     string `json:"cluster_name"`
+	PasswordHashing string `json:"password_hashing_module"`
+	LoadDefinitions string `json:"load_definitions"`
 
 	NodeName       string `json:"node_name"`
 	Heartbeat      uint16 `json:"heartbeat"`
@@ -46,41 +64,86 @@ type Config struct {
 	MaxMessageSize int64  `json:"max_message_size"`
 	SyncWrites     bool   `json:"sync_writes"`
 
-	TLSCert     string `json:"tls_cert"`
-	TLSKey      string `json:"tls_key"`
-	TLSClientCA string `json:"tls_client_ca"`
+	TLSCert             string `json:"tls_cert"`
+	TLSKey              string `json:"tls_key"`
+	TLSClientCA         string `json:"tls_client_ca"`
+	TLSVerifyPeer       bool   `json:"tls_verify_peer"`
+	TLSFailIfNoPeerCert bool   `json:"tls_fail_if_no_peer_cert"`
+
+	// EnabledPlugins is the effective plugin list (rabbitmq_* names).
+	EnabledPlugins []string `json:"-"`
+	// Pending holds recognised RabbitMQ settings that are not enforced yet,
+	// such as memory and disk alarm thresholds.
+	Pending map[string]string `json:"-"`
+	// Warnings collects configuration that was accepted but ignored.
+	Warnings []string `json:"-"`
+}
+
+// Permissions are the configure/write/read patterns granted to the default
+// user on the default vhost.
+type Permissions struct {
+	Configure string `json:"configure"`
+	Write     string `json:"write"`
+	Read      string `json:"read"`
+}
+
+func (c *Config) warn(format string, args ...any) {
+	c.Warnings = append(c.Warnings, fmt.Sprintf(format, args...))
+}
+
+func defaultNodeName() string {
+	host, err := os.Hostname()
+	if err != nil || host == "" {
+		host = "localhost"
+	}
+	if i := strings.IndexByte(host, '.'); i > 0 {
+		host = host[:i]
+	}
+	return "rabbit@" + host
 }
 
 // Default returns the built-in configuration.
 func Default() *Config {
 	return &Config{
-		AMQPListen:     "0.0.0.0:5672",
-		AMQPTLSListen:  "0.0.0.0:5671",
-		MQTTListen:     "0.0.0.0:1883",
-		MQTTTLSListen:  "0.0.0.0:8883",
-		STOMPListen:    "0.0.0.0:61613",
-		STOMPTLSListen: "0.0.0.0:61614",
-		MGMTListen:     "0.0.0.0:15672",
-		WebSTOMPListen: "0.0.0.0:15674",
-		WebMQTTListen:  "0.0.0.0:15675",
-		DataDir:        "./data",
-		LogLevel:       "info",
-		DefaultUser:    "guest",
-		DefaultPass:    "guest",
-		DefaultVHost:   "/",
-		VHosts:         []string{"/"},
-		NodeName:       "bunnymq@localhost",
-		Heartbeat:      60,
-		FrameMax:       131072,
-		ChannelMax:     2047,
-		MaxMessageSize: 128 << 20,
-		SyncWrites:     true,
+		AMQPListen:         ":5672",
+		AMQPTLSListen:      ":5671",
+		MQTTListen:         ":1883",
+		MQTTTLSListen:      ":8883",
+		STOMPListen:        ":61613",
+		STOMPTLSListen:     ":61614",
+		MGMTListen:         ":15672",
+		WebSTOMPListen:     ":15674",
+		WebMQTTListen:      ":15675",
+		PrometheusListen:   ":15692",
+		DataDir:            "./data",
+		LogLevel:           "info",
+		DefaultUser:        "guest",
+		DefaultPass:        "guest",
+		DefaultVHost:       "/",
+		DefaultUserTags:    []string{"administrator"},
+		DefaultPermissions: Permissions{Configure: ".*", Write: ".*", Read: ".*"},
+		VHosts:             []string{"/"},
+		NodeName:           defaultNodeName(),
+		Pending:            map[string]string{},
+		Heartbeat:          60,
+		FrameMax:           131072,
+		ChannelMax:         2047,
+		MaxMessageSize:     128 << 20,
+		SyncWrites:         true,
 	}
 }
 
-// Load reads an optional JSON file and applies environment overrides.
+// Load builds the configuration. Sources are applied in this order, later
+// ones winning: built-in defaults, rabbitmq.conf and conf.d/*.conf, the
+// optional BunnyMQ JSON file, the enabled plugins, RABBITMQ_* environment
+// variables and finally BUNNYMQ_* environment variables.
 func Load(path string) (*Config, error) {
 	cfg := Default()
+	for _, f := range RabbitConfigFiles() {
+		if err := applyRabbitConf(cfg, f); err != nil {
+			return nil, err
+		}
+	}
 	if path != "" {
 		b, err := os.ReadFile(path)
 		if err != nil {
@@ -93,6 +156,14 @@ func Load(path string) (*Config, error) {
 			}
 		}
 	}
+	plugins, _, err := LoadEnabledPlugins()
+	if err != nil {
+		return nil, err
+	}
+	applyPlugins(cfg, plugins)
+	if err := applyRabbitEnv(cfg); err != nil {
+		return nil, err
+	}
 	applyEnv(cfg)
 	if cfg.DefaultVHost == "" {
 		cfg.DefaultVHost = "/"
@@ -104,6 +175,50 @@ func Load(path string) (*Config, error) {
 		cfg.FrameMax = 4096
 	}
 	return cfg, nil
+}
+
+// applyRabbitEnv applies the environment variables understood by the official
+// RabbitMQ Docker image.
+func applyRabbitEnv(cfg *Config) error {
+	read := func(key string, dst *string) error {
+		if v := os.Getenv(key); v != "" {
+			*dst = v
+			return nil
+		}
+		// Docker secrets: RABBITMQ_DEFAULT_PASS_FILE=/run/secrets/...
+		if path := os.Getenv(key + "_FILE"); path != "" {
+			b, err := os.ReadFile(path)
+			if err != nil {
+				return fmt.Errorf("config: %s_FILE: %w", key, err)
+			}
+			*dst = strings.TrimRight(string(b), "\r\n")
+		}
+		return nil
+	}
+	for key, dst := range map[string]*string{
+		"RABBITMQ_DEFAULT_USER":  &cfg.DefaultUser,
+		"RABBITMQ_DEFAULT_PASS":  &cfg.DefaultPass,
+		"RABBITMQ_DEFAULT_VHOST": &cfg.DefaultVHost,
+		"RABBITMQ_NODENAME":      &cfg.NodeName,
+	} {
+		if err := read(key, dst); err != nil {
+			return err
+		}
+	}
+	if !strings.Contains(cfg.NodeName, "@") {
+		cfg.NodeName += "@" + strings.TrimPrefix(defaultNodeName(), "rabbit@")
+	}
+	host, port, _ := net.SplitHostPort(cfg.AMQPListen)
+	if v := os.Getenv("RABBITMQ_NODE_IP_ADDRESS"); v != "" {
+		host = v
+	}
+	if v := os.Getenv("RABBITMQ_NODE_PORT"); v != "" {
+		port = v
+	}
+	if cfg.AMQPListen != "" {
+		cfg.AMQPListen = net.JoinHostPort(host, port)
+	}
+	return nil
 }
 
 func applyEnv(cfg *Config) {
@@ -121,6 +236,7 @@ func applyEnv(cfg *Config) {
 	set("BUNNYMQ_MGMT_LISTEN", &cfg.MGMTListen)
 	set("BUNNYMQ_WEB_STOMP_LISTEN", &cfg.WebSTOMPListen)
 	set("BUNNYMQ_WEB_MQTT_LISTEN", &cfg.WebMQTTListen)
+	set("BUNNYMQ_PROMETHEUS_LISTEN", &cfg.PrometheusListen)
 	set("BUNNYMQ_DATA_DIR", &cfg.DataDir)
 	set("BUNNYMQ_LOG_LEVEL", &cfg.LogLevel)
 	set("BUNNYMQ_DEFAULT_USER", &cfg.DefaultUser)
