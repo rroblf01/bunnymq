@@ -48,6 +48,9 @@ type Entry struct {
 	Enqueued    time.Time
 	Expires     time.Time
 	Redelivered bool
+	// Loc is where the message is kept in its queue's message store, or 0
+	// when it is not persisted.
+	Loc uint64
 }
 
 // Clone returns a shallow copy whose headers map is copied.

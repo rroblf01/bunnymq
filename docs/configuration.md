@@ -158,11 +158,14 @@ The data directory contains:
 
 - `meta.json` — vhosts, exchanges, queues and bindings.
 - `users.json` — users and permissions.
-- `queues/*.log` — durable queue message logs.
+- `queues/<hash>/*.seg` — the message store of each durable queue (segment
+  files; data from releases up to 1.x, `queues/<hash>.log`, is migrated on
+  start).
 
-`sync_writes` controls whether each durable publish is fsynced before the
-publisher confirm is sent. Keep it enabled for the strongest durability; disable
-it only for benchmarks or disposable data.
+`sync_writes` controls whether persistent messages are fsynced before the
+publisher confirm is sent. Fsyncs are batched across publishers and queues
+(group commit), so keeping it enabled costs little throughput; disable it only
+for disposable data.
 
 ## Docker
 

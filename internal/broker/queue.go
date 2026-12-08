@@ -256,7 +256,11 @@ func (q *Queue) Enqueue(e model.Entry) *Error {
 // Offer appends a message unless the queue's overflow behaviour refuses it.
 // It returns false, without an error, when the message was rejected because
 // the queue is full and x-overflow is reject-publish or reject-publish-dlx.
-func (q *Queue) Offer(e model.Entry) (bool, *Error) {
+func (q *Queue) Offer(e model.Entry) (bool, *Error) { return q.offer(e, nil) }
+
+// offer is Offer for a publish that tracks durability: a persisted copy adds
+// itself to d and releases it once it is on disk.
+func (q *Queue) offer(e model.Entry, d *durability) (bool, *Error) {
 	now := time.Now()
 	if e.Enqueued.IsZero() {
 		e.Enqueued = now
@@ -288,10 +292,20 @@ func (q *Queue) Offer(e model.Entry) (bool, *Error) {
 		return false, nil
 	}
 	if q.Durable && e.Message.Persistent() && q.log != nil {
-		if err := q.log.Append(e); err != nil {
+		var done func()
+		if d != nil {
+			d.add()
+			done = d.release
+		}
+		loc, err := q.log.Append(e, done)
+		if err != nil {
 			q.mu.Unlock()
+			if d != nil {
+				d.release()
+			}
 			return false, errf(CodeInternalError, "cannot persist message: %v", err)
 		}
+		e.Loc = loc
 	}
 	q.insertLocked(e)
 	q.stats.Publish++
@@ -337,8 +351,8 @@ func (q *Queue) discard(entries []model.Entry, reason string) {
 	log := q.log
 	q.mu.Unlock()
 	for _, e := range entries {
-		if log != nil && e.Message.Persistent() {
-			_ = log.Ack(e.ID)
+		if log != nil {
+			log.Ack(e.Loc)
 		}
 		q.deadLetter(e, reason)
 	}
@@ -630,8 +644,8 @@ func (q *Queue) dispatchLoop() {
 			q.mu.Unlock()
 			continue
 		}
-		if c.NoAck && noAckLog != nil && e.Message.Persistent() {
-			_ = noAckLog.Ack(e.ID)
+		if c.NoAck && noAckLog != nil {
+			noAckLog.Ack(e.Loc)
 		}
 	}
 }
@@ -751,9 +765,8 @@ func (q *Queue) Ack(c *Consumer, id uint64) bool {
 	q.cond.Broadcast()
 	log := q.log
 	q.mu.Unlock()
-	if log != nil && e.Message.Persistent() {
-		_ = log.Ack(e.ID)
-		q.maybeCompact()
+	if log != nil {
+		log.Ack(e.Loc)
 	}
 	return true
 }
@@ -798,9 +811,8 @@ func (q *Queue) Reject(c *Consumer, id uint64, requeue bool) bool {
 	q.cond.Broadcast()
 	log := q.log
 	q.mu.Unlock()
-	if log != nil && e.Message.Persistent() {
-		_ = log.Ack(e.ID)
-		q.maybeCompact()
+	if log != nil {
+		log.Ack(e.Loc)
 	}
 	q.deadLetter(e, "rejected")
 	return true
@@ -830,8 +842,8 @@ func (q *Queue) Get(noAck bool) (model.Entry, int, bool) {
 		n := q.readyLenLocked()
 		q.mu.Unlock()
 		q.discard(gone, "expired")
-		if noAck && log != nil && e.Message.Persistent() {
-			_ = log.Ack(e.ID)
+		if noAck && log != nil {
+			log.Ack(e.Loc)
 		}
 		return e, n, true
 	}
@@ -875,11 +887,8 @@ func (q *Queue) GetMessages(count int, requeue bool) (got []model.Entry, remaini
 		q.cond.Broadcast()
 	} else if log != nil {
 		for _, e := range got {
-			if e.Message.Persistent() {
-				_ = log.Ack(e.ID)
-			}
+			log.Ack(e.Loc)
 		}
-		q.maybeCompact()
 	}
 	return got, remaining
 }
@@ -918,9 +927,14 @@ func (q *Queue) Info() QueueInfo {
 func (q *Queue) Purge() int {
 	q.mu.Lock()
 	n := q.readyLenLocked()
-	unacked := make([]model.Entry, 0, len(q.unacked))
-	for _, e := range q.unacked {
-		unacked = append(unacked, e)
+	var locs []uint64
+	if q.log != nil {
+		locs = make([]uint64, 0, n)
+		for _, e := range q.entries[q.head:] {
+			if e.Loc != 0 {
+				locs = append(locs, e.Loc)
+			}
+		}
 	}
 	q.entries = nil
 	q.head = 0
@@ -929,38 +943,13 @@ func (q *Queue) Purge() int {
 	if q.expTimer != nil {
 		q.expTimer.Stop()
 	}
-	if q.log != nil {
-		if err := q.log.Purge(); err == nil {
-			for _, e := range unacked {
-				_ = q.log.Append(e)
-			}
-		}
-	}
+	log := q.log
 	q.cond.Broadcast()
 	q.mu.Unlock()
+	if log != nil {
+		log.Purge(locs)
+	}
 	return n
-}
-
-func (q *Queue) maybeCompact() {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if q.log == nil {
-		return
-	}
-	live := q.readyLenLocked() + len(q.unacked)
-	if live == 0 {
-		return
-	}
-	acked := q.log.Acknowledged()
-	if acked < 1000 || acked < live {
-		return
-	}
-	entries := make([]model.Entry, 0, live)
-	entries = append(entries, q.entries[q.head:]...)
-	for _, e := range q.unacked {
-		entries = append(entries, e)
-	}
-	_ = q.log.Compact(entries)
 }
 
 // Close stops the queue and releases its log.

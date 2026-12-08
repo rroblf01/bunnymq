@@ -100,12 +100,22 @@ consumer, for example.
 
 ## Performance snapshot
 
-On a 12-core development machine, the dependency-free benchmark (`make bench`)
-measured roughly 65k published and 25k fetched 1 KiB transient messages per
-second, with about 16 MiB of RSS in the broker process. The `scratch` image is
-about 8.3 MB. These numbers are a starting point, not a guarantee; durable
-publishes, TLS and real client libraries add overhead. Run the benchmark on the
-hardware and workload you care about.
+`make perf` runs RabbitMQ's own load generator, PerfTest, against BunnyMQ and
+RabbitMQ 4.3.8 with the same scenarios and 4 CPUs each. On a 12-core development
+machine with an NVMe disk, 1 KB messages:
+
+| Scenario | BunnyMQ | RabbitMQ 4.3.8 |
+| --- | --- | --- |
+| Transient, 1 producer / 1 consumer | 107k msg/s, 95 µs | 92k msg/s, 6 ms |
+| Persistent with confirms, 1 / 1 | 59k msg/s, 145 µs | 46k msg/s, 1.7 ms |
+| Persistent with confirms, 4 queues, 4 / 4 | 122k msg/s | 70k msg/s |
+| Fill a 300k persistent backlog | 65k msg/s | 41k msg/s |
+| Drain it | 135k msg/s | 60k msg/s |
+| Memory, idle | 5.5 MiB | 159 MiB |
+
+Latencies are consumer medians. The image is under 10 MB. These numbers are a
+starting point, not a guarantee: run `test/perf/run.sh` on the hardware and
+workload you care about.
 
 ## Development
 

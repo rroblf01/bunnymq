@@ -5,7 +5,7 @@ GOFLAGS := -trimpath
 IMAGE ?= ghcr.io/rroblf01/bunnymq
 TAG ?= dev
 
-.PHONY: all build run test race fuzz vet fmt image compose compat bench clean
+.PHONY: all build run test race fuzz vet fmt image compose compat bench perf clean
 
 all: build
 
@@ -41,6 +41,9 @@ compat:
 
 bench:
 	go run ./bench -url amqp://guest:guest@localhost:5672/
+
+perf:
+	test/perf/run.sh
 
 clean:
 	rm -rf bin dist coverage.out

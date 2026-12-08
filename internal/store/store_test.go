@@ -1,6 +1,15 @@
 package store
 
 import (
+	"bytes"
+	"encoding/binary"
+	"encoding/json"
+	"hash/crc32"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,84 +28,312 @@ func entry(id uint64, body string) model.Entry {
 	}
 }
 
-func TestQueueLogRecoveryAndAck(t *testing.T) {
+func newStore(t *testing.T) *Store {
+	t.Helper()
 	s, err := New(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	log, entries, err := s.OpenQueue("/", "q", false)
+	t.Cleanup(s.Close)
+	return s
+}
+
+func open(t *testing.T, s *Store, sync bool) (*QueueLog, []model.Entry) {
+	t.Helper()
+	l, entries, err := s.OpenQueue("/", "q", sync)
 	if err != nil {
 		t.Fatal(err)
 	}
+	return l, entries
+}
+
+func appendAll(t *testing.T, l *QueueLog, n int, body string) []uint64 {
+	t.Helper()
+	locs := make([]uint64, 0, n)
+	for i := 1; i <= n; i++ {
+		loc, err := l.Append(entry(uint64(i), body), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		locs = append(locs, loc)
+	}
+	return locs
+}
+
+func TestQueueLogRecoveryAndAck(t *testing.T) {
+	s := newStore(t)
+	l, entries := open(t, s, false)
 	if len(entries) != 0 {
 		t.Fatalf("expected empty log, got %d", len(entries))
 	}
-	for i := uint64(1); i <= 3; i++ {
-		if err := log.Append(entry(i, "body")); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := log.Ack(2); err != nil {
-		t.Fatal(err)
-	}
-	if err := log.Close(); err != nil {
+	locs := appendAll(t, l, 3, "body")
+	l.Ack(locs[1])
+	if err := l.Close(); err != nil {
 		t.Fatal(err)
 	}
 
-	log2, entries2, err := s.OpenQueue("/", "q", false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer log2.Close()
-	if len(entries2) != 2 {
-		t.Fatalf("expected 2 live entries, got %d", len(entries2))
-	}
-	if entries2[0].ID != 1 || entries2[1].ID != 3 {
+	l2, entries2 := open(t, s, false)
+	defer l2.Close()
+	if len(entries2) != 2 || entries2[0].ID != 1 || entries2[1].ID != 3 {
 		t.Fatalf("unexpected entries %#v", entries2)
 	}
-	if string(entries2[0].Message.Body) != "body" {
-		t.Fatalf("body=%q", entries2[0].Message.Body)
+	if string(entries2[0].Message.Body) != "body" || entries2[0].Message.Properties.Headers["x"] != "y" {
+		t.Fatalf("message not restored: %#v", entries2[0].Message)
 	}
-	if entries2[0].Message.Properties.Headers["x"] != "y" {
-		t.Fatalf("headers=%#v", entries2[0].Message.Properties.Headers)
+	if entries2[0].Loc != locs[0] || entries2[1].Loc != locs[2] {
+		t.Fatalf("locations %x %x, want %x %x", entries2[0].Loc, entries2[1].Loc, locs[0], locs[2])
+	}
+	// Acknowledging a recovered message works across restarts too.
+	l2.Ack(entries2[0].Loc)
+	if err := l2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	l3, entries3 := open(t, s, false)
+	defer l3.Close()
+	if len(entries3) != 1 || entries3[0].ID != 3 {
+		t.Fatalf("after second restart %#v", entries3)
 	}
 }
 
-func TestQueueLogCompact(t *testing.T) {
-	s, err := New(t.TempDir())
-	if err != nil {
+func TestQueueLogDeletesAcknowledgedSegments(t *testing.T) {
+	s := newStore(t)
+	l, _ := open(t, s, true)
+	body := strings.Repeat("x", 64<<10)
+	locs := appendAll(t, l, 400, body) // about 25 MiB: several segments
+	if err := l.Sync(); err != nil {
 		t.Fatal(err)
 	}
-	log, _, err := s.OpenQueue("/", "q", false)
-	if err != nil {
+	if n := l.Segments(); n < 3 {
+		t.Fatalf("segments = %d, want rotation", n)
+	}
+	for _, loc := range locs[:len(locs)-1] {
+		l.Ack(loc)
+	}
+	if err := l.Sync(); err != nil {
 		t.Fatal(err)
 	}
-	for i := uint64(1); i <= 5; i++ {
-		if err := log.Append(entry(i, "body")); err != nil {
+	if n := l.Segments(); n != 1 {
+		t.Fatalf("segments after acks = %d, want only the active one", n)
+	}
+	files, _ := filepath.Glob(filepath.Join(l.Dir(), "*.seg"))
+	if len(files) != 1 {
+		t.Fatalf("files = %v", files)
+	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_, entries := open(t, s, true)
+	if len(entries) != 1 || entries[0].ID != 400 {
+		t.Fatalf("recovered %d entries", len(entries))
+	}
+}
+
+func TestQueueLogGroupCommitCallbacks(t *testing.T) {
+	for _, sync := range []bool{true, false} {
+		s := newStore(t)
+		l, _ := open(t, s, sync)
+		var done atomic.Int32
+		const n = 500
+		for i := 1; i <= n; i++ {
+			if _, err := l.Append(entry(uint64(i), "body"), func() { done.Add(1) }); err != nil {
+				t.Fatal(err)
+			}
+		}
+		deadline := time.Now().Add(5 * time.Second)
+		for done.Load() < n && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		if done.Load() != n {
+			t.Fatalf("sync=%v: %d of %d callbacks ran", sync, done.Load(), n)
+		}
+		// Without anyone waiting, data still reaches the disk.
+		if _, err := l.Append(entry(n+1, "late"), nil); err != nil {
 			t.Fatal(err)
 		}
+		deadline = time.Now().Add(5 * time.Second)
+		for {
+			l.mu.Lock()
+			flushed := len(l.buf) == 0 && (!sync || l.durable == l.written)
+			l.mu.Unlock()
+			if flushed {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("sync=%v: idle data never committed", sync)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		_ = l.Close()
 	}
-	live := []model.Entry{entry(2, "body"), entry(4, "body")}
-	if err := log.Compact(live); err != nil {
+}
+
+func TestQueueLogTornTail(t *testing.T) {
+	s := newStore(t)
+	l, _ := open(t, s, true)
+	appendAll(t, l, 3, "body")
+	if err := l.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := log.Close(); err != nil {
-		t.Fatal(err)
-	}
-	_, entries, err := s.OpenQueue("/", "q", false)
+	files, _ := filepath.Glob(filepath.Join(l.Dir(), "*.seg"))
+	f, err := os.OpenFile(files[len(files)-1], os.O_WRONLY|os.O_APPEND, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != 2 || entries[0].ID != 2 || entries[1].ID != 4 {
-		t.Fatalf("unexpected entries %#v", entries)
+	_, _ = f.Write([]byte{0x42, 0x4D, 0x51, 0x32, 0, 0, 0, 50, 1, 2}) // half a header
+	f.Close()
+	l2, entries := open(t, s, true)
+	if len(entries) != 3 {
+		t.Fatalf("entries = %d", len(entries))
+	}
+	// New messages after the truncated tail are recovered as well.
+	if _, err := l2.Append(entry(4, "after"), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := l2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_, entries = open(t, s, true)
+	if len(entries) != 4 || string(entries[3].Message.Body) != "after" {
+		t.Fatalf("entries after torn tail = %d", len(entries))
+	}
+}
+
+func TestQueueLogPurgeKeepsUnacked(t *testing.T) {
+	s := newStore(t)
+	l, _ := open(t, s, false)
+	locs := appendAll(t, l, 5, "body")
+	l.Purge([]uint64{locs[0], locs[2], locs[3], locs[4]})
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_, entries := open(t, s, false)
+	if len(entries) != 1 || entries[0].ID != 2 {
+		t.Fatalf("entries = %#v", entries)
+	}
+}
+
+func TestLegacyLogIsMigrated(t *testing.T) {
+	s := newStore(t)
+	var file bytes.Buffer
+	record := func(payload []byte) {
+		var hdr [12]byte
+		binary.BigEndian.PutUint32(hdr[0:4], legacyMagic)
+		binary.BigEndian.PutUint32(hdr[4:8], uint32(len(payload)))
+		binary.BigEndian.PutUint32(hdr[8:12], crc32.Checksum(payload, crcTable))
+		file.Write(hdr[:])
+		file.Write(payload)
+	}
+	for i := uint64(1); i <= 3; i++ {
+		record(legacyPayload(t, entry(i, "old")))
+	}
+	ack := make([]byte, 9)
+	ack[0] = 'A'
+	binary.BigEndian.PutUint64(ack[1:], 2)
+	record(ack)
+	legacy := filepath.Join(s.Dir(), "queues", queueDirName("/", "q")+".log")
+	if err := os.WriteFile(legacy, file.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	l, entries := open(t, s, true)
+	if len(entries) != 2 || entries[0].ID != 1 || entries[1].ID != 3 || entries[0].Loc == 0 {
+		t.Fatalf("migrated entries %#v", entries)
+	}
+	if _, err := os.Stat(legacy); !os.IsNotExist(err) {
+		t.Fatalf("legacy log still present: %v", err)
+	}
+	l.Ack(entries[0].Loc)
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_, entries = open(t, s, true)
+	if len(entries) != 1 || entries[0].ID != 3 {
+		t.Fatalf("after restart %#v", entries)
+	}
+}
+
+// legacyPayload encodes a message the way releases up to 1.x did.
+func legacyPayload(t *testing.T, e model.Entry) []byte {
+	t.Helper()
+	meta, err := json.Marshal(recordMeta{Exchange: e.Message.Exchange, RoutingKey: e.Message.RoutingKey, Properties: e.Message.Properties})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := []byte{'M'}
+	p = binary.BigEndian.AppendUint64(p, e.ID)
+	p = binary.BigEndian.AppendUint64(p, uint64(e.Enqueued.UnixNano()))
+	p = binary.BigEndian.AppendUint64(p, 0)
+	p = append(p, 0)
+	p = binary.BigEndian.AppendUint32(p, uint32(len(meta)))
+	p = append(p, meta...)
+	p = binary.BigEndian.AppendUint32(p, uint32(len(e.Message.Body)))
+	return append(p, e.Message.Body...)
+}
+
+func TestRecordKeepsValueTypes(t *testing.T) {
+	ts := time.Unix(1700000000, 0).UTC()
+	headers := model.Table{
+		"bool": true, "i8": int8(-3), "u8": uint8(3), "i16": int16(-300), "u16": uint16(300),
+		"i32": int32(-70000), "u32": uint32(70000), "i64": int64(-1 << 40), "u64": uint64(1 << 40),
+		"int": 42, "f32": float32(1.5), "f64": 2.25, "dec": model.Decimal{Scale: 2, Value: 314},
+		"str": "text", "bytes": []byte{0, 1, 2}, "time": ts, "void": nil,
+		"array": []any{int32(1), "two", model.Table{"three": int64(3)}},
+		"table": model.Table{"nested": model.Table{"deep": "yes"}},
+		"map":   map[string]any{"k": "v"},
+		"x-death": []any{model.Table{"count": int64(2), "reason": "rejected", "queue": "q",
+			"routing-keys": []any{"k"}, "time": ts}},
+	}
+	in := model.Entry{
+		ID: 7, Enqueued: time.Unix(0, 1234567890), Expires: time.Unix(0, 2234567890), Redelivered: true,
+		Message: &model.Message{
+			Exchange: "ex", RoutingKey: "rk", Body: []byte("payload"),
+			Properties: model.Properties{
+				ContentType: "text/plain", ContentEncoding: "gzip", Headers: headers, DeliveryMode: 2,
+				Priority: 5, CorrelationID: "c", ReplyTo: "r", Expiration: "60000", MessageID: "m",
+				Timestamp: 1700000000, Type: "t", UserID: "u", AppID: "a", ClusterID: "cl",
+			},
+		},
+	}
+	rec, err := appendRecord(nil, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, ok := decodeMessage(rec[headerLen:])
+	if !ok {
+		t.Fatal("decode failed")
+	}
+	if !reflect.DeepEqual(in.Message, out.Message) {
+		t.Fatalf("message changed:\n in=%#v\nout=%#v", in.Message, out.Message)
+	}
+	if out.ID != in.ID || !out.Enqueued.Equal(in.Enqueued) || !out.Expires.Equal(in.Expires) || !out.Redelivered {
+		t.Fatalf("entry fields changed: %#v", out)
+	}
+	// A truncated payload is rejected rather than misread.
+	for n := 26; n < len(rec)-headerLen; n += 7 {
+		if _, ok := decodeMessage(rec[headerLen : headerLen+n]); ok {
+			t.Fatalf("truncated payload of %d bytes decoded", n)
+		}
+	}
+}
+
+func TestDeleteQueue(t *testing.T) {
+	s := newStore(t)
+	l, _ := open(t, s, true)
+	appendAll(t, l, 2, "body")
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteQueue("/", "q"); err != nil {
+		t.Fatal(err)
+	}
+	_, entries := open(t, s, true)
+	if len(entries) != 0 {
+		t.Fatalf("entries after delete = %d", len(entries))
 	}
 }
 
 func TestSnapshotRoundTrip(t *testing.T) {
-	s, err := New(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	s := newStore(t)
 	in := map[string]any{"name": "test", "n": float64(3)}
 	if err := s.SaveJSON("meta.json", in); err != nil {
 		t.Fatal(err)

@@ -1,0 +1,26 @@
+# Benchmark BunnyMQ and RabbitMQ with RabbitMQ's PerfTest. Both brokers get the
+# same CPU budget; run.sh drives the scenarios and reads memory from Docker.
+services:
+  bunnymq:
+    build:
+      context: ../..
+    image: bunnymq:perf
+    cpus: ${BROKER_CPUS:-4}
+    healthcheck:
+      test: rabbitmq-diagnostics -q ping
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  rabbitmq:
+    image: rabbitmq:4.3.8-management
+    cpus: ${BROKER_CPUS:-4}
+    healthcheck:
+      test: rabbitmq-diagnostics -q ping
+      interval: 5s
+      timeout: 10s
+      retries: 30
+
+  perf-test:
+    image: pivotalrabbitmq/perf-test:latest
+    profiles: [tools]

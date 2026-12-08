@@ -98,8 +98,9 @@ The Docker image includes `HEALTHCHECK` using `rabbitmq-diagnostics -q ping`.
 2. Replace the binary or image.
 3. Start it against the same data directory.
 
-Metadata and queue logs are versioned. The current format is version 1; future
-versions will document migration steps in `CHANGELOG.md`.
+Metadata and message stores are versioned and migrated automatically on start:
+queue logs written by 1.x releases are converted to the segmented store the
+first time their queue is opened. Changes are listed in `CHANGELOG.md`.
 
 ## Capacity
 

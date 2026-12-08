@@ -452,25 +452,53 @@ type PublishResult struct {
 
 // Publish routes a message and returns the number of queues it was routed to.
 func (v *VHost) Publish(exchangeName, routingKey string, msg *model.Message) (int, *Error) {
-	r, err := v.publish(exchangeName, routingKey, msg, nil)
+	r, err := v.PublishMessage(exchangeName, routingKey, msg)
 	return r.Routed, err
 }
 
 // PublishMessage routes a message and reports both routed and rejected queues.
+// It returns once every persisted copy is on disk, so the caller can
+// acknowledge the message to its publisher.
 func (v *VHost) PublishMessage(exchangeName, routingKey string, msg *model.Message) (PublishResult, *Error) {
-	return v.publish(exchangeName, routingKey, msg, nil)
+	if !msg.Persistent() {
+		return v.publish(exchangeName, routingKey, msg, nil, nil)
+	}
+	done := make(chan struct{})
+	res, err := v.PublishAsync(exchangeName, routingKey, msg, func() { close(done) })
+	if err != nil {
+		return res, err
+	}
+	<-done
+	return res, nil
+}
+
+// PublishAsync routes a message without waiting for the disk. durable, when
+// not nil, is called once every persisted copy is on disk: right away when
+// nothing had to be persisted, otherwise later from the store's goroutine. It
+// must not block. durable is not called when an error is returned.
+func (v *VHost) PublishAsync(exchangeName, routingKey string, msg *model.Message, durable func()) (PublishResult, *Error) {
+	if durable == nil {
+		return v.publish(exchangeName, routingKey, msg, nil, nil)
+	}
+	d := newDurability(durable)
+	res, err := v.publish(exchangeName, routingKey, msg, d, nil)
+	if err != nil {
+		return res, err
+	}
+	d.release()
+	return res, nil
 }
 
 // publishDeadLetter routes a dead-lettered message, dropping it for queues
 // that would form a dead-letter cycle without a rejection.
 func (v *VHost) publishDeadLetter(exchangeName, routingKey string, msg *model.Message) {
 	deaths, _ := msg.Properties.Headers["x-death"].([]any)
-	_, _ = v.publish(exchangeName, routingKey, msg, func(q *Queue) bool {
+	_, _ = v.publish(exchangeName, routingKey, msg, nil, func(q *Queue) bool {
 		return !deadLetterCycle(deaths, q.Name)
 	})
 }
 
-func (v *VHost) publish(exchangeName, routingKey string, msg *model.Message, accept func(*Queue) bool) (PublishResult, *Error) {
+func (v *VHost) publish(exchangeName, routingKey string, msg *model.Message, d *durability, accept func(*Queue) bool) (PublishResult, *Error) {
 	var res PublishResult
 	var queues []*Queue
 	if exchangeName == "" {
@@ -516,7 +544,7 @@ func (v *VHost) publish(exchangeName, routingKey string, msg *model.Message, acc
 			continue
 		}
 		res.Routed++
-		ok, err := q.Offer(model.Entry{ID: v.broker.NextID(), Message: msg})
+		ok, err := q.offer(model.Entry{ID: v.broker.NextID(), Message: msg}, d)
 		if err != nil {
 			return res, err
 		}

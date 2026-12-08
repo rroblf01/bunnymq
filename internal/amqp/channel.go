@@ -54,6 +54,7 @@ type channel struct {
 	globalPrefetch      atomic.Uint32
 
 	confirm    bool
+	confirms   *confirmTracker
 	publishSeq uint64
 	tx         bool
 	txPending  []pendingPublish
@@ -126,6 +127,9 @@ func (ch *channel) fail(code uint16, text string) {
 
 func (ch *channel) cleanup() {
 	ch.mu.Lock()
+	if ch.confirms != nil {
+		ch.confirms.close()
+	}
 	if ch.closed && len(ch.unacked) == 0 && len(ch.consumers) == 0 {
 		ch.mu.Unlock()
 		return
@@ -877,6 +881,9 @@ func (ch *channel) handleConfirm(methodID uint16, r *Reader) bool {
 		return false
 	}
 	ch.confirm = true
+	if ch.confirms == nil {
+		ch.confirms = newConfirmTracker(ch)
+	}
 	ch.mu.Unlock()
 	if !noWait {
 		_ = ch.sendMethod(ClassConfirm, ConfirmSelectOk, nil)
@@ -909,14 +916,18 @@ func (ch *channel) handleTx(methodID uint16, r *Reader) bool {
 		ch.txPending = nil
 		ch.txSettles = nil
 		ch.mu.Unlock()
+		// Like RabbitMQ, tx.commit-ok is sent once the published messages
+		// are on disk.
+		var durable sync.WaitGroup
 		for i := range batch {
-			if !ch.routePublish(&batch[i]) {
+			if !ch.routePublish(&batch[i], &durable) {
 				return false
 			}
 		}
 		for _, st := range settles {
 			ch.applySettle(st.deliveries, st.requeue, st.reject)
 		}
+		durable.Wait()
 		_ = ch.sendMethod(ClassTx, TxCommitOk, nil)
 		return true
 	case TxRollback:
@@ -1013,10 +1024,13 @@ func (ch *channel) finishPublish() bool {
 		return true
 	}
 	ch.mu.Unlock()
-	return ch.routePublish(p)
+	return ch.routePublish(p, nil)
 }
 
-func (ch *channel) routePublish(p *pendingPublish) bool {
+// routePublish routes a complete message. With confirms, the basic.ack (or
+// nack) is sent by the confirm tracker once the message is durable; durable,
+// when not nil, is used by transactions to wait for the disk instead.
+func (ch *channel) routePublish(p *pendingPublish, durable *sync.WaitGroup) bool {
 	// basic.publish needs write permission on the exchange; the default
 	// exchange is checked as "amq.default", as in RabbitMQ.
 	if !ch.allowed(p.exchange, "write") {
@@ -1028,13 +1042,24 @@ func (ch *channel) routePublish(p *pendingPublish) bool {
 		return false
 	}
 	ch.mu.Lock()
-	confirm := ch.confirm
+	confirms := ch.confirms
 	ch.publishSeq++
 	seq := ch.publishSeq
 	ch.mu.Unlock()
 
 	msg := &model.Message{Exchange: p.exchange, RoutingKey: p.routingKey, Properties: p.props, Body: p.body}
-	res, err := ch.conn.vhost.PublishMessage(p.exchange, p.routingKey, msg)
+	var onDurable func()
+	var pc *publishConfirm
+	switch {
+	case confirms != nil:
+		pc = &publishConfirm{}
+		pc.pending.Store(2)
+		onDurable = func() { ch.confirmed(confirms, seq, pc) }
+	case durable != nil && msg.Persistent():
+		durable.Add(1)
+		onDurable = durable.Done
+	}
+	res, err := ch.conn.vhost.PublishAsync(p.exchange, p.routingKey, msg, onDurable)
 	if err != nil {
 		ch.fail(err.Code, err.Text)
 		return false
@@ -1051,20 +1076,20 @@ func (ch *channel) routePublish(p *pendingPublish) bool {
 		}
 		ch.conn.srv.Broker.Stats().Returned.Add(1)
 	}
-	if confirm {
-		w := NewWriter()
-		w.U64(seq)
-		w.U8(0)
-		if res.Rejected > 0 {
-			// A queue with x-overflow=reject-publish refused the message.
-			w.U8(0)
-			_ = ch.sendMethod(ClassBasic, BasicNack, w.Bytes())
-		} else {
-			_ = ch.sendMethod(ClassBasic, BasicAck, w.Bytes())
-			ch.conn.srv.Broker.Stats().Confirmed.Add(1)
-		}
+	if pc != nil {
+		// A queue with x-overflow=reject-publish refused the message.
+		pc.rejected.Store(res.Rejected > 0)
+		ch.confirmed(confirms, seq, pc)
 	}
 	return true
+}
+
+// confirmed is called twice per confirmed publish, once routed and once
+// durable; the second call hands the outcome to the tracker.
+func (ch *channel) confirmed(t *confirmTracker, seq uint64, pc *publishConfirm) {
+	if pc.pending.Add(-1) == 0 {
+		t.complete(seq, !pc.rejected.Load())
+	}
 }
 
 func (ch *channel) settle(tag uint64, multiple, requeue, reject bool) bool {

@@ -80,6 +80,27 @@ image itself with the drop-in test.
 
 ### Changed
 
+- Persistent messages are stored like RabbitMQ's classic queues: each durable
+  queue keeps a directory of segment files, an acknowledgement flags its record
+  in place and fully acknowledged segments are deleted. Logs are no longer
+  rewritten (compacted), so acknowledging is cheap however long the queue is.
+  1.x queue logs are migrated automatically on start.
+- Group commit: one goroutine writes and fsyncs every queue with pending data
+  in batches, outside the queue locks, instead of an fsync per message under
+  the queue lock. Publisher confirms are sent asynchronously once the message
+  is on disk, in order and coalesced with `multiple`; publishers are no longer
+  blocked by the disk. `tx.commit-ok` and the acknowledgements of the other
+  protocols also wait for the batch. Persistent publishes without confirms are
+  fsynced at least every 200 ms, as in RabbitMQ. With RabbitMQ's PerfTest on 4
+  CPUs, persistent publishing with confirms went from about 950 to 59,000
+  messages per second (RabbitMQ 4.3.8: 46,000), and filling a persistent backlog
+  from about 1,000 to 65,000 per second (RabbitMQ: 41,000).
+- Stored messages use a typed binary encoding instead of JSON metadata: header
+  values keep their exact AMQP type across restarts (integers used to come back
+  as floating point numbers, re-encoded as doubles), and encoding is several
+  times cheaper.
+- Compiled permission patterns are cached; every publish used to compile the
+  user's write regular expression.
 - Only durable queues, exchanges and bindings survive a restart, as in
   RabbitMQ.
 - The management API enforces RabbitMQ user tags. Users need a management tag
@@ -218,6 +239,9 @@ image itself with the drop-in test.
   same broker.
 - Documentation for the RabbitMQ configuration, plugins, command line tools,
   Prometheus endpoint and image layout.
+- `test/perf/run.sh` (`make perf`) compares BunnyMQ and RabbitMQ 4.3.8 with
+  RabbitMQ's PerfTest: transient and persistent throughput, publisher confirms,
+  several queues, backlog fill and drain, latency and memory.
 
 ### Security
 

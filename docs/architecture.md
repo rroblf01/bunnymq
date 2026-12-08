@@ -57,17 +57,31 @@ Metadata is saved as `meta.json` with an atomic write (`tmp`, `fsync`,
 `rename`, directory `fsync`). Queue declarations and bindings trigger a
 snapshot.
 
-Durable queues append CRC32C-protected records to a per-queue log. A record
-contains an ID, enqueue time, expiry, redelivered flag, JSON metadata and the
-body. Acknowledgements are appended as compact ack records. Recovery scans the
-log, stops at the first truncated or corrupt record, truncates the tail and
-replays the live entries. Logs are compacted by rewriting only live and
-unacknowledged entries.
+Each durable queue has a message store like RabbitMQ's classic queues: a
+directory of segment files (`queues/<sha256 of vhost and name>/*.seg`) of about
+8 MiB. Persistent messages are appended to the active segment as CRC32C-protected
+records holding the ID, enqueue time, expiry, redelivered flag, routing
+information, properties and body in a typed binary encoding, so header values
+keep their exact AMQP types across restarts. An acknowledgement sets a flag byte
+in the record in place; a segment is deleted as soon as every message in it is
+acknowledged, so nothing is rewritten and an acknowledgement costs the same for a
+short or a long queue. Recovery reads the segments in order, skips flagged
+records, truncates a torn tail and deletes empty segments.
 
-Durable messages (`delivery_mode=2`) on durable queues are fsynced before the
-publisher confirm, unless `sync_writes` is disabled. Transient messages stay in
-memory. Every queue has a byte counter and optional max-length limits; the
-broker never relies on the Go garbage collector alone for backpressure.
+Writes go through group commit. Appends land in a per-queue buffer; a single
+syncer goroutine writes the buffers of every dirty queue and fsyncs them in
+parallel, outside the queue locks, while new publishes accumulate for the next
+batch. Publisher confirms (`basic.ack`, in sequence order and coalesced with
+`multiple`), `tx.commit-ok` and the acknowledgements of the other protocols are
+sent once a message is on disk; the publisher is never blocked waiting for it.
+Data nobody waits for (persistent publishes without confirms) is fsynced at
+least every 200 ms, as RabbitMQ does, and acknowledgement flags are written in
+batches, so most segments are deleted without ever writing them. With
+`sync_writes` disabled, data is handed to the operating system without fsync.
+
+Transient messages stay in memory. Every queue has a byte counter and optional
+max-length limits; the broker never relies on the Go garbage collector alone for
+backpressure.
 
 ## Connections and writers
 
@@ -103,8 +117,9 @@ the byte stream to the MQTT or STOMP server.
 
 ## Failure model
 
-The broker provides at-least-once delivery. A crash after a persistent message
-is fsynced but before its acknowledgement record is fsynced can cause a
+The broker provides at-least-once delivery. A confirmed persistent message
+survives a crash (`kill -9` or power loss). A crash before the acknowledgement
+flags of consumed messages are written (at most about 200 ms) can cause their
 redelivery. A crash before a publisher confirm means the publish may or may not
 have happened, which is the same contract as RabbitMQ's publisher confirms.
 Clients should use idempotent consumers or application-level deduplication when

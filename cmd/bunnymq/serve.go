@@ -307,6 +307,7 @@ func runServe(cfgPath string) {
 	}
 	b.Close()
 	wg.Wait()
+	b.Store().Close()
 	logger.Info("stopped")
 }
 

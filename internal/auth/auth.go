@@ -322,6 +322,23 @@ func (s *Store) Authenticate(username, password string, remote net.Addr) bool {
 	return true
 }
 
+// permissionRegexps caches compiled permission patterns: Can runs on every
+// publish and declaration, and users share a handful of patterns. A pattern
+// that does not compile is cached as nil and grants nothing.
+var permissionRegexps sync.Map // string -> *regexp.Regexp
+
+func compilePermission(pattern string) *regexp.Regexp {
+	if re, ok := permissionRegexps.Load(pattern); ok {
+		return re.(*regexp.Regexp)
+	}
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		re = nil
+	}
+	permissionRegexps.Store(pattern, re)
+	return re
+}
+
 // Can checks an action (configure, write or read) on a resource in a vhost.
 func (s *Store) Can(username, vhost, resource, action string) bool {
 	s.mu.RLock()
@@ -344,11 +361,11 @@ func (s *Store) Can(username, vhost, resource, action string) bool {
 		if pattern == "" {
 			continue
 		}
-		re, err := regexp.Compile(pattern)
-		if err != nil {
-			continue
+		if pattern == ".*" {
+			return true
 		}
-		if re.MatchString(resource) {
+		re := compilePermission(pattern)
+		if re != nil && re.MatchString(resource) {
 			return true
 		}
 	}
