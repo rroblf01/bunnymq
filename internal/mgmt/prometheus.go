@@ -121,6 +121,10 @@ var queueMetrics = []queueMetric{
 	{"queue_messages_ready_bytes", "gauge", "Size in bytes of ready messages", func(i broker.QueueInfo) any { return i.ReadyBytes }},
 	{"queue_messages_unacked_bytes", "gauge", "Size in bytes of all unacknowledged messages", func(i broker.QueueInfo) any { return i.UnackedBytes }},
 	{"queue_messages_bytes", "gauge", "Size in bytes of ready and unacknowledged messages", func(i broker.QueueInfo) any { return i.ReadyBytes + i.UnackedBytes }},
+	{"queue_messages_ram", "gauge", "Ready and unacknowledged messages stored in memory", func(i broker.QueueInfo) any { return i.ReadyRAM + i.Unacked }},
+	{"queue_messages_ram_bytes", "gauge", "Size of ready and unacknowledged messages stored in memory", func(i broker.QueueInfo) any { return i.ReadyRAMBytes + i.UnackedBytes }},
+	{"queue_messages_paged_out", "gauge", "Messages paged out to disk", func(i broker.QueueInfo) any { return i.Paged }},
+	{"queue_messages_paged_out_bytes", "gauge", "Size in bytes of messages paged out to disk", func(i broker.QueueInfo) any { return i.PagedBytes }},
 	{"queue_consumers", "gauge", "Consumers on a queue", func(i broker.QueueInfo) any { return i.Consumers }},
 	{"queue_messages_published_total", "counter", "Total number of messages published to queues", func(i broker.QueueInfo) any { return i.Stats.Publish }},
 	{"queue_messages_delivered_total", "counter", "Total number of messages delivered to consumers", func(i broker.QueueInfo) any { return i.Stats.Deliver }},
@@ -254,7 +258,8 @@ func (s *Server) writeIdentity(m *metricWriter, endpoint string) {
 var detailedFamilies = map[string][]string{
 	"queue_coarse_metrics": {"queue_messages_ready", "queue_messages_unacked", "queue_messages"},
 	"queue_consumer_count": {"queue_consumers"},
-	"queue_metrics":        {"queue_messages_ready_bytes", "queue_messages_unacked_bytes", "queue_messages_bytes"},
+	"queue_metrics": {"queue_messages_ready_bytes", "queue_messages_unacked_bytes", "queue_messages_bytes",
+		"queue_messages_ram", "queue_messages_ram_bytes", "queue_messages_paged_out", "queue_messages_paged_out_bytes"},
 }
 
 func (s *Server) handleDetailedMetrics(w http.ResponseWriter, r *http.Request) {

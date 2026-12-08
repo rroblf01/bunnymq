@@ -25,6 +25,9 @@ const (
 	headerLen     = 13
 	flagsOffset   = 12
 	flagAcked     = 1
+	// flagTransient marks a record written only to page a message out of
+	// memory: it is not recovered after a restart.
+	flagTransient = 2
 	maxRecordLen  = 256 << 20
 )
 
@@ -38,7 +41,9 @@ type recordMeta struct {
 }
 
 // appendRecord appends the encoded record for e to buf.
-func appendRecord(buf []byte, e model.Entry) ([]byte, error) {
+func appendRecord(buf []byte, e model.Entry) ([]byte, error) { return appendRecordFlags(buf, e, 0) }
+
+func appendRecordFlags(buf []byte, e model.Entry, flags byte) ([]byte, error) {
 	start := len(buf)
 	buf = binary.BigEndian.AppendUint32(buf, recordMagicV2)
 	buf = append(buf, 0, 0, 0, 0, 0, 0, 0, 0, 0) // length, crc and flags, filled below
@@ -62,6 +67,7 @@ func appendRecord(buf []byte, e model.Entry) ([]byte, error) {
 	}
 	binary.BigEndian.PutUint32(buf[start+4:start+8], uint32(payloadLen))
 	binary.BigEndian.PutUint32(buf[start+8:start+12], crc32.Checksum(buf[p:], crcTable))
+	buf[start+flagsOffset] = flags
 	return buf, nil
 }
 

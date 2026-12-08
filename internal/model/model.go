@@ -49,8 +49,11 @@ type Entry struct {
 	Expires     time.Time
 	Redelivered bool
 	// Loc is where the message is kept in its queue's message store, or 0
-	// when it is not persisted.
+	// when it is not on disk.
 	Loc uint64
+	// Size is the body size. A queue can page a message out to disk, keeping
+	// the entry with Message set to nil; Size still accounts for it.
+	Size int
 }
 
 // Clone returns a shallow copy whose headers map is copied.

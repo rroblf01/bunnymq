@@ -22,3 +22,7 @@ Scenarios, all with 1 KB messages:
 | `memory` | broker memory (from `docker stats`) when idle, after the load and with the backlog queued |
 
 Throughput is PerfTest's average rate; latency is the median consumer latency.
+Scenarios with persistent messages wait for fsync, so their results follow the
+disk's fsync latency and can vary noticeably from one run to the next (an
+occasional slow fsync stalls publishers that wait for confirms, on both
+brokers). Run them several times before drawing conclusions.

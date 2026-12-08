@@ -101,6 +101,15 @@ image itself with the drop-in test.
   times cheaper.
 - Compiled permission patterns are cached; every publish used to compile the
   user's write regular expression.
+- Queues page their backlog out of memory, like RabbitMQ's classic queues: only
+  the first 2048 ready messages (at most 8 MiB of bodies) stay in memory, the
+  rest is read back from the message store in batches as it reaches the head.
+  Transient messages and non-durable queues page to a temporary store that is
+  not recovered. Recovering a durable queue no longer loads every message. With
+  a 300,000-message backlog of 1 KB messages the broker uses 118 MiB instead of
+  564 MiB (RabbitMQ 4.3.8: 202 MiB). Priority queues are not paged yet.
+- The Go garbage collector's soft memory limit is set to RabbitMQ's memory
+  alarm threshold (60% of the available memory) unless `GOMEMLIMIT` is set.
 - Only durable queues, exchanges and bindings survive a restart, as in
   RabbitMQ.
 - The management API enforces RabbitMQ user tags. Users need a management tag
@@ -239,6 +248,10 @@ image itself with the drop-in test.
   same broker.
 - Documentation for the RabbitMQ configuration, plugins, command line tools,
   Prometheus endpoint and image layout.
+- `messages_ram`, `messages_ready_ram`, `messages_unacknowledged_ram`,
+  `message_bytes_ram`, `messages_paged_out` and `message_bytes_paged_out` in the
+  management API's queue objects, and `rabbitmq_queue_messages_ram`,
+  `_ram_bytes`, `_paged_out` and `_paged_out_bytes` Prometheus metrics.
 - `test/perf/run.sh` (`make perf`) compares BunnyMQ and RabbitMQ 4.3.8 with
   RabbitMQ's PerfTest: transient and persistent throughput, publisher confirms,
   several queues, backlog fill and drain, latency and memory.

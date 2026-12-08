@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"syscall"
@@ -28,6 +29,7 @@ import (
 	"github.com/rroblf01/bunnymq/internal/mqtt"
 	"github.com/rroblf01/bunnymq/internal/stomp"
 	"github.com/rroblf01/bunnymq/internal/store"
+	"github.com/rroblf01/bunnymq/internal/sysinfo"
 	"github.com/rroblf01/bunnymq/internal/transport"
 	"github.com/rroblf01/bunnymq/internal/websocket"
 )
@@ -152,6 +154,16 @@ func vhostOr(v, fallback string) string {
 func runServe(cfgPath string) {
 	cfg := loadConfig(cfgPath)
 	logger := newLogger(cfg.LogLevel)
+	// Packages without a logger of their own (the broker core) use the default.
+	slog.SetDefault(logger)
+	// Give the garbage collector the memory alarm threshold RabbitMQ would use,
+	// so the heap is collected harder before it reaches it instead of growing
+	// to twice the live data. GOMEMLIMIT still wins when set.
+	if os.Getenv("GOMEMLIMIT") == "" {
+		if limit := sysinfo.MemoryLimit(); limit > 0 {
+			debug.SetMemoryLimit(int64(limit))
+		}
+	}
 	logger.Info("starting BunnyMQ", "version", version, "node", cfg.NodeName)
 	for _, w := range cfg.Warnings {
 		logger.Warn("configuration", "warning", w)

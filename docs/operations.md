@@ -106,8 +106,10 @@ first time their queue is opened. Changes are listed in `CHANGELOG.md`.
 
 - One queue dispatcher goroutine per queue. Thousands of queues are cheap; tens
   of thousands should be benchmarked for your workload.
-- Durable messages consume disk and a small in-memory index; transient messages
-  consume memory.
+- A queue keeps at most 2048 ready messages (8 MiB of bodies) in memory and
+  pages the rest of its backlog out to disk, so a deep queue costs disk and a
+  small in-memory index (about 100 bytes per message). Priority queues keep
+  every message in memory.
 - `max_length`, `max_length_bytes` and `sync_writes` are the main knobs for
   predictable resource use.
 - Use per-consumer prefetch to bound in-flight deliveries on slow consumers.

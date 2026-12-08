@@ -72,17 +72,23 @@ type Queue struct {
 	Owner      string
 	Opts       QueueOptions
 
-	mu           sync.Mutex
-	cond         *sync.Cond
-	entries      []model.Entry
-	head         int
-	unacked      map[uint64]model.Entry
-	consumers    []*Consumer
-	rr           int
-	closed       bool
-	log          *store.QueueLog
-	bytes        int64
-	hadConsumers bool
+	mu        sync.Mutex
+	cond      *sync.Cond
+	entries   []model.Entry
+	head      int
+	unacked   map[uint64]model.Entry
+	consumers []*Consumer
+	rr        int
+	closed    bool
+	log       *store.QueueLog
+	tempLog   bool // log only pages messages out of memory (non-durable queue)
+	bytes     int64
+	// Ready messages kept in memory and paged out to the message store.
+	resident      int
+	residentBytes int64
+	paged         int
+	pagedBytes    int64
+	hadConsumers  bool
 
 	// expTimer fires when the entry at the head of the queue expires, so
 	// messages are expired and dead-lettered even without consumers.
@@ -125,14 +131,25 @@ func newQueue(v *VHost, name string, durable, exclusive, autoDelete bool, args m
 	}
 	q.cond = sync.NewCond(&q.mu)
 	if durable {
-		log, entries, err := v.broker.store.OpenQueue(v.Name, name, v.broker.SyncWrites())
+		resident := pageWindow
+		if q.Opts.MaxPriority > 0 {
+			resident = -1 // priority queues keep every message in memory
+		}
+		log, entries, err := v.broker.store.OpenQueue(v.Name, name, v.broker.SyncWrites(), resident)
 		if err != nil {
 			return nil, errf(CodeInternalError, "cannot open queue log: %v", err)
 		}
 		q.log = log
 		q.entries = entries
 		for _, e := range entries {
-			q.bytes += int64(len(e.Message.Body))
+			q.bytes += int64(e.Size)
+			if e.Message != nil {
+				q.resident++
+				q.residentBytes += int64(e.Size)
+			} else {
+				q.paged++
+				q.pagedBytes += int64(e.Size)
+			}
 		}
 	}
 	q.mu.Lock()
@@ -283,6 +300,7 @@ func (q *Queue) offer(e model.Entry, d *durability) (bool, *Error) {
 		}
 	}
 	size := int64(len(e.Message.Body))
+	e.Size = int(size)
 	if q.Opts.Overflow != "drop-head" && q.fullLocked(size) {
 		dlx := q.Opts.Overflow == "reject-publish-dlx"
 		q.mu.Unlock()
@@ -307,6 +325,12 @@ func (q *Queue) offer(e model.Entry, d *durability) (bool, *Error) {
 		}
 		e.Loc = loc
 	}
+	if q.shouldPageLocked(size) {
+		q.pageOutLocked(&e)
+	} else {
+		q.resident++
+		q.residentBytes += size
+	}
 	q.insertLocked(e)
 	q.stats.Publish++
 	q.bytes += size
@@ -314,10 +338,10 @@ func (q *Queue) offer(e model.Entry, d *durability) (bool, *Error) {
 	// oldest ready entries.
 	var dropped []model.Entry
 	if q.Opts.Overflow == "drop-head" {
-		for q.Opts.MaxLength > 0 && q.readyLenLocked() > q.Opts.MaxLength {
+		for q.Opts.MaxLength > 0 && q.readyLenLocked() > q.Opts.MaxLength && q.headReadyLocked() {
 			dropped = append(dropped, q.popLocked())
 		}
-		for q.Opts.MaxLengthBytes > 0 && q.bytes > q.Opts.MaxLengthBytes && q.readyLenLocked() > 0 {
+		for q.Opts.MaxLengthBytes > 0 && q.bytes > q.Opts.MaxLengthBytes && q.headReadyLocked() {
 			dropped = append(dropped, q.popLocked())
 		}
 	}
@@ -406,7 +430,7 @@ func (q *Queue) expireHead() {
 	var out []model.Entry
 	consumerReady := q.hasReadyConsumerLocked()
 	retry := false
-	for q.readyLenLocked() > 0 {
+	for q.headReadyLocked() {
 		h := q.entries[q.head]
 		if !expired(h, now) {
 			break
@@ -516,6 +540,9 @@ func (q *Queue) insertLocked(e model.Entry) {
 // priorityOf returns the effective priority of an entry: priorities above
 // x-max-priority are treated as the maximum.
 func (q *Queue) priorityOf(e model.Entry) int {
+	if e.Message == nil {
+		return 0 // paged out; only queues without priorities page
+	}
 	p := int(e.Message.Properties.Priority)
 	if p > q.Opts.MaxPriority {
 		return q.Opts.MaxPriority
@@ -562,10 +589,15 @@ func mergePolicyArgs(args, def model.Table) model.Table {
 
 func (q *Queue) readyLenLocked() int { return len(q.entries) - q.head }
 
+// popLocked removes the head entry. The caller must have checked
+// headReadyLocked, so the head is in memory.
 func (q *Queue) popLocked() model.Entry {
 	e := q.entries[q.head]
+	q.entries[q.head] = model.Entry{} // drop the reference for the GC
 	q.head++
-	q.bytes -= int64(len(e.Message.Body))
+	q.bytes -= int64(e.Size)
+	q.resident--
+	q.residentBytes -= int64(e.Size)
 	if q.head > 64 && q.head*2 >= len(q.entries) {
 		q.entries = append([]model.Entry(nil), q.entries[q.head:]...)
 		q.head = 0
@@ -573,15 +605,18 @@ func (q *Queue) popLocked() model.Entry {
 	return e
 }
 
+// prependLocked puts an entry (always in memory: it was delivered) back at
+// the head.
 func (q *Queue) prependLocked(e model.Entry) {
+	q.bytes += int64(e.Size)
+	q.resident++
+	q.residentBytes += int64(e.Size)
 	if q.head > 0 {
 		q.head--
 		q.entries[q.head] = e
-		q.bytes += int64(len(e.Message.Body))
 		return
 	}
 	q.entries = append([]model.Entry{e}, q.entries...)
-	q.bytes += int64(len(e.Message.Body))
 }
 
 func (q *Queue) refreshLocked() {
@@ -608,6 +643,10 @@ func (q *Queue) dispatchLoop() {
 		if q.closed {
 			q.mu.Unlock()
 			return
+		}
+		if !q.headReadyLocked() {
+			q.mu.Unlock()
+			continue
 		}
 		c := q.pickConsumerLocked()
 		e := q.popLocked()
@@ -824,7 +863,7 @@ func (q *Queue) Get(noAck bool) (model.Entry, int, bool) {
 	now := time.Now()
 	q.mu.Lock()
 	q.touchLocked()
-	for q.readyLenLocked() > 0 {
+	for q.headReadyLocked() {
 		e := q.popLocked()
 		if expired(e, now) {
 			gone = append(gone, e)
@@ -862,7 +901,7 @@ func (q *Queue) GetMessages(count int, requeue bool) (got []model.Entry, remaini
 	now := time.Now()
 	q.mu.Lock()
 	q.touchLocked()
-	for len(got) < count && q.readyLenLocked() > 0 {
+	for len(got) < count && q.headReadyLocked() {
 		e := q.popLocked()
 		if expired(e, now) {
 			gone = append(gone, e)
@@ -895,15 +934,20 @@ func (q *Queue) GetMessages(count int, requeue bool) (got []model.Entry, remaini
 
 // QueueInfo is a consistent snapshot of a queue for management and metrics.
 type QueueInfo struct {
-	Ready        int
-	Unacked      int
-	ReadyBytes   int64
-	UnackedBytes int64
-	Consumers    int
-	Stats        QueueStats
-	Options      QueueOptions
-	Policy       string
-	IdleSince    time.Time
+	Ready      int
+	Unacked    int
+	ReadyBytes int64
+	// Ready messages in memory and paged out to disk.
+	ReadyRAM      int
+	ReadyRAMBytes int64
+	Paged         int
+	PagedBytes    int64
+	UnackedBytes  int64
+	Consumers     int
+	Stats         QueueStats
+	Options       QueueOptions
+	Policy        string
+	IdleSince     time.Time
 }
 
 // Info returns a snapshot of the queue's counters.
@@ -912,10 +956,11 @@ func (q *Queue) Info() QueueInfo {
 	defer q.mu.Unlock()
 	info := QueueInfo{
 		Ready: q.readyLenLocked(), Unacked: len(q.unacked), ReadyBytes: q.bytes,
+		ReadyRAM: q.resident, ReadyRAMBytes: q.residentBytes, Paged: q.paged, PagedBytes: q.pagedBytes,
 		Consumers: len(q.consumers), Stats: q.stats, Options: q.Opts, Policy: q.policy,
 	}
 	for _, e := range q.unacked {
-		info.UnackedBytes += int64(len(e.Message.Body))
+		info.UnackedBytes += int64(e.Size)
 	}
 	if len(q.consumers) == 0 {
 		info.IdleSince = q.lastUsed
@@ -939,6 +984,7 @@ func (q *Queue) Purge() int {
 	q.entries = nil
 	q.head = 0
 	q.bytes = 0
+	q.resident, q.residentBytes, q.paged, q.pagedBytes = 0, 0, 0, 0
 	q.expAt = time.Time{}
 	if q.expTimer != nil {
 		q.expTimer.Stop()
@@ -969,7 +1015,7 @@ func (q *Queue) Close() error {
 	q.cond.Broadcast()
 	consumers := make([]*Consumer, len(q.consumers))
 	copy(consumers, q.consumers)
-	log := q.log
+	log, temp := q.log, q.tempLog
 	q.log = nil
 	q.mu.Unlock()
 	for _, c := range consumers {
@@ -977,10 +1023,14 @@ func (q *Queue) Close() error {
 			n.ConsumerCancelled(c, c.Tag)
 		}
 	}
-	if log != nil {
+	switch {
+	case log == nil:
+		return nil
+	case temp:
+		return log.Destroy()
+	default:
 		return log.Close()
 	}
-	return nil
 }
 
 // Closed reports whether the queue has been closed.

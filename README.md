@@ -112,8 +112,10 @@ machine with an NVMe disk, 1 KB messages:
 | Fill a 300k persistent backlog | 65k msg/s | 41k msg/s |
 | Drain it | 135k msg/s | 60k msg/s |
 | Memory, idle | 5.5 MiB | 159 MiB |
+| Memory with the 300k backlog queued | 118 MiB | 202 MiB |
 
-Latencies are consumer medians. The image is under 10 MB. These numbers are a
+Latencies are consumer medians. Persistent scenarios depend on the disk's fsync
+latency and vary between runs. The image is under 10 MB. These numbers are a
 starting point, not a guarantee: run `test/perf/run.sh` on the hardware and
 workload you care about.
 

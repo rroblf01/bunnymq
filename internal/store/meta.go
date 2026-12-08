@@ -12,14 +12,19 @@ import (
 // Store owns the data directory: metadata snapshots and one message store per
 // durable queue, all committed to disk by a shared syncer.
 type Store struct {
-	dir    string
-	mu     sync.Mutex
-	syncer *syncer
+	dir       string
+	mu        sync.Mutex
+	syncer    *syncer
+	pagingSeq uint64
 }
 
 // New creates the data directory if needed and starts the syncer.
 func New(dir string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Join(dir, "queues"), 0o755); err != nil {
+		return nil, err
+	}
+	// Paged-out messages of non-durable queues do not outlive the process.
+	if err := os.RemoveAll(filepath.Join(dir, pagingDir)); err != nil {
 		return nil, err
 	}
 	return &Store{dir: dir, syncer: newSyncer()}, nil

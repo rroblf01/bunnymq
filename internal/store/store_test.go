@@ -40,7 +40,7 @@ func newStore(t *testing.T) *Store {
 
 func open(t *testing.T, s *Store, sync bool) (*QueueLog, []model.Entry) {
 	t.Helper()
-	l, entries, err := s.OpenQueue("/", "q", sync)
+	l, entries, err := s.OpenQueue("/", "q", sync, -1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -344,5 +344,131 @@ func TestSnapshotRoundTrip(t *testing.T) {
 	}
 	if out["name"] != "test" {
 		t.Fatalf("out=%#v", out)
+	}
+}
+
+func TestReadPagedMessages(t *testing.T) {
+	s := newStore(t)
+	l, _ := open(t, s, false)
+	defer l.Close()
+	var locs []uint64
+	var bodies []string
+	for i := 1; i <= 300; i++ {
+		body := strings.Repeat(string(rune('a'+i%26)), 30000+i)
+		if i == 150 {
+			body = strings.Repeat("B", 3<<20) // larger than a read chunk
+		}
+		loc, err := l.Append(entry(uint64(i), body), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		locs = append(locs, loc)
+		bodies = append(bodies, body)
+		if i == 200 {
+			// Some messages on disk, the rest still in the write buffer.
+			if err := l.commit(true); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if l.Segments() < 2 {
+		t.Fatalf("segments = %d, want several", l.Segments())
+	}
+	// Read everything, then a scattered subset out of order.
+	msgs, err := l.Read(locs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, m := range msgs {
+		if string(m.Body) != bodies[i] || m.Properties.Headers["x"] != "y" {
+			t.Fatalf("message %d differs", i+1)
+		}
+	}
+	pick := []int{299, 3, 150 - 1, 200, 201, 0}
+	var sub []uint64
+	for _, i := range pick {
+		sub = append(sub, locs[i])
+	}
+	msgs, err = l.Read(sub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for j, i := range pick {
+		if string(msgs[j].Body) != bodies[i] {
+			t.Fatalf("scattered read %d differs", i+1)
+		}
+	}
+}
+
+func TestRecoveryPagesBeyondResident(t *testing.T) {
+	s := newStore(t)
+	l, _ := open(t, s, true)
+	appendAll(t, l, 10, "body")
+	if _, err := l.AppendPaged(entry(11, "transient")); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	l2, entries, err := s.OpenQueue("/", "q", true, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l2.Close()
+	if len(entries) != 10 {
+		t.Fatalf("entries = %d (transient paging records must not be recovered)", len(entries))
+	}
+	var locs []uint64
+	for i, e := range entries {
+		if (i < 4) != (e.Message != nil) || e.Size != 4 {
+			t.Fatalf("entry %d: message %v size %d", i, e.Message != nil, e.Size)
+		}
+		if e.Message == nil {
+			locs = append(locs, e.Loc)
+		}
+	}
+	msgs, err := l2.Read(locs)
+	if err != nil || len(msgs) != 6 || string(msgs[0].Body) != "body" {
+		t.Fatalf("read paged: %v %v", msgs, err)
+	}
+}
+
+func TestPagingStoreIsTemporary(t *testing.T) {
+	dir := t.TempDir()
+	s, err := New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, err := s.OpenPaging()
+	if err != nil {
+		t.Fatal(err)
+	}
+	loc, err := l.AppendPaged(entry(1, "page me"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgs, err := l.Read([]uint64{loc})
+	if err != nil || string(msgs[0].Body) != "page me" {
+		t.Fatalf("read = %v, %v", msgs, err)
+	}
+	l2, err := s.OpenPaging()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Destroy(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(l.Dir()); !os.IsNotExist(err) {
+		t.Fatalf("destroyed paging store still exists: %v", err)
+	}
+	_ = l2.Close() // left behind, as after a crash
+	s.Close()
+	s2, err := New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+	if _, err := os.Stat(filepath.Join(dir, pagingDir)); !os.IsNotExist(err) {
+		t.Fatalf("paging directory survived a restart: %v", err)
 	}
 }

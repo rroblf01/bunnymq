@@ -79,9 +79,21 @@ least every 200 ms, as RabbitMQ does, and acknowledgement flags are written in
 batches, so most segments are deleted without ever writing them. With
 `sync_writes` disabled, data is handed to the operating system without fsync.
 
-Transient messages stay in memory. Every queue has a byte counter and optional
-max-length limits; the broker never relies on the Go garbage collector alone for
-backpressure.
+Like RabbitMQ's classic queues, a queue keeps only the head of its backlog in
+memory: 2048 ready messages and at most 8 MiB of their bodies. A message
+published beyond that window is paged out. A persistent message on a durable
+queue is already in the message store, so only its in-memory copy is released;
+other messages are first written to the store with a flag that keeps them from
+being recovered after a restart (non-durable queues get a temporary store under
+`paging/`, emptied on start). The queue keeps a small entry for each paged
+message and reads them back in batches, with one read per run of adjacent
+records, as they reach the head. Recovery loads only the first window of a
+durable queue. Priority queues are not paged. The management API and Prometheus
+report `messages_ram` and `messages_paged_out` per queue.
+
+The Go garbage collector is given RabbitMQ's memory alarm threshold (60% of the
+container's memory) as its soft limit, unless `GOMEMLIMIT` is set. Every queue
+has a byte counter and optional max-length limits.
 
 ## Connections and writers
 
