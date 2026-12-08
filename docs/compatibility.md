@@ -40,14 +40,37 @@ Implemented:
 - Publisher confirms (`confirm.select` plus `basic.ack`/`basic.nack`).
 - Transactions (`tx.select`, `tx.commit`, `tx.rollback`).
 - Mandatory publishes with `basic.return`.
-- Message and queue TTL, dead-letter exchanges and routing keys, `x-death`,
-  max-length/max-length-bytes, max-priority, overflow policies, lazy queues and
-  single-active-consumer queue arguments.
-- RabbitMQ-style policies (`pattern`, `apply-to`, `priority`, `definition`)
-  applied to matching queues and exchanges, with dynamic re-application through
-  the management API.
-- Vhosts, users, permissions (configure/write/read regular expressions) and
-  loopback-restricted accounts.
+- Message and queue TTL (the lower of both applies, `expiration: "0"` is
+  honoured), expired at the head of the queue even without consumers.
+- Dead-letter exchanges, including the default exchange (`""`), dead-letter
+  routing keys and RabbitMQ's `x-death` format: one entry per queue and reason
+  with an incrementing `count`, `original-expiration`, and the
+  `x-first-death-*`/`x-last-death-*` headers. Dead-letter cycles without a
+  rejection are dropped, as in RabbitMQ.
+- `x-max-length`/`x-max-length-bytes` with `x-overflow` `drop-head`,
+  `reject-publish` (publisher confirms receive `basic.nack`) and
+  `reject-publish-dlx`; `x-max-priority` (higher priorities are capped);
+  `x-expires` (an unused queue is deleted even if it holds messages);
+  single-active-consumer.
+- RabbitMQ-style policies (`pattern`, `apply-to` including `classic_queues`/
+  `quorum_queues`/`streams`, `priority`, `definition`). As in RabbitMQ only the
+  highest-priority matching policy applies; for limits (`message-ttl`,
+  `expires`, `max-length`, `max-length-bytes`) the lower of the argument and
+  the policy wins, otherwise the queue argument wins.
+- Exclusive queues are locked to their connection (`RESOURCE_LOCKED`) for
+  consume, get, purge, delete and bind. Server-named queues keep the flags the
+  client asked for. Deleting a missing queue or exchange succeeds.
+- Delivery tags start at 1. A channel error closes only the channel; frames
+  already in flight are discarded until `channel.close-ok`. Unacknowledged
+  deliveries are requeued when their channel closes and stay ackable after
+  `basic.cancel`.
+- Transactions cover publishes and acknowledgements (`basic.ack`/`nack`/
+  `reject` take effect on `tx.commit`).
+- Only durable queues, exchanges and bindings survive a restart.
+- Vhosts, users, permissions (configure/write/read regular expressions, checked
+  like RabbitMQ: bindings need write on the destination and read on the source,
+  purge needs read, publishing to the default exchange needs write on
+  `amq.default`) and loopback-restricted accounts.
 - TLS 1.2/1.3, heartbeats and graceful shutdown.
 
 Known limitations:
@@ -60,6 +83,10 @@ Known limitations:
   as classic single-node queues. There is no Raft replication or stream offset
   support.
 - `channel.flow` pauses/resumes delivery but is otherwise a compatibility shim.
+- `x-queue-mode=lazy` is accepted but messages are still kept in memory.
+- Non-durable, non-exclusive queues are accepted. RabbitMQ 4.x refuses them by
+  default (`transient_nonexcl_queues` deprecated feature); BunnyMQ keeps the
+  permissive RabbitMQ 3.x behaviour so applications from either version work.
 
 ## AMQP 1.0
 
@@ -143,9 +170,20 @@ Implemented endpoints include:
 - `POST /api/queues/{vhost}/{name}/get`
 - `DELETE /api/queues/{vhost}/{name}/contents`
 - `GET|POST /api/definitions`
-- `GET /api/health/checks/alarms`, `/api/whoami`, `/api/users`,
-  `/api/permissions`, `/api/policies`
+- `GET /api/health/checks/alarms`, `/api/whoami`, `/api/policies`
+- `GET /api/users`, `GET|PUT|DELETE /api/users/{name}` (password, or
+  `password_hash` with `hashing_algorithm`; tags as a comma-separated string or
+  a list; never changes permissions)
+- `GET /api/permissions`, `GET|PUT|DELETE /api/permissions/{vhost}/{user}`
 - `GET /metrics`, `/healthz`, `/readyz`
+
+Access follows RabbitMQ's user tags: a user needs `management`, `monitoring`,
+`policymaker` or `administrator` to use the API; users, permissions and
+definitions need `administrator`; policy changes need `policymaker`. The
+default user is created with the `administrator` tag.
+
+Definitions import accepts RabbitMQ exports, including users hashed with
+`rabbit_password_hashing_sha256`, `_sha512` or `_md5`, and their permissions.
 
 The vhost component in queue paths uses `%2F` for the default vhost, as in
 RabbitMQ.

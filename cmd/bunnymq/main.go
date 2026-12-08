@@ -79,7 +79,7 @@ func runServe(cfgPath string) {
 		logger.Error("cannot create data directory", "error", err)
 		os.Exit(1)
 	}
-	seeds := []auth.SeedUser{{Name: cfg.DefaultUser, Password: cfg.DefaultPass, VHost: cfg.DefaultVHost}}
+	seeds := []auth.SeedUser{{Name: cfg.DefaultUser, Password: cfg.DefaultPass, VHost: cfg.DefaultVHost, Tags: []string{auth.TagAdministrator}}}
 	for _, u := range cfg.Users {
 		seeds = append(seeds, auth.SeedUser{Name: u.Name, Password: u.Password, VHost: u.VHost})
 	}
@@ -267,7 +267,7 @@ func runHealthcheck(args []string) {
 }
 
 func loadAuth(cfg *config.Config) (*auth.Store, error) {
-	seeds := []auth.SeedUser{{Name: cfg.DefaultUser, Password: cfg.DefaultPass, VHost: cfg.DefaultVHost}}
+	seeds := []auth.SeedUser{{Name: cfg.DefaultUser, Password: cfg.DefaultPass, VHost: cfg.DefaultVHost, Tags: []string{auth.TagAdministrator}}}
 	for _, u := range cfg.Users {
 		seeds = append(seeds, auth.SeedUser{Name: u.Name, Password: u.Password, VHost: u.VHost})
 	}

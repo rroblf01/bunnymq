@@ -21,6 +21,21 @@ type Exchange struct {
 	mu       sync.RWMutex
 	bindings []*Binding
 	vhost    *VHost
+	// policyArgs holds arguments contributed by the matching policy. They are
+	// kept apart from Args so redeclaration equivalence uses declared values.
+	policyArgs model.Table
+}
+
+// alternateExchange returns the effective alternate exchange: the declared
+// argument wins over a policy, as in RabbitMQ.
+func (e *Exchange) alternateExchange() string {
+	if ae, ok := e.Args["alternate-exchange"].(string); ok {
+		return ae
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	ae, _ := e.policyArgs["alternate-exchange"].(string)
+	return ae
 }
 
 // Binding connects an exchange to a queue or another exchange.
@@ -56,7 +71,7 @@ func (e *Exchange) UnbindQueue(q *Queue, routingKey string, args model.Table) bo
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	for i, b := range e.bindings {
-		if b.Queue == q && b.Exchange == nil && b.RoutingKey == routingKey {
+		if b.Queue == q && b.Exchange == nil && b.RoutingKey == routingKey && argsEqual(b.Args, args) {
 			e.bindings = append(e.bindings[:i], e.bindings[i+1:]...)
 			return true
 		}
@@ -79,7 +94,7 @@ func (e *Exchange) UnbindExchange(dst *Exchange, routingKey string, args model.T
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	for i, b := range e.bindings {
-		if b.Queue == nil && b.Exchange == dst && b.RoutingKey == routingKey {
+		if b.Queue == nil && b.Exchange == dst && b.RoutingKey == routingKey && argsEqual(b.Args, args) {
 			e.bindings = append(e.bindings[:i], e.bindings[i+1:]...)
 			return true
 		}
@@ -195,26 +210,28 @@ func topicMatch(pattern, key string) bool {
 	return dp[len(p)][len(k)]
 }
 
+// headersMatch implements the headers exchange. x-match may be all (the
+// default), any, all-with-x or any-with-x. Binding keys starting with "x-" are
+// ignored unless a -with-x mode is used. A void (nil) binding value matches
+// on the presence of the header alone.
 func headersMatch(bindingArgs, headers model.Table) bool {
-	matchAny := false
-	var conditions int
-	for k, v := range bindingArgs {
-		if k == "x-match" {
-			if s, ok := v.(string); ok && strings.EqualFold(s, "any") {
-				matchAny = true
-			}
+	mode, _ := bindingArgs["x-match"].(string)
+	mode = strings.ToLower(mode)
+	matchAny := mode == "any" || mode == "any-with-x"
+	withX := strings.HasSuffix(mode, "-with-x")
+	conditions := 0
+	for k, want := range bindingArgs {
+		if k == "x-match" || (!withX && strings.HasPrefix(k, "x-")) {
 			continue
 		}
 		conditions++
-		hv, ok := headers[k]
-		if !ok || !reflect.DeepEqual(hv, v) {
-			if matchAny {
-				continue
-			}
-			return false
-		}
-		if matchAny {
+		got, present := headers[k]
+		ok := present && (want == nil || fieldEqual(want, got))
+		if matchAny && ok {
 			return true
+		}
+		if !matchAny && !ok {
+			return false
 		}
 	}
 	if matchAny {
@@ -223,9 +240,65 @@ func headersMatch(bindingArgs, headers model.Table) bool {
 	return true
 }
 
+// fieldEqual compares field-table values by value, so integers of different
+// widths and string/byte representations compare equal, as in RabbitMQ.
+func fieldEqual(a, b any) bool {
+	if ai, ok := intValue(a); ok {
+		if bi, ok := intValue(b); ok {
+			return ai == bi
+		}
+	}
+	if af, ok := floatValue(a); ok {
+		if bf, ok := floatValue(b); ok {
+			return af == bf
+		}
+	}
+	if as, ok := stringValue(a); ok {
+		if bs, ok := stringValue(b); ok {
+			return as == bs
+		}
+	}
+	return reflect.DeepEqual(a, b)
+}
+
+func intValue(v any) (int64, bool) {
+	switch x := v.(type) {
+	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
+		return intArg(x), true
+	}
+	return 0, false
+}
+
+func floatValue(v any) (float64, bool) {
+	switch x := v.(type) {
+	case float32:
+		return float64(x), true
+	case float64:
+		return x, true
+	}
+	if i, ok := intValue(v); ok {
+		return float64(i), true
+	}
+	return 0, false
+}
+
+func stringValue(v any) (string, bool) {
+	switch x := v.(type) {
+	case string:
+		return x, true
+	case []byte:
+		return string(x), true
+	}
+	return "", false
+}
+
 func argsEqual(a, b model.Table) bool {
 	if len(a) != len(b) {
 		return false
+	}
+	if len(a) == 0 {
+		// A nil table and an empty table are the same declaration.
+		return true
 	}
 	ab, err1 := json.Marshal(a)
 	bb, err2 := json.Marshal(b)

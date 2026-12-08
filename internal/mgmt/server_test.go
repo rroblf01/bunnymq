@@ -1,6 +1,8 @@
 package mgmt
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -18,7 +20,7 @@ import (
 func setup(t *testing.T) (*Server, *broker.Broker) {
 	t.Helper()
 	dir := t.TempDir()
-	au, err := auth.New(dir, []auth.SeedUser{{Name: "guest", Password: "guest", VHost: "/"}}, nil)
+	au, err := auth.New(dir, []auth.SeedUser{{Name: "guest", Password: "guest", VHost: "/", Tags: []string{auth.TagAdministrator}}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -206,4 +208,100 @@ func TestProtocolViews(t *testing.T) {
 	if !strings.Contains(string(body), "/queues/x") {
 		t.Fatalf("amqp10=%s", body)
 	}
+}
+
+func requestAs(t *testing.T, ts *httptest.Server, user, pass, method, path, body string) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest(method, ts.URL+path, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.SetBasicAuth(user, pass)
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, res.Body)
+	_ = res.Body.Close()
+	return res
+}
+
+func TestManagementTagsAreEnforced(t *testing.T) {
+	s, b := setup(t)
+	ts := httptest.NewServer(s.Handler())
+	defer ts.Close()
+	perms := []auth.Permission{{VHost: "/", Configure: ".*", Write: ".*", Read: ".*"}}
+	if err := b.Auth().Add("app", "app", nil, perms); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Auth().Add("viewer", "viewer", []string{auth.TagManagement}, perms); err != nil {
+		t.Fatal(err)
+	}
+	if res := requestAs(t, ts, "app", "app", "GET", "/api/overview", ""); res.StatusCode != 401 {
+		t.Fatalf("user without tags: status %d, want 401", res.StatusCode)
+	}
+	if res := requestAs(t, ts, "viewer", "viewer", "GET", "/api/queues", ""); res.StatusCode != 200 {
+		t.Fatalf("management user listing queues: status %d", res.StatusCode)
+	}
+	if res := requestAs(t, ts, "viewer", "viewer", "PUT", "/api/users/evil", `{"password":"x","tags":"administrator"}`); res.StatusCode != 401 {
+		t.Fatalf("management user creating an administrator: status %d, want 401", res.StatusCode)
+	}
+	if _, ok := b.Auth().Get("evil"); ok {
+		t.Fatal("non-administrator created a user")
+	}
+}
+
+func TestUserAndPermissionEndpoints(t *testing.T) {
+	s, b := setup(t)
+	ts := httptest.NewServer(s.Handler())
+	defer ts.Close()
+	if res := requestAs(t, ts, "guest", "guest", "PUT", "/api/users/svc", `{"password":"pw","tags":"monitoring,management"}`); res.StatusCode != 201 {
+		t.Fatalf("create user: status %d", res.StatusCode)
+	}
+	u, _ := b.Auth().Get("svc")
+	if len(u.Tags) != 2 || len(u.Permissions) != 0 {
+		t.Fatalf("created user tags=%v permissions=%v: PUT /api/users must not grant permissions", u.Tags, u.Permissions)
+	}
+	if res := requestAs(t, ts, "guest", "guest", "PUT", "/api/permissions/%2F/svc", `{"configure":"","write":"^svc","read":".*"}`); res.StatusCode != 201 {
+		t.Fatalf("set permissions: status %d", res.StatusCode)
+	}
+	if !b.Auth().Can("svc", "/", "svc.queue", "write") || b.Auth().Can("svc", "/", "other", "write") {
+		t.Fatal("permissions were not applied")
+	}
+	if res := requestAs(t, ts, "guest", "guest", "DELETE", "/api/permissions/%2F/svc", ""); res.StatusCode != 204 {
+		t.Fatalf("delete permissions: status %d", res.StatusCode)
+	}
+	if b.Auth().HasVHost("svc", "/") {
+		t.Fatal("permissions were not revoked")
+	}
+}
+
+func TestImportRabbitMQDefinitionsUsers(t *testing.T) {
+	s, b := setup(t)
+	ts := httptest.NewServer(s.Handler())
+	defer ts.Close()
+	// "guest" hashed by RabbitMQ with rabbit_password_hashing_sha256.
+	defs := `{"users":[{"name":"imported","password_hash":"%s","hashing_algorithm":"rabbit_password_hashing_sha256","tags":"administrator"}],
+	"permissions":[{"user":"imported","vhost":"/","configure":".*","write":".*","read":".*"}]}`
+	hash := rabbitHash("guest")
+	if res := requestAs(t, ts, "guest", "guest", "POST", "/api/definitions", strings.Replace(defs, "%s", hash, 1)); res.StatusCode != 200 {
+		t.Fatalf("import: status %d", res.StatusCode)
+	}
+	if !b.Auth().Authenticate("imported", "guest", fakeAddr{}) {
+		t.Fatal("imported RabbitMQ user cannot log in with its password")
+	}
+	if !b.Auth().HasTag("imported", auth.TagAdministrator) || !b.Auth().HasVHost("imported", "/") {
+		t.Fatal("imported tags or permissions missing")
+	}
+}
+
+type fakeAddr struct{}
+
+func (fakeAddr) Network() string { return "tcp" }
+func (fakeAddr) String() string  { return "10.0.0.1:1234" }
+
+func rabbitHash(password string) string {
+	salt := []byte{1, 2, 3, 4}
+	sum := sha256.Sum256(append(append([]byte(nil), salt...), password...))
+	return base64.StdEncoding.EncodeToString(append(append([]byte(nil), salt...), sum[:]...))
 }

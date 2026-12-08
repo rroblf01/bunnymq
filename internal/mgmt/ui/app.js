@@ -187,7 +187,7 @@ async function renderBindings() {
 async function renderUsers() {
   const rows = (await api("/api/users")).map((u) => [
     esc(u.name),
-    esc(u.tags || ""),
+    esc([].concat(u.tags || []).join(", ")),
     `<span class="mono">${esc((u.password_hash || "").slice(0, 24))}…</span>`,
   ]);
   return table(["Name", "Tags", "Password hash"], rows);

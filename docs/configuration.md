@@ -82,7 +82,10 @@ Certificates are read at startup. The current release does not reload them on
 ## Users and permissions
 
 On first start, BunnyMQ seeds `default_user`/`default_pass` on
-`default_vhost` with full configure/write/read permissions. Additional users can
+`default_vhost` with full configure/write/read permissions and the
+`administrator` tag, like RabbitMQ's default user. When a data directory from
+an earlier release has no administrator, the default user receives the tag on
+startup. Additional users can
 be listed in the `users` array or managed through the management API.
 
 Passwords are stored as PBKDF2-HMAC-SHA256 hashes in `users.json` inside the

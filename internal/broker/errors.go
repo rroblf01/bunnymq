@@ -35,3 +35,7 @@ const (
 func errf(code uint16, format string, args ...any) *Error {
 	return &Error{Code: code, Text: fmt.Sprintf(format, args...)}
 }
+
+func errDefaultExchange() *Error {
+	return errf(CodeAccessRefused, "operation not permitted on the default exchange")
+}

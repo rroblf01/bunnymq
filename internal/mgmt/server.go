@@ -61,9 +61,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/health/checks/alarms", s.handleAlarms)
 	mux.HandleFunc("GET /api/whoami", s.handleWhoami)
 	mux.HandleFunc("GET /api/users", s.handleUsers)
+	mux.HandleFunc("GET /api/users/{name}", s.handleUserGet)
 	mux.HandleFunc("PUT /api/users/{name}", s.handleUserPut)
 	mux.HandleFunc("DELETE /api/users/{name}", s.handleUserDelete)
 	mux.HandleFunc("GET /api/permissions", s.handlePermissions)
+	mux.HandleFunc("GET /api/permissions/", s.handlePermissionPath)
+	mux.HandleFunc("PUT /api/permissions/", s.handlePermissionPath)
+	mux.HandleFunc("DELETE /api/permissions/", s.handlePermissionPath)
 	mux.HandleFunc("GET /api/policies", s.handlePolicies)
 	mux.HandleFunc("PUT /api/policies/", s.handlePolicyPath)
 	mux.HandleFunc("DELETE /api/policies/", s.handlePolicyPath)
@@ -84,12 +88,72 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		}
 		u, p, ok := r.BasicAuth()
 		if !ok || !s.Broker.Auth().Authenticate(u, p, remoteAddr(r.RemoteAddr)) {
-			w.Header().Set("WWW-Authenticate", `Basic realm="BunnyMQ Management"`)
-			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			w.Header().Set("WWW-Authenticate", `Basic realm="RabbitMQ Management"`)
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "not_authorized", "reason": "Login failed"})
+			return
+		}
+		if !s.isManagementUser(u) {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "not_authorized", "reason": "Not management user"})
+			return
+		}
+		if !s.authorized(u, r) {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "not_authorized", "reason": "Not administrator user"})
 			return
 		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), userKey, u)))
 	})
+}
+
+// isManagementUser reports whether a user may use the management API at all:
+// like RabbitMQ, it needs one of the management tags.
+func (s *Server) isManagementUser(user string) bool {
+	a := s.Broker.Auth()
+	return a.HasTag(user, auth.TagAdministrator) || a.HasTag(user, auth.TagMonitoring) ||
+		a.HasTag(user, auth.TagPolicymaker) || a.HasTag(user, auth.TagManagement)
+}
+
+func (s *Server) isAdmin(user string) bool {
+	return s.Broker.Auth().HasTag(user, auth.TagAdministrator)
+}
+
+// authorized applies RabbitMQ's tag model to an API request: users,
+// permissions and definitions need administrator; policy changes need
+// policymaker; objects in a vhost need access to that vhost.
+func (s *Server) authorized(user string, r *http.Request) bool {
+	if s.isAdmin(user) {
+		return true
+	}
+	path := r.URL.Path
+	switch {
+	case path == "/api/whoami", path == "/api/overview":
+		return true
+	case strings.HasPrefix(path, "/api/users"), strings.HasPrefix(path, "/api/permissions"),
+		strings.HasPrefix(path, "/api/definitions"):
+		return false
+	case strings.HasPrefix(path, "/api/policies/") && r.Method != http.MethodGet:
+		if !s.Broker.Auth().HasTag(user, auth.TagPolicymaker) {
+			return false
+		}
+		return s.canAccessVHost(user, firstPathSegment(r.URL.EscapedPath(), "/api/policies/"))
+	case strings.HasPrefix(path, "/api/queues/"):
+		return s.canAccessVHost(user, firstPathSegment(r.URL.EscapedPath(), "/api/queues/"))
+	}
+	return true
+}
+
+func (s *Server) canAccessVHost(user, vhost string) bool {
+	if vhost == "" {
+		return true
+	}
+	return s.isAdmin(user) || s.Broker.Auth().HasTag(user, auth.TagMonitoring) || s.Broker.Auth().HasVHost(user, vhost)
+}
+
+func firstPathSegment(escaped, prefix string) string {
+	seg, _, _ := strings.Cut(strings.TrimPrefix(escaped, prefix), "/")
+	if v, err := url.PathUnescape(seg); err == nil {
+		return v
+	}
+	return seg
 }
 
 func remoteAddr(s string) netAddr { return netAddr(s) }
@@ -612,9 +676,7 @@ func (s *Server) handleDefinitionsGet(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	for _, u := range s.Broker.Auth().List() {
-		users = append(users, map[string]any{
-			"name": u.Name, "password_hash": u.Password, "tags": strings.Join(u.Tags, ","),
-		})
+		users = append(users, userJSON(u))
 		for _, p := range u.Permissions {
 			permissions = append(permissions, map[string]any{
 				"user": u.Name, "vhost": p.VHost, "configure": p.Configure,
@@ -674,7 +736,19 @@ func (s *Server) handleDefinitionsPost(w http.ResponseWriter, r *http.Request) {
 			Priority   int         `json:"priority"`
 			Definition model.Table `json:"definition"`
 		} `json:"policies"`
-		Users []auth.User `json:"users"`
+		Users []struct {
+			Name             string  `json:"name"`
+			PasswordHash     string  `json:"password_hash"`
+			HashingAlgorithm string  `json:"hashing_algorithm"`
+			Tags             tagList `json:"tags"`
+		} `json:"users"`
+		Permissions []struct {
+			User      string `json:"user"`
+			VHost     string `json:"vhost"`
+			Configure string `json:"configure"`
+			Write     string `json:"write"`
+			Read      string `json:"read"`
+		} `json:"permissions"`
 	}
 	if err := json.Unmarshal(body, &def); err != nil {
 		apiError(w, 400, err.Error())
@@ -748,11 +822,22 @@ func (s *Server) handleDefinitionsPost(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	for _, u := range def.Users {
-		if u.Password == "" {
-			continue
+	for _, du := range def.Users {
+		du := du
+		err := s.Broker.Auth().Update(du.Name, func(u *auth.User) error {
+			u.Tags = du.Tags
+			return auth.SetPasswordHash(u, du.HashingAlgorithm, du.PasswordHash)
+		})
+		if err != nil {
+			apiError(w, 400, err.Error())
+			return
 		}
-		if err := s.Broker.Auth().Upsert(u); err != nil {
+	}
+	for _, p := range def.Permissions {
+		if _, ok := s.Broker.VHost(p.VHost); !ok {
+			_ = s.Broker.DeclareVHost(p.VHost)
+		}
+		if err := s.Broker.Auth().SetPermission(p.User, auth.Permission{VHost: p.VHost, Configure: p.Configure, Write: p.Write, Read: p.Read}); err != nil {
 			apiError(w, 400, err.Error())
 			return
 		}
@@ -766,35 +851,184 @@ func (s *Server) handleWhoami(w http.ResponseWriter, r *http.Request) {
 	if u, ok := s.Broker.Auth().Get(user); ok {
 		tags = u.Tags
 	}
-	writeJSON(w, 200, map[string]any{"name": user, "tags": tags, "is_admin": true})
+	writeJSON(w, 200, map[string]any{"name": user, "tags": tags, "is_admin": s.isAdmin(user)})
 }
 
 func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
 	out := []map[string]any{}
 	for _, u := range s.Broker.Auth().List() {
-		out = append(out, map[string]any{
-			"name": u.Name, "tags": strings.Join(u.Tags, ","), "password_hash": u.Password,
-		})
+		out = append(out, userJSON(u))
 	}
 	writeJSON(w, 200, out)
 }
 
+// tagList accepts RabbitMQ's comma-separated tag string or a JSON array.
+type tagList []string
+
+func (t *tagList) UnmarshalJSON(b []byte) error {
+	var list []string
+	if err := json.Unmarshal(b, &list); err == nil {
+		*t = list
+		return nil
+	}
+	var str string
+	if err := json.Unmarshal(b, &str); err != nil {
+		return err
+	}
+	*t = nil
+	for _, tag := range strings.Split(str, ",") {
+		if tag = strings.TrimSpace(tag); tag != "" {
+			*t = append(*t, tag)
+		}
+	}
+	return nil
+}
+
+func (s *Server) handleUserGet(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.Broker.Auth().Get(r.PathValue("name"))
+	if !ok {
+		writeJSON(w, 404, map[string]any{"error": "Object Not Found", "reason": "Not Found"})
+		return
+	}
+	writeJSON(w, 200, userJSON(u))
+}
+
+func userJSON(u auth.User) map[string]any {
+	algorithm, hash := "", u.Password
+	if a, h, ok := strings.Cut(u.Password, "$"); ok && strings.HasPrefix(a, "rabbit_password_hashing_") {
+		algorithm, hash = a, h
+	}
+	tags := u.Tags
+	if tags == nil {
+		tags = []string{}
+	}
+	out := map[string]any{"name": u.Name, "tags": tags, "password_hash": hash}
+	if algorithm != "" {
+		out["hashing_algorithm"] = algorithm
+	}
+	return out
+}
+
+// handleUserPut creates or updates a user like RabbitMQ: it sets the password
+// (or a pre-computed hash) and tags, and never changes permissions.
 func (s *Server) handleUserPut(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	var req struct {
-		Password string   `json:"password"`
-		Tags     []string `json:"tags"`
+		Password         *string `json:"password"`
+		PasswordHash     *string `json:"password_hash"`
+		HashingAlgorithm string  `json:"hashing_algorithm"`
+		Tags             tagList `json:"tags"`
 	}
 	body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 	if len(body) > 0 {
-		_ = json.Unmarshal(body, &req)
+		if err := json.Unmarshal(body, &req); err != nil {
+			apiError(w, 400, err.Error())
+			return
+		}
 	}
-	perms := []auth.Permission{{VHost: "/", Configure: ".*", Write: ".*", Read: ".*"}}
-	if err := s.Broker.Auth().Add(name, req.Password, req.Tags, perms); err != nil {
+	_, existed := s.Broker.Auth().Get(name)
+	if !existed && req.Password == nil && req.PasswordHash == nil {
+		apiError(w, 400, "password or password_hash must be set")
+		return
+	}
+	err := s.Broker.Auth().Update(name, func(u *auth.User) error {
+		u.Tags = req.Tags
+		switch {
+		case req.Password != nil:
+			return auth.SetPassword(u, *req.Password)
+		case req.PasswordHash != nil:
+			return auth.SetPasswordHash(u, req.HashingAlgorithm, *req.PasswordHash)
+		}
+		return nil
+	})
+	if err != nil {
 		apiError(w, 400, err.Error())
 		return
 	}
-	writeJSON(w, 201, map[string]any{"status": "ok"})
+	if existed {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	w.WriteHeader(http.StatusCreated)
+}
+
+// handlePermissionPath serves /api/permissions/<escaped-vhost>/<user>. The
+// path is split before unescaping so the default vhost can be written %2F.
+func (s *Server) handlePermissionPath(w http.ResponseWriter, r *http.Request) {
+	parts := strings.Split(strings.TrimPrefix(r.URL.EscapedPath(), "/api/permissions/"), "/")
+	if len(parts) != 2 {
+		writeJSON(w, 404, map[string]any{"error": "Object Not Found", "reason": "Not Found"})
+		return
+	}
+	for i := range parts {
+		if v, err := url.PathUnescape(parts[i]); err == nil {
+			parts[i] = v
+		}
+	}
+	vhost, user := parts[0], parts[1]
+	switch r.Method {
+	case http.MethodGet:
+		s.handlePermissionGet(w, vhost, user)
+	case http.MethodPut:
+		s.handlePermissionPut(w, r, vhost, user)
+	default:
+		s.handlePermissionDelete(w, vhost, user)
+	}
+}
+
+func (s *Server) handlePermissionGet(w http.ResponseWriter, vhost, user string) {
+	u, ok := s.Broker.Auth().Get(user)
+	if ok {
+		for _, p := range u.Permissions {
+			if p.VHost == vhost {
+				writeJSON(w, 200, map[string]any{"user": u.Name, "vhost": p.VHost,
+					"configure": p.Configure, "write": p.Write, "read": p.Read})
+				return
+			}
+		}
+	}
+	writeJSON(w, 404, map[string]any{"error": "Object Not Found", "reason": "Not Found"})
+}
+
+func (s *Server) handlePermissionPut(w http.ResponseWriter, r *http.Request, vhost, user string) {
+	if _, ok := s.Broker.VHost(vhost); !ok {
+		apiError(w, 400, "vhost "+vhost+" does not exist")
+		return
+	}
+	var req struct {
+		Configure string `json:"configure"`
+		Write     string `json:"write"`
+		Read      string `json:"read"`
+	}
+	body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err := json.Unmarshal(body, &req); err != nil {
+		apiError(w, 400, err.Error())
+		return
+	}
+	u, ok := s.Broker.Auth().Get(user)
+	existed := false
+	if ok {
+		for _, p := range u.Permissions {
+			existed = existed || p.VHost == vhost
+		}
+	}
+	if err := s.Broker.Auth().SetPermission(user, auth.Permission{VHost: vhost, Configure: req.Configure, Write: req.Write, Read: req.Read}); err != nil {
+		apiError(w, 400, err.Error())
+		return
+	}
+	if existed {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	w.WriteHeader(http.StatusCreated)
+}
+
+func (s *Server) handlePermissionDelete(w http.ResponseWriter, vhost, user string) {
+	if err := s.Broker.Auth().DeletePermission(user, vhost); err != nil {
+		writeJSON(w, 404, map[string]any{"error": "Object Not Found", "reason": "Not Found"})
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) handleUserDelete(w http.ResponseWriter, r *http.Request) {

@@ -1,45 +1,421 @@
+"""AMQP 0-9-1 differential scenarios: BunnyMQ versus RabbitMQ.
+
+Every scenario runs against both brokers and returns a normalized value.
+The suite reports every mismatch instead of stopping at the first one.
+"""
+
+import base64
+import json
 import os
+import time
+import urllib.request
+import uuid
 
 import pika
+from pika.exceptions import ChannelClosedByBroker, NackError
 
 
-def run(host):
-    conn = pika.BlockingConnection(pika.URLParameters(f"amqp://guest:guest@{host}:5672/%2F"))
+def connect(host, user="guest", password="guest"):
+    params = pika.URLParameters(f"amqp://{user}:{password}@{host}:5672/%2F")
+    return pika.BlockingConnection(params)
+
+
+def api(host, method, path, body=None):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(f"http://{host}:15672{path}", data=data, method=method)
+    req.add_header("Authorization", "Basic " + base64.b64encode(b"guest:guest").decode())
+    req.add_header("Content-Type", "application/json")
+    with urllib.request.urlopen(req) as res:
+        return res.status
+
+
+def closed_code(fn):
+    """Runs fn and returns the reply code of a channel error, or None."""
+    try:
+        fn()
+    except ChannelClosedByBroker as e:
+        return e.reply_code
+    return None
+
+
+def name(prefix):
+    return f"diff.{prefix}.{uuid.uuid4().hex[:8]}"
+
+
+def scenario_basic(host):
+    conn = connect(host)
     ch = conn.channel()
-    ch.queue_declare(queue="diff.pika", durable=False, exclusive=True, auto_delete=True)
-    ch.queue_bind(queue="diff.pika", exchange="amq.topic", routing_key="diff.#")
+    q = name("basic")
+    ch.queue_declare(queue=q, exclusive=True)
+    ch.queue_bind(queue=q, exchange="amq.topic", routing_key="diff.#")
     ch.confirm_delivery()
     ch.basic_publish(
-        exchange="amq.topic",
-        routing_key="diff.hello",
-        body=b"hello differential",
-        properties=pika.BasicProperties(
-            content_type="text/plain",
-            correlation_id="corr-1",
-            headers={"x-diff": "yes"},
-            delivery_mode=2,
-        ),
+        exchange="amq.topic", routing_key="diff.hello", body=b"hello differential",
+        properties=pika.BasicProperties(content_type="text/plain", correlation_id="corr-1",
+                                        headers={"x-diff": "yes"}, delivery_mode=2),
         mandatory=True,
     )
-    method, props, body = ch.basic_get(queue="diff.pika", auto_ack=True)
-    if method is None:
-        raise AssertionError(f"{host}: no message")
-    result = {
-        "exchange": method.exchange,
-        "routing_key": method.routing_key,
-        "content_type": props.content_type,
-        "correlation_id": props.correlation_id,
-        "x_diff": props.headers.get("x-diff"),
-        "delivery_mode": props.delivery_mode,
-        "body": body.decode(),
-    }
-    ch.queue_delete(queue="diff.pika")
+    method, props, body = ch.basic_get(queue=q, auto_ack=True)
     conn.close()
-    return result
+    return {"exchange": method.exchange, "routing_key": method.routing_key,
+            "content_type": props.content_type, "correlation_id": props.correlation_id,
+            "x_diff": props.headers.get("x-diff"), "delivery_mode": props.delivery_mode,
+            "body": body.decode()}
 
 
-a = run(os.environ["BROKER_A"])
-b = run(os.environ["BROKER_B"])
-if a != b:
-    raise SystemExit(f"pika differential mismatch:\nA={a}\nB={b}")
-print("pika-diff: ok", a)
+def scenario_delivery_tags(host):
+    conn = connect(host)
+    ch = conn.channel()
+    q = name("tags")
+    ch.queue_declare(queue=q, exclusive=True)
+    for i in range(2):
+        ch.basic_publish(exchange="", routing_key=q, body=str(i).encode())
+    tags = []
+    for method, _, _ in ch.consume(q, inactivity_timeout=2):
+        if method is None:
+            break
+        tags.append(method.delivery_tag)
+        if len(tags) == 2:
+            break
+    ch.cancel()
+    conn.close()
+    return tags
+
+
+def scenario_channel_error_keeps_connection(host):
+    conn = connect(host)
+    ch = conn.channel()
+    code = closed_code(lambda: ch.exchange_declare(exchange=name("missing"), passive=True))
+    ch2 = conn.channel()
+    ch2.queue_declare(queue="", exclusive=True)
+    alive = conn.is_open
+    conn.close()
+    return {"code": code, "connection_open": alive}
+
+
+def scenario_ttl_dead_letter_without_consumers(host):
+    conn = connect(host)
+    ch = conn.channel()
+    target, delay = name("target"), name("delay")
+    ch.queue_declare(queue=target, exclusive=True)
+    ch.queue_declare(queue=delay, exclusive=True, arguments={
+        "x-message-ttl": 200, "x-dead-letter-exchange": "", "x-dead-letter-routing-key": target})
+    ch.basic_publish(exchange="", routing_key=delay, body=b"later",
+                     properties=pika.BasicProperties(expiration="60000"))
+    time.sleep(1.0)
+    method, props, body = ch.basic_get(queue=target, auto_ack=True)
+    conn.close()
+    if method is None:
+        return "not dead-lettered"
+    death = props.headers["x-death"][0]
+    return {"body": body.decode(), "exchange": method.exchange,
+            "routing_key_is_target": method.routing_key == target,
+            "reason": death["reason"], "count": death["count"],
+            "original_expiration": death.get("original-expiration"),
+            "expiration": props.expiration,
+            "first_death_reason": props.headers.get("x-first-death-reason"),
+            "last_death_reason": props.headers.get("x-last-death-reason")}
+
+
+def scenario_x_death_count(host):
+    conn = connect(host)
+    ch = conn.channel()
+    dlx, q = name("dlx"), name("work")
+    ch.exchange_declare(exchange=dlx, exchange_type="direct", auto_delete=True)
+    ch.queue_declare(queue=q, exclusive=True, arguments={
+        "x-dead-letter-exchange": dlx, "x-dead-letter-routing-key": q})
+    ch.queue_bind(queue=q, exchange=dlx, routing_key=q)
+    ch.basic_publish(exchange="", routing_key=q, body=b"retry")
+    for _ in range(3):
+        method, _, _ = ch.basic_get(queue=q)
+        ch.basic_reject(method.delivery_tag, requeue=False)
+        time.sleep(0.1)
+    method, props, _ = ch.basic_get(queue=q, auto_ack=True)
+    conn.close()
+    deaths = props.headers["x-death"]
+    return {"entries": len(deaths), "count": deaths[0]["count"], "reason": deaths[0]["reason"],
+            "exchange_is_dlx": method.exchange == dlx}
+
+
+def scenario_dead_letter_cycle(host):
+    conn = connect(host)
+    ch = conn.channel()
+    q = name("loop")
+    ch.queue_declare(queue=q, exclusive=True, arguments={
+        "x-message-ttl": 50, "x-dead-letter-exchange": "", "x-dead-letter-routing-key": q})
+    ch.basic_publish(exchange="", routing_key=q, body=b"x")
+    time.sleep(0.6)
+    count = ch.queue_declare(queue=q, passive=True).method.message_count
+    conn.close()
+    return count
+
+
+def scenario_reject_publish(host):
+    conn = connect(host)
+    ch = conn.channel()
+    q = name("full")
+    ch.queue_declare(queue=q, exclusive=True, arguments={"x-max-length": 1, "x-overflow": "reject-publish"})
+    ch.confirm_delivery()
+    outcomes = []
+    for body in (b"first", b"second"):
+        try:
+            ch.basic_publish(exchange="", routing_key=q, body=body)
+            outcomes.append("ack")
+        except NackError:
+            outcomes.append("nack")
+    _, _, head = ch.basic_get(queue=q, auto_ack=True)
+    conn.close()
+    return {"outcomes": outcomes, "head": head.decode()}
+
+
+def scenario_reject_publish_dlx(host):
+    conn = connect(host)
+    ch = conn.channel()
+    dead, q = name("dead"), name("full")
+    ch.queue_declare(queue=dead, exclusive=True)
+    ch.queue_declare(queue=q, exclusive=True, arguments={
+        "x-max-length": 1, "x-overflow": "reject-publish-dlx",
+        "x-dead-letter-exchange": "", "x-dead-letter-routing-key": dead})
+    ch.basic_publish(exchange="", routing_key=q, body=b"first")
+    ch.basic_publish(exchange="", routing_key=q, body=b"second")
+    time.sleep(0.3)
+    method, props, body = ch.basic_get(queue=dead, auto_ack=True)
+    conn.close()
+    if method is None:
+        return None
+    return {"body": body.decode(), "reason": props.headers["x-death"][0]["reason"]}
+
+
+def scenario_exclusive_from_other_connection(host):
+    owner = connect(host)
+    q = name("mine")
+    owner.channel().queue_declare(queue=q, exclusive=True)
+    other = connect(host)
+    code = closed_code(lambda: other.channel().basic_get(queue=q))
+    other.close()
+    owner.close()
+    return code
+
+
+def scenario_server_named_queue_flags(host):
+    conn = connect(host)
+    ch = conn.channel()
+    # RabbitMQ 4 refuses transient non-exclusive queues by default, so the
+    # server-named queue is durable.
+    q = ch.queue_declare(queue="", durable=True, exclusive=False, auto_delete=False).method.queue
+    other = connect(host)
+    code = closed_code(lambda: other.channel().queue_declare(queue=q, passive=True))
+    other.close()
+    ch.queue_delete(queue=q)
+    conn.close()
+    return {"prefix": q.startswith("amq.gen-"), "other_connection_error": code}
+
+
+def scenario_delete_missing(host):
+    conn = connect(host)
+    ch = conn.channel()
+    out = {"queue": closed_code(lambda: ch.queue_delete(queue=name("nope")))}
+    ch = conn.channel()
+    out["exchange"] = closed_code(lambda: ch.exchange_delete(exchange=name("nope")))
+    conn.close()
+    return out
+
+
+def scenario_bind_default_exchange(host):
+    conn = connect(host)
+    ch = conn.channel()
+    q = name("q")
+    ch.queue_declare(queue=q, exclusive=True)
+    code = closed_code(lambda: ch.queue_bind(queue=q, exchange="", routing_key=q))
+    conn.close()
+    return code
+
+
+def scenario_requeue_on_channel_close(host):
+    conn = connect(host)
+    ch = conn.channel()
+    q = name("requeue")
+    ch.queue_declare(queue=q, exclusive=True)
+    ch.basic_publish(exchange="", routing_key=q, body=b"x")
+    ch.basic_get(queue=q)  # left unacked
+    ch.close()
+    ch2 = conn.channel()
+    time.sleep(0.1)
+    method, _, body = ch2.basic_get(queue=q, auto_ack=True)
+    conn.close()
+    return None if method is None else {"body": body.decode(), "redelivered": method.redelivered}
+
+
+def scenario_ack_after_cancel(host):
+    conn = connect(host)
+    ch = conn.channel()
+    q = name("cancel")
+    ch.queue_declare(queue=q, exclusive=True)
+    ch.basic_publish(exchange="", routing_key=q, body=b"x")
+    tag = None
+    for method, _, _ in ch.consume(q, inactivity_timeout=2):
+        tag = method.delivery_tag
+        break
+    ch.cancel()
+    code = closed_code(lambda: (ch.basic_ack(tag), ch.queue_declare(queue=q, passive=True)))
+    remaining = conn.channel().queue_declare(queue=q, passive=True).method.message_count
+    conn.close()
+    return {"error": code, "remaining": remaining}
+
+
+def scenario_tx_ack_rollback(host):
+    conn = connect(host)
+    ch = conn.channel()
+    q = name("tx")
+    ch.queue_declare(queue=q, exclusive=True)
+    ch.basic_publish(exchange="", routing_key=q, body=b"x")
+    ch.tx_select()
+    method, _, _ = ch.basic_get(queue=q)
+    ch.basic_ack(method.delivery_tag)
+    ch.tx_rollback()
+    ch.basic_ack(method.delivery_tag)
+    ch.tx_commit()
+    ch.close()
+    count = conn.channel().queue_declare(queue=q, passive=True).method.message_count
+    conn.close()
+    return count
+
+
+def scenario_policy_precedence(host):
+    q = name("policy")
+    pname = q.replace(".", "-")
+    api(host, "PUT", f"/api/policies/%2F/{pname}", {
+        "pattern": "^" + q.replace(".", "\\.") + "$", "apply-to": "queues", "priority": 1,
+        "definition": {"max-length": 100}})
+    try:
+        conn = connect(host)
+        ch = conn.channel()
+        ch.queue_declare(queue=q, exclusive=True, arguments={"x-max-length": 3})
+        for i in range(10):
+            ch.basic_publish(exchange="", routing_key=q, body=str(i).encode())
+        time.sleep(0.2)
+        count = ch.queue_declare(queue=q, passive=True).method.message_count
+        conn.close()
+        return count
+    finally:
+        api(host, "DELETE", f"/api/policies/%2F/{pname}")
+
+
+def scenario_priority_cap(host):
+    conn = connect(host)
+    ch = conn.channel()
+    q = name("prio")
+    ch.queue_declare(queue=q, exclusive=True, arguments={"x-max-priority": 5})
+    ch.basic_publish(exchange="", routing_key=q, body=b"five", properties=pika.BasicProperties(priority=5))
+    ch.basic_publish(exchange="", routing_key=q, body=b"nine", properties=pika.BasicProperties(priority=9))
+    time.sleep(0.1)
+    order = [ch.basic_get(queue=q, auto_ack=True)[2].decode() for _ in range(2)]
+    conn.close()
+    return order
+
+
+def scenario_lower_ttl_wins(host):
+    conn = connect(host)
+    ch = conn.channel()
+    q = name("ttl")
+    ch.queue_declare(queue=q, exclusive=True, arguments={"x-message-ttl": 60000})
+    ch.basic_publish(exchange="", routing_key=q, body=b"x", properties=pika.BasicProperties(expiration="50"))
+    time.sleep(0.4)
+    count = ch.queue_declare(queue=q, passive=True).method.message_count
+    conn.close()
+    return count
+
+
+def scenario_headers_exchange(host):
+    conn = connect(host)
+    ch = conn.channel()
+    ex = name("headers")
+    ch.exchange_declare(exchange=ex, exchange_type="headers", auto_delete=True)
+    queues = {}
+    bindings = {
+        "all_ignores_x": {"x-match": "all", "k": "v", "x-extra": "z"},
+        "any_with_x": {"x-match": "any-with-x", "x-a": "1"},
+        "all_plain": {"x-match": "all", "k": "other"},
+    }
+    for key, args in bindings.items():
+        q = name(key)
+        ch.queue_declare(queue=q, exclusive=True)
+        ch.queue_bind(queue=q, exchange=ex, arguments=args)
+        queues[key] = q
+    ch.basic_publish(exchange=ex, routing_key="", body=b"x",
+                     properties=pika.BasicProperties(headers={"k": "v", "x-a": "1"}))
+    time.sleep(0.2)
+    out = {key: ch.queue_declare(queue=q, passive=True).method.message_count for key, q in queues.items()}
+    conn.close()
+    return out
+
+
+def scenario_auto_delete_exchange(host):
+    conn = connect(host)
+    ch = conn.channel()
+    ex, q = name("auto"), name("q")
+    ch.exchange_declare(exchange=ex, exchange_type="direct", auto_delete=True)
+    ch.queue_declare(queue=q, durable=True)
+    ch.queue_bind(queue=q, exchange=ex, routing_key="k")
+    ch.queue_delete(queue=q)
+    time.sleep(0.1)
+    code = closed_code(lambda: ch.exchange_declare(exchange=ex, passive=True))
+    conn.close()
+    return code
+
+
+def scenario_queue_expires_with_messages(host):
+    conn = connect(host)
+    ch = conn.channel()
+    q = name("idle")
+    ch.queue_declare(queue=q, durable=True, arguments={"x-expires": 300})
+    ch.basic_publish(exchange="", routing_key=q, body=b"x")
+    time.sleep(1.5)
+    code = closed_code(lambda: ch.queue_declare(queue=q, passive=True))
+    conn.close()
+    return code
+
+
+def scenario_permissions(host):
+    user = "diff-app"
+    api(host, "PUT", f"/api/users/{user}", {"password": "secret", "tags": ""})
+    api(host, "PUT", f"/api/permissions/%2F/{user}", {
+        "configure": "^$", "write": "^(amq\\.default|diff\\.perm.*)$", "read": "^(diff\\.perm.*|amq\\.direct)$"})
+    admin = connect(host)
+    q = name("perm")
+    admin.channel().queue_declare(queue=q, durable=True)
+    try:
+        conn = connect(host, user, "secret")
+        ch = conn.channel()
+        out = {"bind": closed_code(lambda: ch.queue_bind(queue=q, exchange="amq.direct", routing_key="k"))}
+        ch.basic_publish(exchange="", routing_key=q, body=b"x")
+        out["purge"] = closed_code(lambda: ch.queue_purge(queue=q))
+        ch = conn.channel()
+        out["declare"] = closed_code(lambda: ch.queue_declare(queue=name("perm"), durable=True))
+        conn.close()
+        return out
+    finally:
+        admin.channel().queue_delete(queue=q)
+        admin.close()
+        api(host, "DELETE", f"/api/users/{user}")
+
+
+SCENARIOS = [v for k, v in sorted(globals().items()) if k.startswith("scenario_")]
+
+hosts = (os.environ["BROKER_A"], os.environ["BROKER_B"])
+failures = []
+for scenario in SCENARIOS:
+    results = []
+    for host in hosts:
+        try:
+            results.append(scenario(host))
+        except Exception as e:  # report, keep going
+            results.append(f"exception {type(e).__name__}: {e}")
+    status = "ok" if results[0] == results[1] else "MISMATCH"
+    print(f"{status:8} {scenario.__name__}: A={results[0]!r} B={results[1]!r}", flush=True)
+    if results[0] != results[1]:
+        failures.append(scenario.__name__)
+
+if failures:
+    raise SystemExit(f"pika differential mismatches: {', '.join(failures)}")
+print(f"pika-diff: ok ({len(SCENARIOS)} scenarios)")

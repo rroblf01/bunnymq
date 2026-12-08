@@ -3,8 +3,10 @@ package auth
 
 import (
 	"crypto/hmac"
+	"crypto/md5"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/sha512"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
@@ -43,7 +45,16 @@ type SeedUser struct {
 	Name     string
 	Password string
 	VHost    string
+	Tags     []string
 }
+
+// Management user tags, as in RabbitMQ.
+const (
+	TagAdministrator = "administrator"
+	TagMonitoring    = "monitoring"
+	TagPolicymaker   = "policymaker"
+	TagManagement    = "management"
+)
 
 // Store keeps users in memory and persists them atomically to users.json.
 type Store struct {
@@ -77,6 +88,7 @@ func New(dataDir string, seeds []SeedUser, loopbackUsers []string) (*Store, erro
 			}
 			u := &User{
 				Name: seed.Name,
+				Tags: seed.Tags,
 				Permissions: []Permission{{
 					VHost: vhost, Configure: ".*", Write: ".*", Read: ".*",
 				}},
@@ -89,8 +101,132 @@ func New(dataDir string, seeds []SeedUser, loopbackUsers []string) (*Store, erro
 		if err := s.saveLocked(); err != nil {
 			return nil, err
 		}
+	} else if len(seeds) > 0 && !s.anyAdministratorLocked() {
+		// Data directories created before management tags were enforced have
+		// no administrator: grant the tag to the configured default user so
+		// it keeps access to the management API after an upgrade.
+		if u, ok := s.users[seeds[0].Name]; ok && len(seeds[0].Tags) > 0 {
+			u.Tags = appendMissing(u.Tags, seeds[0].Tags...)
+			if err := s.saveLocked(); err != nil {
+				return nil, err
+			}
+		}
 	}
 	return s, nil
+}
+
+func (s *Store) anyAdministratorLocked() bool {
+	for _, u := range s.users {
+		if hasTag(u.Tags, TagAdministrator) {
+			return true
+		}
+	}
+	return false
+}
+
+func appendMissing(tags []string, add ...string) []string {
+	for _, t := range add {
+		if !hasTag(tags, t) {
+			tags = append(tags, t)
+		}
+	}
+	return tags
+}
+
+func hasTag(tags []string, tag string) bool {
+	for _, t := range tags {
+		if t == tag {
+			return true
+		}
+	}
+	return false
+}
+
+// HasTag reports whether a user carries a management tag.
+func (s *Store) HasTag(username, tag string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	u := s.users[username]
+	return u != nil && hasTag(u.Tags, tag)
+}
+
+// Tags returns a user's tags.
+func (s *Store) Tags(username string) []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if u := s.users[username]; u != nil {
+		return append([]string(nil), u.Tags...)
+	}
+	return nil
+}
+
+// Update modifies a user, creating it when absent, and persists the change.
+func (s *Store) Update(name string, fn func(u *User) error) error {
+	if name == "" {
+		return errors.New("auth: empty user name")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	u, ok := s.users[name]
+	var copyU User
+	if ok {
+		copyU = *u
+		copyU.Permissions = append([]Permission(nil), u.Permissions...)
+	} else {
+		copyU = User{Name: name}
+	}
+	if err := fn(&copyU); err != nil {
+		return err
+	}
+	s.users[name] = &copyU
+	return s.saveLocked()
+}
+
+// SetPermission grants or replaces a user's permissions in a virtual host.
+func (s *Store) SetPermission(name string, p Permission) error {
+	for _, re := range []string{p.Configure, p.Write, p.Read} {
+		if _, err := regexp.Compile(re); err != nil {
+			return fmt.Errorf("auth: invalid permission pattern %q: %v", re, err)
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	u, ok := s.users[name]
+	if !ok {
+		return fmt.Errorf("auth: user %q not found", name)
+	}
+	perms := make([]Permission, 0, len(u.Permissions)+1)
+	for _, old := range u.Permissions {
+		if old.VHost != p.VHost {
+			perms = append(perms, old)
+		}
+	}
+	u.Permissions = append(perms, p)
+	return s.saveLocked()
+}
+
+// DeletePermission revokes a user's permissions in a virtual host.
+func (s *Store) DeletePermission(name, vhost string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	u, ok := s.users[name]
+	if !ok {
+		return fmt.Errorf("auth: user %q not found", name)
+	}
+	perms := u.Permissions[:0]
+	found := false
+	for _, old := range u.Permissions {
+		if old.VHost == vhost {
+			found = true
+			continue
+		}
+		perms = append(perms, old)
+	}
+	if !found {
+		return fmt.Errorf("auth: no permissions for user %q in vhost %q", name, vhost)
+	}
+	u.Permissions = perms
+	return s.saveLocked()
 }
 
 func (s *Store) load() error {
@@ -292,22 +428,84 @@ func SetPassword(u *User, password string) error {
 	return nil
 }
 
-// VerifyPassword compares a password with a stored hash.
-func VerifyPassword(u *User, password string) bool {
-	parts := strings.Split(u.Password, "$")
-	if len(parts) != 4 || parts[0] != "pbkdf2_sha256" {
-		// Allow plaintext hashes imported from simple configuration.
-		return subtle.ConstantTimeCompare([]byte(u.Password), []byte(password)) == 1
+// RabbitMQ password hashing algorithms accepted in imported definitions.
+const (
+	RabbitSHA256 = "rabbit_password_hashing_sha256"
+	RabbitSHA512 = "rabbit_password_hashing_sha512"
+	RabbitMD5    = "rabbit_password_hashing_md5"
+)
+
+// SetPasswordHash stores a password hash exported by RabbitMQ: base64 of a
+// 4-byte salt followed by hash(salt + password). An empty algorithm means
+// SHA-256, RabbitMQ's default.
+func SetPasswordHash(u *User, algorithm, hash string) error {
+	if algorithm == "" {
+		algorithm = RabbitSHA256
 	}
-	iter, err := strconv.Atoi(parts[1])
+	if strings.HasPrefix(hash, "pbkdf2_sha256$") {
+		u.Password = hash
+		return nil
+	}
+	switch algorithm {
+	case RabbitSHA256, RabbitSHA512, RabbitMD5:
+	default:
+		return fmt.Errorf("auth: unsupported hashing algorithm %q", algorithm)
+	}
+	if hash == "" {
+		u.Password = ""
+		return nil
+	}
+	if _, err := base64.StdEncoding.DecodeString(hash); err != nil {
+		return fmt.Errorf("auth: invalid password hash: %v", err)
+	}
+	u.Password = algorithm + "$" + hash
+	return nil
+}
+
+// VerifyPassword compares a password with a stored hash. Users without a
+// password hash cannot authenticate with a password.
+func VerifyPassword(u *User, password string) bool {
+	algorithm, rest, ok := strings.Cut(u.Password, "$")
+	if !ok {
+		return false
+	}
+	switch algorithm {
+	case "pbkdf2_sha256":
+		return verifyPBKDF2(rest, password)
+	case RabbitSHA256:
+		return verifySalted(rest, password, func(b []byte) []byte { h := sha256.Sum256(b); return h[:] })
+	case RabbitSHA512:
+		return verifySalted(rest, password, func(b []byte) []byte { h := sha512.Sum512(b); return h[:] })
+	case RabbitMD5:
+		return verifySalted(rest, password, func(b []byte) []byte { h := md5.Sum(b); return h[:] })
+	}
+	return false
+}
+
+func verifySalted(encoded, password string, sum func([]byte) []byte) bool {
+	raw, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil || len(raw) <= 4 {
+		return false
+	}
+	salt, want := raw[:4], raw[4:]
+	got := sum(append(append([]byte(nil), salt...), password...))
+	return subtle.ConstantTimeCompare(got, want) == 1
+}
+
+func verifyPBKDF2(rest, password string) bool {
+	parts := strings.Split(rest, "$")
+	if len(parts) != 3 {
+		return false
+	}
+	iter, err := strconv.Atoi(parts[0])
 	if err != nil || iter <= 0 || iter > 10_000_000 {
 		return false
 	}
-	salt, err := base64.RawStdEncoding.DecodeString(parts[2])
+	salt, err := base64.RawStdEncoding.DecodeString(parts[1])
 	if err != nil {
 		return false
 	}
-	want, err := base64.RawStdEncoding.DecodeString(parts[3])
+	want, err := base64.RawStdEncoding.DecodeString(parts[2])
 	if err != nil {
 		return false
 	}

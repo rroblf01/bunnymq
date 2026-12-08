@@ -19,12 +19,14 @@ type testClient struct {
 	t    *testing.T
 	conn net.Conn
 	br   *bufio.Reader
+	user string
+	pass string
 }
 
 func newTestBroker(t *testing.T) (*broker.Broker, *amqp.Server) {
 	t.Helper()
 	dir := t.TempDir()
-	au, err := auth.New(dir, []auth.SeedUser{{Name: "guest", Password: "guest", VHost: "/"}}, nil)
+	au, err := auth.New(dir, []auth.SeedUser{{Name: "guest", Password: "guest", VHost: "/", Tags: []string{auth.TagAdministrator}}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,6 +48,11 @@ func newTestBroker(t *testing.T) (*broker.Broker, *amqp.Server) {
 
 func dialTest(t *testing.T, srv *amqp.Server) *testClient {
 	t.Helper()
+	return dialAs(t, srv, "guest", "guest")
+}
+
+func dialAs(t *testing.T, srv *amqp.Server, user, pass string) *testClient {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -64,7 +71,7 @@ func dialTest(t *testing.T, srv *amqp.Server) *testClient {
 	}
 	t.Cleanup(func() { conn.Close() })
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-	c := &testClient{t: t, conn: conn, br: bufio.NewReader(conn)}
+	c := &testClient{t: t, conn: conn, br: bufio.NewReader(conn), user: user, pass: pass}
 	if _, err := conn.Write([]byte(amqp.ProtocolHeader)); err != nil {
 		t.Fatal(err)
 	}
@@ -122,7 +129,7 @@ func (c *testClient) handshake() {
 	c.sendMethod(0, amqp.ClassConnection, amqp.ConnectionStartOk, func(w *amqp.Writer) {
 		w.Table(model.Table{"product": "test"})
 		w.ShortStr("PLAIN")
-		w.LongStr([]byte("\x00guest\x00guest"))
+		w.LongStr([]byte("\x00" + c.user + "\x00" + c.pass))
 		w.ShortStr("en_US")
 	})
 	classID, methodID, r = c.readMethod(0)
@@ -288,7 +295,7 @@ func TestPublishGetAck(t *testing.T) {
 
 func TestTopicRouting(t *testing.T) {
 	dir := t.TempDir()
-	au, _ := auth.New(dir, []auth.SeedUser{{Name: "guest", Password: "guest", VHost: "/"}}, nil)
+	au, _ := auth.New(dir, []auth.SeedUser{{Name: "guest", Password: "guest", VHost: "/", Tags: []string{auth.TagAdministrator}}}, nil)
 	st, _ := store.New(dir)
 	b, err := broker.New(broker.Config{DefaultVHost: "/", SyncWrites: false}, st, au)
 	if err != nil {

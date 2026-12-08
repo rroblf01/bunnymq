@@ -68,24 +68,32 @@ func (m *Message) Persistent() bool {
 	return m.Properties.DeliveryMode == 2
 }
 
-// Expiry returns the absolute expiry time derived from the AMQP expiration
-// property (milliseconds as a string). A zero time means no expiry.
-func (m *Message) Expiry() time.Time {
+// TTL parses the AMQP expiration property (milliseconds as a decimal string).
+// ok is false when the property is absent or invalid. A zero TTL is valid and
+// means "expire unless it can be delivered immediately", as in RabbitMQ.
+func (m *Message) TTL() (ttl time.Duration, ok bool) {
 	if m.Properties.Expiration == "" {
-		return time.Time{}
+		return 0, false
 	}
 	var ms int64
 	for _, r := range m.Properties.Expiration {
 		if r < '0' || r > '9' {
-			return time.Time{}
+			return 0, false
 		}
 		ms = ms*10 + int64(r-'0')
-		if ms > 1<<62 {
-			return time.Time{}
+		if ms > 1<<40 {
+			return 0, false
 		}
 	}
-	if ms <= 0 {
+	return time.Duration(ms) * time.Millisecond, true
+}
+
+// Expiry returns the absolute expiry time derived from the AMQP expiration
+// property. A zero time means no expiry.
+func (m *Message) Expiry() time.Time {
+	ttl, ok := m.TTL()
+	if !ok {
 		return time.Time{}
 	}
-	return time.Now().Add(time.Duration(ms) * time.Millisecond)
+	return time.Now().Add(ttl)
 }

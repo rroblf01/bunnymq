@@ -365,8 +365,8 @@ func (c *conn) handleTransfer(f *frame) {
 	msg := parseMessage(payload)
 	msg.Exchange = linkExchange(l)
 	msg.RoutingKey = linkRoutingKey(l)
-	_, err := c.v.Publish(msg.Exchange, msg.RoutingKey, msg)
-	if err != nil {
+	res, err := c.v.PublishMessage(msg.Exchange, msg.RoutingKey, msg)
+	if err != nil || res.Rejected > 0 {
 		c.sendDisposition(f.Channel, deliveryID, false)
 		return
 	}

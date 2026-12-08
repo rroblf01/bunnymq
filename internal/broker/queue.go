@@ -47,9 +47,11 @@ func (c *Consumer) canDeliver() bool {
 // QueueOptions are parsed from RabbitMQ-compatible queue arguments.
 type QueueOptions struct {
 	MessageTTL         time.Duration
+	HasMessageTTL      bool
 	Expires            time.Duration
 	MaxLength          int
 	MaxLengthBytes     int64
+	HasDeadLetter      bool
 	DeadLetterExchange string
 	DeadLetterKey      string
 	MaxPriority        int
@@ -81,6 +83,15 @@ type Queue struct {
 	log          *store.QueueLog
 	bytes        int64
 	hadConsumers bool
+
+	// expTimer fires when the entry at the head of the queue expires, so
+	// messages are expired and dead-lettered even without consumers.
+	expTimer *time.Timer
+	expAt    time.Time
+	// idleTimer implements x-expires: it deletes the queue once it has been
+	// unused (no consumers, no basic.get, no redeclaration) for the period.
+	idleTimer *time.Timer
+	lastUsed  time.Time
 
 	stats QueueStats
 }
@@ -123,18 +134,31 @@ func newQueue(v *VHost, name string, durable, exclusive, autoDelete bool, args m
 			q.bytes += int64(len(e.Message.Body))
 		}
 	}
+	q.mu.Lock()
+	q.lastUsed = time.Now()
+	q.armIdleLocked()
+	q.scheduleExpiryLocked()
+	q.mu.Unlock()
 	go q.dispatchLoop()
-	go q.expiryLoop()
 	return q, nil
 }
 
 func parseQueueOptions(args model.Table) QueueOptions {
 	o := QueueOptions{QueueType: "classic"}
-	o.MessageTTL = time.Duration(intArg(args["x-message-ttl"])) * time.Millisecond
+	if v, ok := args["x-message-ttl"]; ok && intArg(v) >= 0 {
+		o.HasMessageTTL = true
+		o.MessageTTL = time.Duration(intArg(v)) * time.Millisecond
+	}
 	o.Expires = time.Duration(intArg(args["x-expires"])) * time.Millisecond
 	o.MaxLength = int(intArg(args["x-max-length"]))
 	o.MaxLengthBytes = intArg(args["x-max-length-bytes"])
-	o.DeadLetterExchange = strArg(args["x-dead-letter-exchange"])
+	if v, ok := args["x-dead-letter-exchange"]; ok {
+		if name, isStr := v.(string); isStr {
+			// An empty name is valid and means the default exchange.
+			o.HasDeadLetter = true
+			o.DeadLetterExchange = name
+		}
+	}
 	o.DeadLetterKey = strArg(args["x-dead-letter-routing-key"])
 	o.MaxPriority = int(intArg(args["x-max-priority"]))
 	o.Overflow = strArg(args["x-overflow"])
@@ -143,6 +167,11 @@ func parseQueueOptions(args model.Table) QueueOptions {
 	o.Lazy = strArg(args["x-queue-mode"]) == "lazy"
 	if o.QueueType == "" {
 		o.QueueType = "classic"
+	}
+	switch o.Overflow {
+	case "reject-publish", "reject-publish-dlx":
+	default:
+		o.Overflow = "drop-head"
 	}
 	return o
 }
@@ -209,62 +238,244 @@ func boolArg(v any) bool {
 }
 
 // Enqueue appends a message and wakes the dispatcher. The caller must have set
-// Message, and may leave Enqueued zero.
+// Message, and may leave Enqueued zero. A message refused by a reject-publish
+// overflow policy is reported as an error with CodePreconditionFail; use
+// Offer to distinguish a refusal from a failure.
 func (q *Queue) Enqueue(e model.Entry) *Error {
+	ok, err := q.Offer(e)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return errf(CodePreconditionFail, "queue %q is full", q.Name)
+	}
+	return nil
+}
+
+// Offer appends a message unless the queue's overflow behaviour refuses it.
+// It returns false, without an error, when the message was rejected because
+// the queue is full and x-overflow is reject-publish or reject-publish-dlx.
+func (q *Queue) Offer(e model.Entry) (bool, *Error) {
 	now := time.Now()
 	if e.Enqueued.IsZero() {
 		e.Enqueued = now
-	}
-	if e.Expires.IsZero() {
-		if q.Opts.MessageTTL > 0 {
-			e.Expires = now.Add(q.Opts.MessageTTL)
-		} else if exp := e.Message.Expiry(); !exp.IsZero() {
-			e.Expires = exp
-		}
 	}
 
 	q.mu.Lock()
 	if q.closed {
 		q.mu.Unlock()
-		return errf(CodeNotFound, "queue %q is closed", q.Name)
+		return false, errf(CodeNotFound, "queue %q is closed", q.Name)
+	}
+	if e.Expires.IsZero() {
+		// The effective TTL is the lower of the queue TTL and the per-message
+		// expiration. A zero TTL is represented by Expires == Enqueued.
+		ttl, has := e.Message.TTL()
+		if q.Opts.HasMessageTTL && (!has || q.Opts.MessageTTL < ttl) {
+			ttl, has = q.Opts.MessageTTL, true
+		}
+		if has {
+			e.Expires = e.Enqueued.Add(ttl)
+		}
+	}
+	size := int64(len(e.Message.Body))
+	if q.Opts.Overflow != "drop-head" && q.fullLocked(size) {
+		dlx := q.Opts.Overflow == "reject-publish-dlx"
+		q.mu.Unlock()
+		if dlx {
+			q.deadLetter(e, "maxlen")
+		}
+		return false, nil
 	}
 	if q.Durable && e.Message.Persistent() && q.log != nil {
 		if err := q.log.Append(e); err != nil {
 			q.mu.Unlock()
-			return errf(CodeInternalError, "cannot persist message: %v", err)
+			return false, errf(CodeInternalError, "cannot persist message: %v", err)
 		}
 	}
 	q.insertLocked(e)
 	q.stats.Publish++
-	q.bytes += int64(len(e.Message.Body))
-	// Enforce max-length and max-length-bytes by dropping the oldest entries.
+	q.bytes += size
+	// drop-head: enforce max-length and max-length-bytes by dropping the
+	// oldest ready entries.
 	var dropped []model.Entry
-	for q.Opts.MaxLength > 0 && q.readyLenLocked() > q.Opts.MaxLength {
-		dropped = append(dropped, q.popLocked())
+	if q.Opts.Overflow == "drop-head" {
+		for q.Opts.MaxLength > 0 && q.readyLenLocked() > q.Opts.MaxLength {
+			dropped = append(dropped, q.popLocked())
+		}
+		for q.Opts.MaxLengthBytes > 0 && q.bytes > q.Opts.MaxLengthBytes && q.readyLenLocked() > 0 {
+			dropped = append(dropped, q.popLocked())
+		}
 	}
-	for q.Opts.MaxLengthBytes > 0 && q.bytes > q.Opts.MaxLengthBytes && q.readyLenLocked() > 0 {
-		dropped = append(dropped, q.popLocked())
-	}
+	q.scheduleExpiryLocked()
 	q.cond.Signal()
 	q.mu.Unlock()
 
-	for _, d := range dropped {
-		if q.log != nil {
-			_ = q.log.Ack(d.ID)
-		}
-		q.deadLetter(d, "maxlen")
+	q.discard(dropped, "maxlen")
+	return true, nil
+}
+
+// fullLocked reports whether accepting a message of the given size would
+// exceed max-length or max-length-bytes.
+func (q *Queue) fullLocked(size int64) bool {
+	if q.Opts.MaxLength > 0 && q.readyLenLocked() >= q.Opts.MaxLength {
+		return true
 	}
-	return nil
+	if q.Opts.MaxLengthBytes > 0 && q.bytes+size > q.Opts.MaxLengthBytes {
+		return true
+	}
+	return false
+}
+
+// discard forgets entries that left the queue without being delivered and
+// dead-letters them with the given reason.
+func (q *Queue) discard(entries []model.Entry, reason string) {
+	if len(entries) == 0 {
+		return
+	}
+	q.mu.Lock()
+	log := q.log
+	q.mu.Unlock()
+	for _, e := range entries {
+		if log != nil && e.Message.Persistent() {
+			_ = log.Ack(e.ID)
+		}
+		q.deadLetter(e, reason)
+	}
+}
+
+// zeroTTL reports whether an entry was published with a TTL of zero: it may
+// only be delivered to a consumer that can take it immediately.
+func zeroTTL(e model.Entry) bool {
+	return !e.Expires.IsZero() && e.Expires.Equal(e.Enqueued)
+}
+
+func expired(e model.Entry, now time.Time) bool {
+	return !e.Expires.IsZero() && !now.Before(e.Expires)
+}
+
+// scheduleExpiryLocked arms the head-expiry timer for the entry at the head
+// of the queue. Like RabbitMQ, only the head is examined: an entry behind a
+// longer-lived one expires when it reaches the head.
+func (q *Queue) scheduleExpiryLocked() {
+	if q.closed || q.readyLenLocked() == 0 {
+		return
+	}
+	at := q.entries[q.head].Expires
+	if at.IsZero() || at.Equal(q.expAt) {
+		return
+	}
+	if !q.expAt.IsZero() && q.expAt.Before(at) {
+		// An earlier timer is armed; it reschedules when it fires.
+		return
+	}
+	q.expAt = at
+	d := time.Until(at)
+	if d < 0 {
+		d = 0
+	}
+	if q.expTimer == nil {
+		q.expTimer = time.AfterFunc(d, q.expireHead)
+	} else {
+		q.expTimer.Reset(d)
+	}
+}
+
+func (q *Queue) expireHead() {
+	now := time.Now()
+	q.mu.Lock()
+	q.expAt = time.Time{}
+	if q.closed {
+		q.mu.Unlock()
+		return
+	}
+	var out []model.Entry
+	consumerReady := q.hasReadyConsumerLocked()
+	retry := false
+	for q.readyLenLocked() > 0 {
+		h := q.entries[q.head]
+		if !expired(h, now) {
+			break
+		}
+		if zeroTTL(h) && consumerReady {
+			// The dispatcher is about to deliver it.
+			retry = true
+			break
+		}
+		out = append(out, q.popLocked())
+	}
+	if retry {
+		q.expAt = now.Add(10 * time.Millisecond)
+		q.expTimer.Reset(10 * time.Millisecond)
+	} else {
+		q.scheduleExpiryLocked()
+	}
+	q.mu.Unlock()
+	q.discard(out, "expired")
+}
+
+func (q *Queue) hasReadyConsumerLocked() bool {
+	for _, c := range q.consumers {
+		if !c.Closed && c.canDeliver() {
+			return true
+		}
+	}
+	return false
+}
+
+// Touch records use of the queue for x-expires, for example a redeclaration.
+func (q *Queue) Touch() {
+	q.mu.Lock()
+	q.touchLocked()
+	q.mu.Unlock()
+}
+
+func (q *Queue) touchLocked() {
+	q.lastUsed = time.Now()
+	q.armIdleLocked()
+}
+
+func (q *Queue) armIdleLocked() {
+	if q.closed || q.Opts.Expires <= 0 {
+		if q.idleTimer != nil {
+			q.idleTimer.Stop()
+		}
+		return
+	}
+	d := time.Until(q.lastUsed.Add(q.Opts.Expires))
+	if d < 0 {
+		d = 0
+	}
+	if q.idleTimer == nil {
+		q.idleTimer = time.AfterFunc(d, q.checkIdle)
+	} else {
+		q.idleTimer.Reset(d)
+	}
+}
+
+func (q *Queue) checkIdle() {
+	q.mu.Lock()
+	if q.closed || q.Opts.Expires <= 0 || len(q.consumers) > 0 {
+		// A consumer keeps the queue in use; RemoveConsumer re-arms the timer.
+		q.mu.Unlock()
+		return
+	}
+	if time.Since(q.lastUsed) < q.Opts.Expires {
+		q.armIdleLocked()
+		q.mu.Unlock()
+		return
+	}
+	q.mu.Unlock()
+	_ = q.VHost.deleteQueue(q.Name, false, false)
 }
 
 func (q *Queue) insertLocked(e model.Entry) {
 	if q.Opts.MaxPriority > 0 {
 		// Insert before the first entry with lower priority, preserving FIFO
 		// order inside each priority class.
-		p := int(e.Message.Properties.Priority)
+		p := q.priorityOf(e)
 		pos := q.readyLenLocked()
 		for i := q.head; i < len(q.entries); i++ {
-			if int(q.entries[i].Message.Properties.Priority) < p {
+			if q.priorityOf(q.entries[i]) < p {
 				pos = i - q.head
 				break
 			}
@@ -287,21 +498,50 @@ func (q *Queue) insertLocked(e model.Entry) {
 	q.entries = append(q.entries, e)
 }
 
+// priorityOf returns the effective priority of an entry: priorities above
+// x-max-priority are treated as the maximum.
+func (q *Queue) priorityOf(e model.Entry) int {
+	p := int(e.Message.Properties.Priority)
+	if p > q.Opts.MaxPriority {
+		return q.Opts.MaxPriority
+	}
+	return p
+}
+
 // applyPolicyArgs merges policy-provided queue arguments into the effective
 // queue options without changing the declared arguments used for redeclare
 // equivalence checks.
 func (q *Queue) applyPolicyArgs(def model.Table) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	merged := make(model.Table, len(q.Args)+len(def))
-	for k, v := range q.Args {
-		merged[k] = v
-	}
+	q.Opts = parseQueueOptions(mergePolicyArgs(q.Args, def))
+	q.armIdleLocked()
+	q.scheduleExpiryLocked()
+	q.cond.Broadcast()
+}
+
+// minPolicyKeys are resolved like RabbitMQ: when both the queue argument and
+// the policy set a limit, the lower value wins. For every other key the queue
+// argument takes precedence over the policy.
+var minPolicyKeys = map[string]bool{
+	"x-message-ttl":      true,
+	"x-expires":          true,
+	"x-max-length":       true,
+	"x-max-length-bytes": true,
+}
+
+func mergePolicyArgs(args, def model.Table) model.Table {
+	merged := make(model.Table, len(args)+len(def))
 	for k, v := range def {
 		merged[k] = v
 	}
-	q.Opts = parseQueueOptions(merged)
-	q.cond.Broadcast()
+	for k, v := range args {
+		if pv, ok := def[k]; ok && minPolicyKeys[k] && intArg(pv) < intArg(v) {
+			continue
+		}
+		merged[k] = v
+	}
+	return merged
 }
 
 func (q *Queue) readyLenLocked() int { return len(q.entries) - q.head }
@@ -355,9 +595,11 @@ func (q *Queue) dispatchLoop() {
 		}
 		c := q.pickConsumerLocked()
 		e := q.popLocked()
-		if !e.Expires.IsZero() && time.Now().After(e.Expires) {
+		q.scheduleExpiryLocked()
+		// A consumer is ready, so a zero-TTL message can still be delivered.
+		if expired(e, time.Now()) && !zeroTTL(e) {
 			q.mu.Unlock()
-			q.deadLetter(e, "expired")
+			q.discard([]model.Entry{e}, "expired")
 			continue
 		}
 		if !c.NoAck {
@@ -381,11 +623,12 @@ func (q *Queue) dispatchLoop() {
 			}
 			e.Redelivered = true
 			q.prependLocked(e)
+			q.scheduleExpiryLocked()
 			q.cond.Signal()
 			q.mu.Unlock()
 			continue
 		}
-		if c.NoAck && noAckLog != nil {
+		if c.NoAck && noAckLog != nil && e.Message.Persistent() {
 			_ = noAckLog.Ack(e.ID)
 		}
 	}
@@ -465,6 +708,7 @@ func (q *Queue) AddConsumer(c *Consumer) *Error {
 		return q.consumers[i].Priority > q.consumers[j].Priority
 	})
 	q.hadConsumers = true
+	q.touchLocked()
 	q.cond.Broadcast()
 	return nil
 }
@@ -480,6 +724,7 @@ func (q *Queue) RemoveConsumer(c *Consumer) {
 		}
 	}
 	c.Closed = true
+	q.touchLocked()
 	q.cond.Broadcast()
 	deleteNow := q.AutoDelete && q.hadConsumers && len(q.consumers) == 0 && !q.closed
 	q.mu.Unlock()
@@ -504,7 +749,7 @@ func (q *Queue) Ack(c *Consumer, id uint64) bool {
 	q.cond.Broadcast()
 	log := q.log
 	q.mu.Unlock()
-	if log != nil {
+	if log != nil && e.Message.Persistent() {
 		_ = log.Ack(e.ID)
 		q.maybeCompact()
 	}
@@ -525,6 +770,7 @@ func (q *Queue) Requeue(c *Consumer, id uint64) bool {
 	}
 	e.Redelivered = true
 	q.prependLocked(e)
+	q.scheduleExpiryLocked()
 	q.stats.Redeliver++
 	q.cond.Broadcast()
 	q.mu.Unlock()
@@ -550,7 +796,7 @@ func (q *Queue) Reject(c *Consumer, id uint64, requeue bool) bool {
 	q.cond.Broadcast()
 	log := q.log
 	q.mu.Unlock()
-	if log != nil {
+	if log != nil && e.Message.Persistent() {
 		_ = log.Ack(e.ID)
 		q.maybeCompact()
 	}
@@ -560,40 +806,35 @@ func (q *Queue) Reject(c *Consumer, id uint64, requeue bool) bool {
 
 // Get pops one ready message. When noAck is false the caller must settle it.
 func (q *Queue) Get(noAck bool) (model.Entry, int, bool) {
-	var expired []model.Entry
-	var noAckID uint64
-	var noAckLog *store.QueueLog
+	var gone []model.Entry
+	now := time.Now()
 	q.mu.Lock()
+	q.touchLocked()
 	for q.readyLenLocked() > 0 {
 		e := q.popLocked()
-		if !e.Expires.IsZero() && time.Now().After(e.Expires) {
-			expired = append(expired, e)
+		if expired(e, now) {
+			gone = append(gone, e)
 			continue
 		}
+		q.scheduleExpiryLocked()
 		if !noAck {
 			q.unacked[e.ID] = e
-		} else if q.log != nil {
-			noAckID = e.ID
-			noAckLog = q.log
 		}
+		log := q.log
 		q.stats.Deliver++
 		if e.Redelivered {
 			q.stats.Redeliver++
 		}
 		n := q.readyLenLocked()
 		q.mu.Unlock()
-		for _, x := range expired {
-			q.deadLetter(x, "expired")
-		}
-		if noAckID != 0 && noAckLog != nil {
-			_ = noAckLog.Ack(noAckID)
+		q.discard(gone, "expired")
+		if noAck && log != nil && e.Message.Persistent() {
+			_ = log.Ack(e.ID)
 		}
 		return e, n, true
 	}
 	q.mu.Unlock()
-	for _, x := range expired {
-		q.deadLetter(x, "expired")
-	}
+	q.discard(gone, "expired")
 	return model.Entry{}, 0, false
 }
 
@@ -629,6 +870,10 @@ func (q *Queue) Purge() int {
 	q.entries = nil
 	q.head = 0
 	q.bytes = 0
+	q.expAt = time.Time{}
+	if q.expTimer != nil {
+		q.expTimer.Stop()
+	}
 	if q.log != nil {
 		if err := q.log.Purge(); err == nil {
 			for _, e := range unacked {
@@ -671,6 +916,12 @@ func (q *Queue) Close() error {
 		return nil
 	}
 	q.closed = true
+	if q.expTimer != nil {
+		q.expTimer.Stop()
+	}
+	if q.idleTimer != nil {
+		q.idleTimer.Stop()
+	}
 	q.cond.Broadcast()
 	consumers := make([]*Consumer, len(q.consumers))
 	copy(consumers, q.consumers)
@@ -697,62 +948,107 @@ func (q *Queue) Closed() bool {
 
 func (q *Queue) deadLetter(e model.Entry, reason string) {
 	q.mu.Lock()
+	has := q.Opts.HasDeadLetter
 	dlx := q.Opts.DeadLetterExchange
 	dlxKey := q.Opts.DeadLetterKey
 	q.mu.Unlock()
-	if dlx == "" {
+	if !has {
 		return
 	}
 	msg := e.Message.Clone()
 	if msg.Properties.Headers == nil {
 		msg.Properties.Headers = model.Table{}
 	}
+	h := msg.Properties.Headers
 	key := dlxKey
 	if key == "" {
 		key = e.Message.RoutingKey
 	}
-	deaths, _ := msg.Properties.Headers["x-death"].([]any)
-	death := model.Table{
-		"count":        int64(1),
-		"reason":       reason,
-		"queue":        q.Name,
-		"exchange":     e.Message.Exchange,
-		"routing-keys": []any{e.Message.RoutingKey},
-		"time":         time.Now().UTC(),
+	routingKeys := []any{e.Message.RoutingKey}
+	if cc, ok := h["CC"].([]any); ok {
+		routingKeys = append(routingKeys, cc...)
+	}
+	origExpiration := msg.Properties.Expiration
+	msg.Properties.Expiration = ""
+
+	// x-death holds one entry per (queue, reason), most recent first. A
+	// repeated death increments count and moves the entry to the front.
+	var old []any
+	if v, ok := h["x-death"].([]any); ok {
+		old = v
+	}
+	deaths := make([]any, 0, len(old)+1)
+	var death model.Table
+	for _, d := range old {
+		t := asTable(d)
+		if death == nil && t != nil && strArg(t["queue"]) == q.Name && strArg(t["reason"]) == reason {
+			death = make(model.Table, len(t))
+			for k, v := range t {
+				death[k] = v
+			}
+			continue
+		}
+		deaths = append(deaths, d)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	if death == nil {
+		death = model.Table{
+			"count":        int64(1),
+			"reason":       reason,
+			"queue":        q.Name,
+			"exchange":     e.Message.Exchange,
+			"routing-keys": routingKeys,
+			"time":         now,
+		}
+		if origExpiration != "" {
+			death["original-expiration"] = origExpiration
+		}
+	} else {
+		death["count"] = intArg(death["count"]) + 1
+		death["time"] = now
 	}
 	deaths = append([]any{death}, deaths...)
-	msg.Properties.Headers["x-death"] = deaths
-	q.VHost.Publish(dlx, key, msg)
+	h["x-death"] = deaths
+	if _, ok := h["x-first-death-reason"]; !ok {
+		h["x-first-death-reason"] = reason
+		h["x-first-death-queue"] = q.Name
+		h["x-first-death-exchange"] = e.Message.Exchange
+	}
+	h["x-last-death-reason"] = reason
+	h["x-last-death-queue"] = q.Name
+	h["x-last-death-exchange"] = e.Message.Exchange
+
+	msg.Exchange = dlx
+	msg.RoutingKey = key
+	q.VHost.publishDeadLetter(dlx, key, msg)
 }
 
-func (q *Queue) expiryLoop() {
-	q.mu.Lock()
-	expires := q.Opts.Expires
-	q.mu.Unlock()
-	if expires <= 0 {
-		return
+func asTable(v any) model.Table {
+	switch t := v.(type) {
+	case model.Table:
+		return t
+	case map[string]any:
+		return model.Table(t)
 	}
-	// x-expires deletes a queue that has been unused (no consumers, no gets)
-	// for the configured period. A coarse timer is sufficient and cheap.
-	period := expires / 2
-	if period < time.Second {
-		period = time.Second
-	}
-	t := time.NewTicker(period)
-	defer t.Stop()
-	for range t.C {
-		q.mu.Lock()
-		unused := len(q.consumers) == 0 && len(q.unacked) == 0 && q.readyLenLocked() == 0
-		closed := q.closed
-		q.mu.Unlock()
-		if closed {
-			return
+	return nil
+}
+
+// deadLetterCycle reports whether dead-lettering a message to queue would
+// form a cycle without any rejection, in which case RabbitMQ drops it.
+func deadLetterCycle(deaths []any, queue string) bool {
+	for _, d := range deaths {
+		t := asTable(d)
+		if t == nil {
+			continue
 		}
-		if unused {
-			q.VHost.deleteQueue(q.Name, false, false)
-			return
+		if strArg(t["reason"]) == "rejected" {
+			return false
+		}
+		if strArg(t["queue"]) == queue {
+			return true
 		}
 	}
+	return false
 }
 
 // Options returns a copy of the effective queue options.

@@ -63,6 +63,10 @@ type Broker struct {
 	// store is exported through Save so protocol adapters can persist metadata.
 	store *store.Store
 
+	// saveMu serialises metadata snapshots so an older snapshot can never be
+	// written after a newer one.
+	saveMu sync.Mutex
+
 	mu       sync.RWMutex
 	vhosts   map[string]*VHost
 	closed   bool
@@ -333,6 +337,8 @@ func (b *Broker) Import(snap Snapshot) error {
 func (b *Broker) Save() error { return b.save() }
 
 func (b *Broker) save() error {
+	b.saveMu.Lock()
+	defer b.saveMu.Unlock()
 	return b.store.SaveJSON("meta.json", b.snapshot())
 }
 
@@ -382,7 +388,9 @@ func (b *Broker) snapshot() Snapshot {
 	for _, v := range b.VHosts() {
 		vs := VHostSnapshot{Name: v.Name, Policies: v.Policies()}
 		for _, q := range v.Queues() {
-			if q.Exclusive {
+			// Like RabbitMQ, only durable, non-exclusive queues survive a
+			// restart.
+			if q.Exclusive || !q.Durable {
 				continue
 			}
 			vs.Queues = append(vs.Queues, QueueSnapshot{
@@ -391,7 +399,7 @@ func (b *Broker) snapshot() Snapshot {
 			})
 		}
 		for _, e := range v.Exchanges() {
-			if e.Name == "" {
+			if e.Name == "" || !e.Durable {
 				continue
 			}
 			es := ExchangeSnapshot{
@@ -399,10 +407,11 @@ func (b *Broker) snapshot() Snapshot {
 				AutoDelete: e.AutoDelete, Internal: e.Internal, Args: e.Args,
 			}
 			for _, bind := range e.bindingsSnapshot() {
+				// A binding is durable only when both ends are durable.
 				dest := ""
-				if bind.Queue != nil {
+				if bind.Queue != nil && bind.Queue.Durable && !bind.Queue.Exclusive {
 					dest = "queue:" + bind.Queue.Name
-				} else if bind.Exchange != nil {
+				} else if bind.Exchange != nil && bind.Exchange.Durable {
 					dest = "exchange:" + bind.Exchange.Name
 				}
 				if dest != "" {
@@ -429,14 +438,16 @@ func (b *Broker) restore(snap Snapshot) error {
 		b.vhosts[vs.Name] = v
 		// Exchanges first.
 		for _, es := range vs.Exchanges {
-			if es.Name == "" {
+			if es.Name == "" || !es.Durable {
 				continue
 			}
-			v.exchanges[es.Name] = newExchange(v, es.Name, es.Type, es.Durable, es.AutoDelete, es.Internal, es.Args)
+			e := newExchange(v, es.Name, es.Type, es.Durable, es.AutoDelete, es.Internal, es.Args)
+			v.exchanges[es.Name] = e
+			v.applyExchangePolicy(e)
 		}
 		// Queues, recovering durable logs.
 		for _, qs := range vs.Queues {
-			if qs.Exclusive {
+			if qs.Exclusive || !qs.Durable {
 				continue
 			}
 			q, err := newQueue(v, qs.Name, qs.Durable, qs.Exclusive, qs.AutoDelete, qs.Args, "")

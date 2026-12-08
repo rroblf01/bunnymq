@@ -10,7 +10,7 @@ import (
 
 func openTestBroker(t *testing.T, dir string) *Broker {
 	t.Helper()
-	au, err := auth.New(dir, []auth.SeedUser{{Name: "guest", Password: "guest", VHost: "/"}}, nil)
+	au, err := auth.New(dir, []auth.SeedUser{{Name: "guest", Password: "guest", VHost: "/", Tags: []string{auth.TagAdministrator}}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

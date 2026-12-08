@@ -2,7 +2,6 @@ package broker
 
 import (
 	"regexp"
-	"sort"
 
 	"github.com/rroblf01/bunnymq/internal/model"
 )
@@ -30,49 +29,70 @@ func policyKey(key string) string {
 		return "x-dead-letter-exchange"
 	case "dead-letter-routing-key":
 		return "x-dead-letter-routing-key"
-	case "max-priority":
-		return "x-max-priority"
 	case "overflow":
 		return "x-overflow"
 	case "queue-mode":
 		return "x-queue-mode"
-	case "single-active-consumer":
-		return "x-single-active-consumer"
 	case "alternate-exchange":
 		return "alternate-exchange"
 	}
 	return ""
 }
 
-func (v *VHost) policyDefinition(applyTo, name string) model.Table {
-	v.mu.RLock()
-	policies := make([]Policy, 0, len(v.policies))
-	for _, p := range v.policies {
-		policies = append(policies, *p)
+// policyApplies reports whether a policy's apply-to value covers an object.
+// kind is "exchanges" or "queues"; queueType is the queue's x-queue-type.
+func policyApplies(applyTo, kind, queueType string) bool {
+	switch applyTo {
+	case "all":
+		return true
+	case "exchanges":
+		return kind == "exchanges"
+	case "queues":
+		return kind == "queues"
+	case "classic_queues":
+		return kind == "queues" && queueType == "classic"
+	case "quorum_queues":
+		return kind == "queues" && queueType == "quorum"
+	case "streams":
+		return kind == "queues" && queueType == "stream"
 	}
-	v.mu.RUnlock()
-	sort.SliceStable(policies, func(i, j int) bool {
-		if policies[i].Priority == policies[j].Priority {
-			return policies[i].Name < policies[j].Name
-		}
-		return policies[i].Priority < policies[j].Priority
-	})
-	out := model.Table{}
-	for _, p := range policies {
-		if p.ApplyTo != applyTo && p.ApplyTo != "all" {
+	return false
+}
+
+// policyDefinition returns the definition of the single policy that applies to
+// an object: like RabbitMQ, the matching policy with the highest priority wins
+// and policies are never merged. Ties are broken by name.
+func (v *VHost) policyDefinition(kind, name, queueType string) model.Table {
+	v.mu.RLock()
+	var best *Policy
+	for _, p := range v.policies {
+		if !policyApplies(p.ApplyTo, kind, queueType) {
 			continue
 		}
 		re, err := regexp.Compile(p.Pattern)
 		if err != nil || !re.MatchString(name) {
 			continue
 		}
-		for k, val := range p.Definition {
-			if mapped := policyKey(k); mapped != "" {
-				out[mapped] = val
-			}
+		if best == nil || p.Priority > best.Priority || (p.Priority == best.Priority && p.Name < best.Name) {
+			best = p
+		}
+	}
+	v.mu.RUnlock()
+	out := model.Table{}
+	if best == nil {
+		return out
+	}
+	for k, val := range best.Definition {
+		if mapped := policyKey(k); mapped != "" {
+			out[mapped] = val
 		}
 	}
 	return out
+}
+
+var validApplyTo = map[string]bool{
+	"queues": true, "exchanges": true, "all": true,
+	"classic_queues": true, "quorum_queues": true, "streams": true,
 }
 
 // SetPolicy creates or replaces a policy and re-applies it to existing queues.
@@ -83,7 +103,7 @@ func (v *VHost) SetPolicy(p Policy) *Error {
 	if p.ApplyTo == "" {
 		p.ApplyTo = "queues"
 	}
-	if p.ApplyTo != "queues" && p.ApplyTo != "exchanges" && p.ApplyTo != "all" {
+	if !validApplyTo[p.ApplyTo] {
 		return errf(CodePreconditionFail, "invalid apply-to %q", p.ApplyTo)
 	}
 	if _, err := regexp.Compile(p.Pattern); err != nil {
@@ -94,14 +114,8 @@ func (v *VHost) SetPolicy(p Policy) *Error {
 		v.policies = make(map[string]*Policy)
 	}
 	v.policies[p.Name] = &p
-	queues := make([]*Queue, 0, len(v.queues))
-	for _, q := range v.queues {
-		queues = append(queues, q)
-	}
 	v.mu.Unlock()
-	for _, q := range queues {
-		q.applyPolicyArgs(v.policyDefinition("queues", q.Name))
-	}
+	v.reapplyPolicies()
 	v.broker.save()
 	return nil
 }
@@ -114,14 +128,8 @@ func (v *VHost) DeletePolicy(name string) *Error {
 		return errf(CodeNotFound, "policy %q not found", name)
 	}
 	delete(v.policies, name)
-	queues := make([]*Queue, 0, len(v.queues))
-	for _, q := range v.queues {
-		queues = append(queues, q)
-	}
 	v.mu.Unlock()
-	for _, q := range queues {
-		q.applyPolicyArgs(v.policyDefinition("queues", q.Name))
-	}
+	v.reapplyPolicies()
 	v.broker.save()
 	return nil
 }
@@ -137,21 +145,26 @@ func (v *VHost) Policies() []Policy {
 	return out
 }
 
+func (v *VHost) reapplyPolicies() {
+	for _, q := range v.Queues() {
+		v.applyQueuePolicy(q)
+	}
+	for _, e := range v.Exchanges() {
+		v.applyExchangePolicy(e)
+	}
+}
+
 func (v *VHost) applyQueuePolicy(q *Queue) {
-	q.applyPolicyArgs(v.policyDefinition("queues", q.Name))
+	queueType := strArg(q.Args["x-queue-type"])
+	if queueType == "" {
+		queueType = "classic"
+	}
+	q.applyPolicyArgs(v.policyDefinition("queues", q.Name, queueType))
 }
 
 func (v *VHost) applyExchangePolicy(e *Exchange) {
-	def := v.policyDefinition("exchanges", e.Name)
-	if len(def) == 0 {
-		return
-	}
+	def := v.policyDefinition("exchanges", e.Name, "")
 	e.mu.Lock()
-	if e.Args == nil {
-		e.Args = model.Table{}
-	}
-	for k, val := range def {
-		e.Args[k] = val
-	}
+	e.policyArgs = def
 	e.mu.Unlock()
 }

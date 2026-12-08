@@ -14,6 +14,7 @@ type channelDelivery struct {
 	consumer *broker.Consumer
 	entry    model.Entry
 	queue    *broker.Queue
+	tag      uint64
 }
 
 type pendingPublish struct {
@@ -24,6 +25,14 @@ type pendingPublish struct {
 	bodySize   uint64
 	props      model.Properties
 	body       []byte
+}
+
+// txSettle is an acknowledgement deferred until tx.commit. Its deliveries
+// have left the unacked map but still count against the prefetch window.
+type txSettle struct {
+	deliveries []*channelDelivery
+	requeue    bool
+	reject     bool
 }
 
 type channel struct {
@@ -48,6 +57,7 @@ type channel struct {
 	publishSeq uint64
 	tx         bool
 	txPending  []pendingPublish
+	txSettles  []txSettle
 
 	pending *pendingPublish
 }
@@ -58,6 +68,8 @@ func newChannel(c *amqpConn, id uint16) *channel {
 		conn:      c,
 		consumers: make(map[string]*broker.Consumer),
 		unacked:   make(map[uint64]*channelDelivery),
+		// Delivery tags start at 1: tag 0 with multiple=true means "all".
+		nextTag: 1,
 	}
 }
 
@@ -107,8 +119,9 @@ func (ch *channel) fail(code uint16, text string) {
 	w.U16(0)
 	w.U16(0)
 	_ = ch.conn.send([][]byte{EncodeFrame(FrameMethod, ch.id, EncodeMethod(ClassChannel, ChannelClose, w.Bytes()))})
+	// The channel stays registered, ignoring frames already in flight, until
+	// the client answers with channel.close-ok.
 	ch.cleanup()
-	ch.conn.removeChannel(ch.id)
 }
 
 func (ch *channel) cleanup() {
@@ -121,14 +134,25 @@ func (ch *channel) cleanup() {
 	ch.closedFlag.Store(true)
 	unacked := ch.unacked
 	consumers := ch.consumers
+	settles := ch.txSettles
 	ch.unacked = make(map[uint64]*channelDelivery)
 	ch.consumers = make(map[string]*broker.Consumer)
+	ch.txSettles = nil
+	ch.txPending = nil
+	ch.pending = nil
 	ch.unackedN.Store(0)
 	ch.mu.Unlock()
 
-	for tag, d := range unacked {
+	for _, d := range unacked {
 		if d.queue != nil {
-			d.queue.Requeue(d.consumer, tag)
+			d.queue.Requeue(d.consumer, d.entry.ID)
+		}
+	}
+	for _, st := range settles {
+		for _, d := range st.deliveries {
+			if d.queue != nil {
+				d.queue.Requeue(d.consumer, d.entry.ID)
+			}
 		}
 	}
 	for _, c := range consumers {
@@ -204,6 +228,20 @@ func (ch *channel) handleFrame(f *Frame) bool {
 	closed := ch.closed
 	ch.mu.Unlock()
 	if closed {
+		// The broker has sent channel.close: discard everything except the
+		// client's channel.close-ok (or a crossing channel.close).
+		if f.Type == FrameMethod {
+			classID, methodID, _, err := DecodeMethod(f.Payload)
+			if err == nil && classID == ClassChannel {
+				switch methodID {
+				case ChannelCloseOk:
+					ch.conn.removeChannel(ch.id)
+				case ChannelClose:
+					_ = ch.sendMethod(ClassChannel, ChannelCloseOk, nil)
+					ch.conn.removeChannel(ch.id)
+				}
+			}
+		}
 		return true
 	}
 	switch f.Type {
@@ -344,7 +382,12 @@ func (ch *channel) handleExchange(methodID uint16, r *Reader) bool {
 			ch.fail(ReplyAccessRefused, "access refused to exchange "+name)
 			return false
 		}
-		if err := v.DeleteExchange(name, ifUnused); err != nil {
+		if name == "" {
+			ch.fail(ReplyAccessRefused, "operation not permitted on the default exchange")
+			return false
+		}
+		// Deleting a missing exchange succeeds, as in RabbitMQ.
+		if err := v.DeleteExchange(name, ifUnused); err != nil && err.Code != ReplyNotFound {
 			ch.fail(err.Code, err.Text)
 			return false
 		}
@@ -363,7 +406,7 @@ func (ch *channel) handleExchange(methodID uint16, r *Reader) bool {
 			ch.fail(ReplySyntaxError, r.Err().Error())
 			return false
 		}
-		if !ch.allowed(destination, "configure") || !ch.allowed(source, "read") {
+		if !ch.allowed(destination, "write") || !ch.allowed(source, "read") {
 			ch.fail(ReplyAccessRefused, "access refused to exchange binding")
 			return false
 		}
@@ -386,7 +429,7 @@ func (ch *channel) handleExchange(methodID uint16, r *Reader) bool {
 			ch.fail(ReplySyntaxError, r.Err().Error())
 			return false
 		}
-		if !ch.allowed(destination, "configure") || !ch.allowed(source, "read") {
+		if !ch.allowed(destination, "write") || !ch.allowed(source, "read") {
 			ch.fail(ReplyAccessRefused, "access refused to exchange binding")
 			return false
 		}
@@ -456,8 +499,12 @@ func (ch *channel) handleQueue(methodID uint16, r *Reader) bool {
 			ch.fail(ReplySyntaxError, r.Err().Error())
 			return false
 		}
-		if !ch.allowed(queue, "configure") || !ch.allowed(exchange, "read") {
+		if !ch.allowed(queue, "write") || !ch.allowed(exchange, "read") {
 			ch.fail(ReplyAccessRefused, "access refused to queue binding")
+			return false
+		}
+		if _, err := v.QueueFor(queue, ch.conn.baseCtx); err != nil {
+			ch.fail(err.Code, err.Text)
 			return false
 		}
 		if err := v.BindQueue(queue, exchange, key, args); err != nil {
@@ -478,8 +525,12 @@ func (ch *channel) handleQueue(methodID uint16, r *Reader) bool {
 			ch.fail(ReplySyntaxError, r.Err().Error())
 			return false
 		}
-		if !ch.allowed(queue, "configure") || !ch.allowed(exchange, "read") {
+		if !ch.allowed(queue, "write") || !ch.allowed(exchange, "read") {
 			ch.fail(ReplyAccessRefused, "access refused to queue binding")
+			return false
+		}
+		if _, err := v.QueueFor(queue, ch.conn.baseCtx); err != nil {
+			ch.fail(err.Code, err.Text)
 			return false
 		}
 		if err := v.UnbindQueue(queue, exchange, key, args); err != nil {
@@ -496,8 +547,12 @@ func (ch *channel) handleQueue(methodID uint16, r *Reader) bool {
 			ch.fail(ReplySyntaxError, r.Err().Error())
 			return false
 		}
-		if !ch.allowed(queue, "configure") {
+		if !ch.allowed(queue, "read") {
 			ch.fail(ReplyAccessRefused, "access refused to queue "+queue)
+			return false
+		}
+		if _, err := v.QueueFor(queue, ch.conn.baseCtx); err != nil {
+			ch.fail(err.Code, err.Text)
 			return false
 		}
 		n, err := v.PurgeQueue(queue)
@@ -527,12 +582,19 @@ func (ch *channel) handleQueue(methodID uint16, r *Reader) bool {
 			return false
 		}
 		var count int
-		if q, ok := v.Queue(queue); ok {
-			count, _ = q.Depth()
-		}
-		if err := v.DeleteQueue(queue, ifUnused, ifEmpty); err != nil {
-			ch.fail(err.Code, err.Text)
+		q, qerr := v.QueueFor(queue, ch.conn.baseCtx)
+		switch {
+		case qerr != nil && qerr.Code == ReplyNotFound:
+			// Deleting a missing queue succeeds, as in RabbitMQ.
+		case qerr != nil:
+			ch.fail(qerr.Code, qerr.Text)
 			return false
+		default:
+			count, _ = q.Depth()
+			if err := v.DeleteQueue(queue, ifUnused, ifEmpty); err != nil && err.Code != ReplyNotFound {
+				ch.fail(err.Code, err.Text)
+				return false
+			}
 		}
 		if !noWait {
 			w := NewWriter()
@@ -596,9 +658,9 @@ func (ch *channel) handleBasic(methodID uint16, r *Reader) bool {
 			ch.fail(ReplyAccessRefused, "access refused to queue "+queueName)
 			return false
 		}
-		q, ok := ch.conn.vhost.Queue(queueName)
-		if !ok {
-			ch.fail(ReplyNotFound, "queue "+queueName+" not found")
+		q, qerr := ch.conn.vhost.QueueFor(queueName, ch.conn.baseCtx)
+		if qerr != nil {
+			ch.fail(qerr.Code, qerr.Text)
 			return false
 		}
 		if tag == "" {
@@ -656,7 +718,8 @@ func (ch *channel) handleBasic(methodID uint16, r *Reader) bool {
 			ch.fail(ReplyNotFound, "consumer tag not found")
 			return false
 		}
-		ch.requeueConsumer(c)
+		// Outstanding deliveries stay unacked: after basic.cancel the client
+		// may still acknowledge them, as in RabbitMQ.
 		c.Queue.RemoveConsumer(c)
 		if !noWait {
 			w := NewWriter()
@@ -702,9 +765,9 @@ func (ch *channel) handleBasic(methodID uint16, r *Reader) bool {
 			ch.fail(ReplyAccessRefused, "access refused to queue "+queueName)
 			return false
 		}
-		q, ok := ch.conn.vhost.Queue(queueName)
-		if !ok {
-			ch.fail(ReplyNotFound, "queue "+queueName+" not found")
+		q, qerr := ch.conn.vhost.QueueFor(queueName, ch.conn.baseCtx)
+		if qerr != nil {
+			ch.fail(qerr.Code, qerr.Text)
 			return false
 		}
 		e, remaining, ok := q.Get(noAck)
@@ -832,12 +895,17 @@ func (ch *channel) handleTx(methodID uint16, r *Reader) bool {
 			return false
 		}
 		batch := ch.txPending
+		settles := ch.txSettles
 		ch.txPending = nil
+		ch.txSettles = nil
 		ch.mu.Unlock()
 		for i := range batch {
 			if !ch.routePublish(&batch[i]) {
 				return false
 			}
+		}
+		for _, st := range settles {
+			ch.applySettle(st.deliveries, st.requeue, st.reject)
 		}
 		_ = ch.sendMethod(ClassTx, TxCommitOk, nil)
 		return true
@@ -849,6 +917,13 @@ func (ch *channel) handleTx(methodID uint16, r *Reader) bool {
 			return false
 		}
 		ch.txPending = nil
+		// Rolled-back acknowledgements become outstanding deliveries again.
+		for _, st := range ch.txSettles {
+			for _, d := range st.deliveries {
+				ch.unacked[d.tag] = d
+			}
+		}
+		ch.txSettles = nil
 		ch.mu.Unlock()
 		_ = ch.sendMethod(ClassTx, TxRollbackOk, nil)
 		return true
@@ -932,12 +1007,14 @@ func (ch *channel) finishPublish() bool {
 }
 
 func (ch *channel) routePublish(p *pendingPublish) bool {
-	exchangeName := p.exchange
-	if exchangeName == "" {
-		exchangeName = p.routingKey
-	}
-	if !ch.allowed(exchangeName, "write") {
-		ch.fail(ReplyAccessRefused, "access refused to publish to "+exchangeName)
+	// basic.publish needs write permission on the exchange; the default
+	// exchange is checked as "amq.default", as in RabbitMQ.
+	if !ch.allowed(p.exchange, "write") {
+		name := p.exchange
+		if name == "" {
+			name = "amq.default"
+		}
+		ch.fail(ReplyAccessRefused, "access to exchange '"+name+"' in vhost '"+ch.conn.vhostName+"' refused for user '"+ch.conn.user+"'")
 		return false
 	}
 	ch.mu.Lock()
@@ -947,19 +1024,12 @@ func (ch *channel) routePublish(p *pendingPublish) bool {
 	ch.mu.Unlock()
 
 	msg := &model.Message{Exchange: p.exchange, RoutingKey: p.routingKey, Properties: p.props, Body: p.body}
-	routed, err := ch.conn.vhost.Publish(p.exchange, p.routingKey, msg)
+	res, err := ch.conn.vhost.PublishMessage(p.exchange, p.routingKey, msg)
 	if err != nil {
-		if confirm {
-			w := NewWriter()
-			w.U64(seq)
-			w.U8(0)
-			w.U8(0)
-			_ = ch.sendMethod(ClassBasic, BasicNack, w.Bytes())
-		}
 		ch.fail(err.Code, err.Text)
 		return false
 	}
-	if routed == 0 && p.mandatory {
+	if res.Routed == 0 && p.mandatory {
 		w := NewWriter()
 		w.U16(ReplyNoRoute)
 		w.ShortStr("NO_ROUTE")
@@ -974,7 +1044,13 @@ func (ch *channel) routePublish(p *pendingPublish) bool {
 		w := NewWriter()
 		w.U64(seq)
 		w.U8(0)
-		_ = ch.sendMethod(ClassBasic, BasicAck, w.Bytes())
+		if res.Rejected > 0 {
+			// A queue with x-overflow=reject-publish refused the message.
+			w.U8(0)
+			_ = ch.sendMethod(ClassBasic, BasicNack, w.Bytes())
+		} else {
+			_ = ch.sendMethod(ClassBasic, BasicAck, w.Bytes())
+		}
 	}
 	return true
 }
@@ -997,11 +1073,24 @@ func (ch *channel) settle(tag uint64, multiple, requeue, reject bool) bool {
 	}
 	deliveries := make([]*channelDelivery, 0, len(tags))
 	for _, t := range tags {
-		deliveries = append(deliveries, ch.unacked[t])
+		d := ch.unacked[t]
+		d.tag = t
+		deliveries = append(deliveries, d)
 		delete(ch.unacked, t)
 	}
-	ch.unackedN.Add(-int64(len(tags)))
+	if ch.tx {
+		// Acknowledgements on a transactional channel take effect on commit.
+		ch.txSettles = append(ch.txSettles, txSettle{deliveries: deliveries, requeue: requeue, reject: reject})
+		ch.mu.Unlock()
+		return true
+	}
 	ch.mu.Unlock()
+	ch.applySettle(deliveries, requeue, reject)
+	return true
+}
+
+func (ch *channel) applySettle(deliveries []*channelDelivery, requeue, reject bool) {
+	ch.unackedN.Add(-int64(len(deliveries)))
 	for _, d := range deliveries {
 		if reject {
 			d.queue.Reject(d.consumer, d.entry.ID, requeue)
@@ -1009,27 +1098,6 @@ func (ch *channel) settle(tag uint64, multiple, requeue, reject bool) bool {
 			d.queue.Ack(d.consumer, d.entry.ID)
 			ch.conn.srv.Broker.Stats().Acked.Add(1)
 		}
-	}
-	return true
-}
-
-func (ch *channel) requeueConsumer(c *broker.Consumer) {
-	ch.mu.Lock()
-	var tags []uint64
-	for t, d := range ch.unacked {
-		if d.consumer == c {
-			tags = append(tags, t)
-		}
-	}
-	deliveries := make([]*channelDelivery, 0, len(tags))
-	for _, t := range tags {
-		deliveries = append(deliveries, ch.unacked[t])
-		delete(ch.unacked, t)
-	}
-	ch.unackedN.Add(-int64(len(tags)))
-	ch.mu.Unlock()
-	for _, d := range deliveries {
-		d.queue.Requeue(d.consumer, d.entry.ID)
 	}
 }
 

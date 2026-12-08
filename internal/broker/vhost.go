@@ -66,6 +66,23 @@ func (v *VHost) Queue(name string) (*Queue, bool) {
 	return q, ok
 }
 
+// QueueFor looks up a queue on behalf of a connection. It fails with
+// RESOURCE_LOCKED when the queue is exclusive to a different connection, as
+// RabbitMQ does for consume, get, purge, delete and bind operations.
+func (v *VHost) QueueFor(name, owner string) (*Queue, *Error) {
+	q, ok := v.Queue(name)
+	if !ok {
+		return nil, errf(CodeNotFound, "no queue '%s' in vhost '%s'", name, v.Name)
+	}
+	q.mu.Lock()
+	locked := q.Exclusive && q.Owner != owner
+	q.mu.Unlock()
+	if locked {
+		return nil, errf(CodeResourceLocked, "cannot obtain exclusive access to locked queue '%s' in vhost '%s'. It could be originally declared on another connection or the exclusive property value does not match that of the original declaration.", name, v.Name)
+	}
+	return q, nil
+}
+
 // DeclareExchange creates an exchange or validates an existing declaration.
 func (v *VHost) DeclareExchange(name, typ string, passive, durable, autoDelete, internal bool, args model.Table) (*Exchange, *Error) {
 	if name == "" {
@@ -140,19 +157,28 @@ func (v *VHost) DeleteExchange(name string, ifUnused bool) *Error {
 	}
 	v.mu.RUnlock()
 	for _, other := range all {
-		other.removeDestination(nil, e)
+		if other.removeDestination(nil, e) {
+			v.maybeAutoDeleteExchange(other)
+		}
 	}
 	v.broker.save()
 	return nil
+}
+
+// maybeAutoDeleteExchange deletes an auto-delete exchange once its last
+// binding has gone, however the binding was removed.
+func (v *VHost) maybeAutoDeleteExchange(e *Exchange) {
+	if e.AutoDelete && !e.hasBindings() {
+		v.deleteExchangeIfAuto(e)
+	}
 }
 
 // DeclareQueue creates a queue or validates an existing declaration.
 func (v *VHost) DeclareQueue(name string, passive, durable, exclusive, autoDelete bool, args model.Table, owner string) (*Queue, *Error) {
 	generated := false
 	if name == "" {
+		// Server-named queues keep the flags the client asked for.
 		name = randomQueueName()
-		exclusive = true
-		autoDelete = true
 		generated = true
 	}
 	if strings.HasPrefix(name, "amq.") && !generated {
@@ -167,10 +193,15 @@ func (v *VHost) DeclareQueue(name string, passive, durable, exclusive, autoDelet
 		if existing.Exclusive && existing.Owner != owner {
 			return nil, errf(CodeResourceLocked, "queue %q is exclusive to another connection", name)
 		}
+		if passive {
+			existing.Touch()
+			return existing, nil
+		}
 		if existing.Durable != durable || existing.Exclusive != exclusive || existing.AutoDelete != autoDelete || !argsEqual(existing.Args, args) {
 			return nil, errf(CodePreconditionFail, "queue %q already exists with different properties", name)
 		}
 		v.applyQueuePolicy(existing)
+		existing.Touch()
 		return existing, nil
 	}
 	if passive {
@@ -228,7 +259,9 @@ func (v *VHost) deleteQueue(name string, ifUnused, ifEmpty bool) *Error {
 	}
 	v.mu.RUnlock()
 	for _, e := range exchanges {
-		e.removeDestination(q, nil)
+		if e.removeDestination(q, nil) {
+			v.maybeAutoDeleteExchange(e)
+		}
 	}
 	if q.Durable {
 		_ = v.broker.store.DeleteQueue(v.Name, name)
@@ -273,6 +306,9 @@ func (v *VHost) BindQueue(queueName, exchangeName, routingKey string, args model
 	if !ok {
 		return errf(CodeNotFound, "queue %q not found", queueName)
 	}
+	if exchangeName == "" {
+		return errDefaultExchange()
+	}
 	ex, ok := v.Exchange(exchangeName)
 	if !ok {
 		return errf(CodeNotFound, "exchange %q not found", exchangeName)
@@ -288,6 +324,9 @@ func (v *VHost) UnbindQueue(queueName, exchangeName, routingKey string, args mod
 	if !ok {
 		return errf(CodeNotFound, "queue %q not found", queueName)
 	}
+	if exchangeName == "" {
+		return errDefaultExchange()
+	}
 	ex, ok := v.Exchange(exchangeName)
 	if !ok {
 		return errf(CodeNotFound, "exchange %q not found", exchangeName)
@@ -296,14 +335,15 @@ func (v *VHost) UnbindQueue(queueName, exchangeName, routingKey string, args mod
 		return errf(CodeNotFound, "binding not found")
 	}
 	v.broker.save()
-	if ex.AutoDelete && !ex.hasBindings() {
-		v.deleteExchangeIfAuto(ex)
-	}
+	v.maybeAutoDeleteExchange(ex)
 	return nil
 }
 
 // BindExchange creates an exchange-to-exchange binding.
 func (v *VHost) BindExchange(destination, source, routingKey string, args model.Table) *Error {
+	if destination == "" || source == "" {
+		return errDefaultExchange()
+	}
 	dst, ok := v.Exchange(destination)
 	if !ok {
 		return errf(CodeNotFound, "exchange %q not found", destination)
@@ -319,6 +359,9 @@ func (v *VHost) BindExchange(destination, source, routingKey string, args model.
 
 // UnbindExchange removes an exchange-to-exchange binding.
 func (v *VHost) UnbindExchange(destination, source, routingKey string, args model.Table) *Error {
+	if destination == "" || source == "" {
+		return errDefaultExchange()
+	}
 	dst, ok := v.Exchange(destination)
 	if !ok {
 		return errf(CodeNotFound, "exchange %q not found", destination)
@@ -331,9 +374,7 @@ func (v *VHost) UnbindExchange(destination, source, routingKey string, args mode
 		return errf(CodeNotFound, "binding not found")
 	}
 	v.broker.save()
-	if src.AutoDelete && !src.hasBindings() {
-		v.deleteExchangeIfAuto(src)
-	}
+	v.maybeAutoDeleteExchange(src)
 	return nil
 }
 
@@ -350,49 +391,90 @@ func (v *VHost) deleteExchangeIfAuto(e *Exchange) {
 	}
 	v.mu.RUnlock()
 	for _, other := range all {
-		other.removeDestination(nil, e)
+		if other.removeDestination(nil, e) {
+			v.maybeAutoDeleteExchange(other)
+		}
 	}
 	v.broker.save()
 }
 
-// Publish routes a message and returns the number of queues that accepted it.
+// PublishResult describes the outcome of routing a message.
+type PublishResult struct {
+	// Routed is the number of queues the message was routed to, including
+	// queues that refused it. A message with Routed == 0 is unroutable.
+	Routed int
+	// Rejected is the number of queues that refused the message because of
+	// a reject-publish overflow policy. Publisher confirms must nack it.
+	Rejected int
+}
+
+// Publish routes a message and returns the number of queues it was routed to.
 func (v *VHost) Publish(exchangeName, routingKey string, msg *model.Message) (int, *Error) {
+	r, err := v.publish(exchangeName, routingKey, msg, nil)
+	return r.Routed, err
+}
+
+// PublishMessage routes a message and reports both routed and rejected queues.
+func (v *VHost) PublishMessage(exchangeName, routingKey string, msg *model.Message) (PublishResult, *Error) {
+	return v.publish(exchangeName, routingKey, msg, nil)
+}
+
+// publishDeadLetter routes a dead-lettered message, dropping it for queues
+// that would form a dead-letter cycle without a rejection.
+func (v *VHost) publishDeadLetter(exchangeName, routingKey string, msg *model.Message) {
+	deaths, _ := msg.Properties.Headers["x-death"].([]any)
+	_, _ = v.publish(exchangeName, routingKey, msg, func(q *Queue) bool {
+		return !deadLetterCycle(deaths, q.Name)
+	})
+}
+
+func (v *VHost) publish(exchangeName, routingKey string, msg *model.Message, accept func(*Queue) bool) (PublishResult, *Error) {
+	var res PublishResult
+	var queues []*Queue
 	if exchangeName == "" {
-		q, ok := v.Queue(routingKey)
+		if q, ok := v.Queue(routingKey); ok {
+			queues = append(queues, q)
+		}
+	} else {
+		ex, ok := v.Exchange(exchangeName)
 		if !ok {
-			return 0, nil
+			return res, errf(CodeNotFound, "no exchange '%s' in vhost '%s'", exchangeName, v.Name)
 		}
-		e := model.Entry{ID: v.broker.NextID(), Message: msg}
-		if err := q.Enqueue(e); err != nil {
-			return 0, err
+		if ex.Internal {
+			return res, errf(CodeAccessRefused, "cannot publish to internal exchange '%s' in vhost '%s'", exchangeName, v.Name)
 		}
-		return 1, nil
-	}
-	ex, ok := v.Exchange(exchangeName)
-	if !ok {
-		return 0, errf(CodeNotFound, "exchange %q not found", exchangeName)
-	}
-	if ex.Internal {
-		return 0, errf(CodeAccessRefused, "exchange %q is internal", exchangeName)
-	}
-	queues := v.route(ex, routingKey, msg.Properties.Headers, nil, 0)
-	if len(queues) == 0 {
-		if ae := strArg(ex.Args["alternate-exchange"]); ae != "" {
-			if alt, ok := v.Exchange(ae); ok {
-				queues = v.route(alt, routingKey, msg.Properties.Headers, map[*Exchange]bool{ex: true}, 1)
+		seen := map[*Exchange]bool{}
+		queues = v.route(ex, routingKey, msg.Properties.Headers, nil, 0)
+		// Follow the alternate-exchange chain while the message is unroutable.
+		for cur := ex; len(queues) == 0 && cur != nil; {
+			seen[cur] = true
+			ae := cur.alternateExchange()
+			if ae == "" {
+				break
 			}
+			next, ok := v.Exchange(ae)
+			if !ok || seen[next] {
+				break
+			}
+			queues = v.route(next, routingKey, msg.Properties.Headers, nil, 0)
+			cur = next
 		}
-	}
-	n := 0
-	for _, q := range queues {
-		e := model.Entry{ID: v.broker.NextID(), Message: msg}
-		if err := q.Enqueue(e); err != nil {
-			return n, err
-		}
-		n++
 	}
 	v.broker.stats.Published.Add(1)
-	return n, nil
+	for _, q := range queues {
+		if accept != nil && !accept(q) {
+			continue
+		}
+		res.Routed++
+		ok, err := q.Offer(model.Entry{ID: v.broker.NextID(), Message: msg})
+		if err != nil {
+			return res, err
+		}
+		if !ok {
+			res.Rejected++
+		}
+	}
+	return res, nil
 }
 
 func (v *VHost) route(ex *Exchange, routingKey string, headers model.Table, seen map[*Exchange]bool, depth int) []*Queue {
