@@ -3,7 +3,7 @@
 ## Unreleased
 
 Correctness and drop-in release. Every change below was checked against
-RabbitMQ 4.3.8: AMQP 0-9-1 behaviour with the differential suite (23
+RabbitMQ 4.3.8: AMQP 0-9-1 behaviour with the differential suite (24
 scenarios), the management API with the HTTP differential (92 requests), and the
 image itself with the drop-in test.
 
@@ -68,6 +68,8 @@ image itself with the drop-in test.
   '/'` and the `RESOURCE_LOCKED` exclusive-queue message.
 - A closed broker no longer rewrites its metadata when connections finish
   closing after shutdown.
+- Topic exchanges treat an empty routing key as having no words, like RabbitMQ:
+  `*`, `#.*` and `#.` no longer match it.
 - Queue arguments are validated like RabbitMQ (`x-message-ttl`, `x-expires`,
   `x-max-length`, `x-max-length-bytes`, `x-max-priority`, `x-overflow`,
   `x-queue-mode`, `x-queue-type`, `x-dead-letter-*`,
@@ -110,6 +112,11 @@ image itself with the drop-in test.
   564 MiB (RabbitMQ 4.3.8: 202 MiB). Priority queues are not paged yet.
 - The Go garbage collector's soft memory limit is set to RabbitMQ's memory
   alarm threshold (60% of the available memory) unless `GOMEMLIMIT` is set.
+- Routing no longer scans every binding: direct exchanges look the routing key
+  up in a map and topic exchanges walk a trie of words, as RabbitMQ does, and
+  duplicate-binding checks use an index. With 10,000 topic bindings (one per
+  MQTT subscription, say) routing a message takes about 200 ns instead of
+  evaluating every pattern. Routing allocates less per publish.
 - Only durable queues, exchanges and bindings survive a restart, as in
   RabbitMQ.
 - The management API enforces RabbitMQ user tags. Users need a management tag

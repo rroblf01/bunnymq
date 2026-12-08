@@ -19,7 +19,10 @@ type Exchange struct {
 	Args       model.Table
 
 	mu       sync.RWMutex
-	bindings []*Binding
+	bindings []*Binding // in creation order, for listings and fanout/headers routing
+	byKey    map[bindingKey][]*Binding
+	direct   map[string][]*Binding // direct exchanges: bindings by routing key
+	topic    *topicNode            // topic exchanges: trie of binding patterns
 	vhost    *VHost
 	// policyArgs holds arguments contributed by the matching policy. They are
 	// kept apart from Args so redeclaration equivalence uses declared values.
@@ -58,49 +61,34 @@ func newExchange(v *VHost, name, typ string, durable, autoDelete, internal bool,
 }
 
 func (e *Exchange) BindQueue(q *Queue, routingKey string, args model.Table) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	for _, b := range e.bindings {
-		if b.Queue == q && b.Exchange == nil && b.RoutingKey == routingKey && argsEqual(b.Args, args) {
-			return
-		}
-	}
-	e.bindings = append(e.bindings, &Binding{Queue: q, RoutingKey: routingKey, Args: args})
+	e.bind(&Binding{Queue: q, RoutingKey: routingKey, Args: args})
 }
 
 func (e *Exchange) UnbindQueue(q *Queue, routingKey string, args model.Table) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	for i, b := range e.bindings {
-		if b.Queue == q && b.Exchange == nil && b.RoutingKey == routingKey && argsEqual(b.Args, args) {
-			e.bindings = append(e.bindings[:i], e.bindings[i+1:]...)
-			return true
-		}
-	}
-	return false
+	return e.unbind(bindingKey{queue: q, key: routingKey}, args)
 }
 
 func (e *Exchange) BindExchange(dst *Exchange, routingKey string, args model.Table) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	for _, b := range e.bindings {
-		if b.Queue == nil && b.Exchange == dst && b.RoutingKey == routingKey && argsEqual(b.Args, args) {
-			return
-		}
-	}
-	e.bindings = append(e.bindings, &Binding{Exchange: dst, RoutingKey: routingKey, Args: args})
+	e.bind(&Binding{Exchange: dst, RoutingKey: routingKey, Args: args})
 }
 
 func (e *Exchange) UnbindExchange(dst *Exchange, routingKey string, args model.Table) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	for i, b := range e.bindings {
-		if b.Queue == nil && b.Exchange == dst && b.RoutingKey == routingKey && argsEqual(b.Args, args) {
-			e.bindings = append(e.bindings[:i], e.bindings[i+1:]...)
-			return true
-		}
+	return e.unbind(bindingKey{exchange: dst, key: routingKey}, args)
+}
+
+// bind adds b unless an identical binding exists.
+func (e *Exchange) bind(b *Binding) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.find(keyOf(b), b.Args) != nil {
+		return
 	}
-	return false
+	e.bindings = append(e.bindings, b)
+	e.index(b)
 }
 
 // BindingInfo is a management-facing view of a binding.
@@ -152,10 +140,12 @@ func (e *Exchange) removeDestination(q *Queue, dst *Exchange) bool {
 	for _, b := range e.bindings {
 		if (q != nil && b.Queue == q) || (dst != nil && b.Exchange == dst) {
 			changed = true
+			e.unindex(b)
 			continue
 		}
 		out = append(out, b)
 	}
+	clear(e.bindings[len(out):])
 	e.bindings = out
 	return changed
 }
@@ -163,52 +153,32 @@ func (e *Exchange) removeDestination(q *Queue, dst *Exchange) bool {
 func (e *Exchange) match(routingKey string, headers model.Table) []*Binding {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
+	switch e.Type {
+	case "direct":
+		return append([]*Binding(nil), e.direct[routingKey]...)
+	case "topic":
+		if e.topic == nil {
+			return nil
+		}
+		return e.topic.match(topicWords(routingKey), 0, nil)
+	case "fanout":
+		return append([]*Binding(nil), e.bindings...)
+	}
 	var out []*Binding
 	for _, b := range e.bindings {
-		var ok bool
-		switch e.Type {
-		case "fanout":
-			ok = true
-		case "direct":
-			ok = b.RoutingKey == routingKey
-		case "topic":
-			ok = topicMatch(b.RoutingKey, routingKey)
-		case "headers":
-			ok = headersMatch(b.Args, headers)
-		}
-		if ok {
+		if headersMatch(b.Args, headers) {
 			out = append(out, b)
 		}
 	}
 	return out
 }
 
+// topicMatch reports whether a binding pattern matches a routing key.
 func topicMatch(pattern, key string) bool {
-	p := strings.Split(pattern, ".")
-	k := strings.Split(key, ".")
-	dp := make([][]bool, len(p)+1)
-	for i := range dp {
-		dp[i] = make([]bool, len(k)+1)
-	}
-	dp[0][0] = true
-	for i := 1; i <= len(p); i++ {
-		if p[i-1] == "#" {
-			dp[i][0] = dp[i-1][0]
-		}
-	}
-	for i := 1; i <= len(p); i++ {
-		for j := 1; j <= len(k); j++ {
-			switch p[i-1] {
-			case "#":
-				dp[i][j] = dp[i-1][j] || dp[i][j-1]
-			case "*":
-				dp[i][j] = dp[i-1][j-1]
-			default:
-				dp[i][j] = dp[i-1][j-1] && p[i-1] == k[j-1]
-			}
-		}
-	}
-	return dp[len(p)][len(k)]
+	n := &topicNode{}
+	b := &Binding{RoutingKey: pattern}
+	n.insert(b)
+	return len(n.match(topicWords(key), 0, nil)) > 0
 }
 
 // headersMatch implements the headers exchange. x-match may be all (the

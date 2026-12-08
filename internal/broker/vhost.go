@@ -514,7 +514,7 @@ func (v *VHost) publish(exchangeName, routingKey string, msg *model.Message, d *
 			return res, errf(CodeAccessRefused, "cannot publish to internal exchange '%s' in vhost '%s'", exchangeName, v.Name)
 		}
 		seen := map[*Exchange]bool{}
-		queues = v.route(ex, routingKey, msg.Properties.Headers, nil, 0)
+		queues = v.route(ex, routingKey, msg.Properties.Headers)
 		// Follow the alternate-exchange chain while the message is unroutable.
 		for cur := ex; len(queues) == 0 && cur != nil; {
 			seen[cur] = true
@@ -526,7 +526,7 @@ func (v *VHost) publish(exchangeName, routingKey string, msg *model.Message, d *
 			if !ok || seen[next] {
 				break
 			}
-			queues = v.route(next, routingKey, msg.Properties.Headers, nil, 0)
+			queues = v.route(next, routingKey, msg.Properties.Headers)
 			cur = next
 		}
 	}
@@ -555,34 +555,63 @@ func (v *VHost) publish(exchangeName, routingKey string, msg *model.Message, d *
 	return res, nil
 }
 
-func (v *VHost) route(ex *Exchange, routingKey string, headers model.Table, seen map[*Exchange]bool, depth int) []*Queue {
-	if seen == nil {
-		seen = make(map[*Exchange]bool)
+func (v *VHost) route(ex *Exchange, routingKey string, headers model.Table) []*Queue {
+	r := router{key: routingKey, headers: headers}
+	r.visit(ex, 0)
+	return r.queues
+}
+
+// router collects the queues a message reaches, following exchange-to-exchange
+// bindings. Most publishes reach a few queues through one exchange, so
+// destinations are deduplicated by a linear scan until there are many.
+type router struct {
+	key       string
+	headers   model.Table
+	queues    []*Queue
+	queueSet  map[*Queue]struct{}
+	exchanges []*Exchange
+}
+
+func (r *router) visit(ex *Exchange, depth int) {
+	if depth > 32 {
+		return
 	}
-	if seen[ex] || depth > 32 {
-		return nil
+	for _, x := range r.exchanges {
+		if x == ex {
+			return
+		}
 	}
-	seen[ex] = true
-	var out []*Queue
-	dedup := make(map[*Queue]bool)
-	for _, b := range ex.match(routingKey, headers) {
+	r.exchanges = append(r.exchanges, ex)
+	for _, b := range ex.match(r.key, r.headers) {
 		if b.Queue != nil {
-			if !dedup[b.Queue] {
-				dedup[b.Queue] = true
-				out = append(out, b.Queue)
-			}
-			continue
-		}
-		if b.Exchange != nil {
-			for _, q := range v.route(b.Exchange, routingKey, headers, seen, depth+1) {
-				if !dedup[q] {
-					dedup[q] = true
-					out = append(out, q)
-				}
-			}
+			r.addQueue(b.Queue)
+		} else if b.Exchange != nil {
+			r.visit(b.Exchange, depth+1)
 		}
 	}
-	return out
+}
+
+func (r *router) addQueue(q *Queue) {
+	if r.queueSet != nil {
+		if _, ok := r.queueSet[q]; ok {
+			return
+		}
+		r.queueSet[q] = struct{}{}
+		r.queues = append(r.queues, q)
+		return
+	}
+	for _, x := range r.queues {
+		if x == q {
+			return
+		}
+	}
+	r.queues = append(r.queues, q)
+	if len(r.queues) > 16 {
+		r.queueSet = make(map[*Queue]struct{}, 2*len(r.queues))
+		for _, x := range r.queues {
+			r.queueSet[x] = struct{}{}
+		}
+	}
 }
 
 // Queues returns a snapshot of all queues.

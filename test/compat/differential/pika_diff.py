@@ -451,6 +451,37 @@ def scenario_redeclare_equivalence(host):
     return results
 
 
+def scenario_topic_matching(host):
+    """Topic routing on edge cases: empty keys and words, * and # anywhere."""
+    patterns = ["#", "*", "a", "a.*", "a.#", "#.a", "*.a", "a.*.b", "a.#.b", "#.#", "*.*",
+                "a.*.#", "#.*", "", ".", "a.", ".a", "a..b", "*.", "#.", "a.#.#.b", "*.#.*"]
+    keys = ["", ".", "a", "b", "a.b", "b.a", "a.x.b", "a.b.b", "a..b", "a.", ".a", "a.x.y.b",
+            "x.y", "x.y.z", "..", "a.b.c.d"]
+    conn = connect(host)
+    ch = conn.channel()
+    ex = name("topic")
+    ch.exchange_declare(ex, "topic", auto_delete=True)
+    queues = {}
+    for i, p in enumerate(patterns):
+        q = ch.queue_declare("", exclusive=True).method.queue
+        ch.queue_bind(q, ex, routing_key=p)
+        queues[p] = q
+    for k in keys:
+        ch.basic_publish(ex, k, k.encode() or b"<empty>")
+    time.sleep(0.5)
+    result = {}
+    for p, q in queues.items():
+        got = []
+        while True:
+            m, _, body = ch.basic_get(q, auto_ack=True)
+            if m is None:
+                break
+            got.append(body.decode())
+        result[p or "<empty>"] = sorted(got)
+    conn.close()
+    return result
+
+
 SCENARIOS = [v for k, v in sorted(globals().items()) if k.startswith("scenario_")]
 
 hosts = (os.environ["BROKER_A"], os.environ["BROKER_B"])
