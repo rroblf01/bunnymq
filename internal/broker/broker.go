@@ -124,6 +124,8 @@ type Broker struct {
 	// saveMu serialises metadata snapshots so an older snapshot can never be
 	// written after a newer one.
 	saveMu sync.Mutex
+	// saved is set once Close has written the final snapshot.
+	saved bool
 
 	mu       sync.RWMutex
 	vhosts   map[string]*VHost
@@ -393,6 +395,12 @@ func (b *Broker) Close() {
 		v.Close()
 	}
 	_ = b.save()
+	// Connections still shutting down (an exclusive queue deleted when its
+	// connection closes, for example) must not rewrite metadata after the
+	// final snapshot, nor touch a data directory that may be gone.
+	b.saveMu.Lock()
+	b.saved = true
+	b.saveMu.Unlock()
 }
 
 // Snapshot returns a copy of the current metadata.
@@ -452,6 +460,9 @@ func (b *Broker) Save() error { return b.save() }
 func (b *Broker) save() error {
 	b.saveMu.Lock()
 	defer b.saveMu.Unlock()
+	if b.saved {
+		return nil
+	}
 	return b.store.SaveJSON("meta.json", b.snapshot())
 }
 

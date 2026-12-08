@@ -1,5 +1,7 @@
 package amqp
 
+import "strings"
+
 // AMQP 0-9-1 protocol constants.
 
 const (
@@ -141,3 +143,27 @@ const (
 	ReplyNotImplemented   = 540
 	ReplyInternalError    = 541
 )
+
+var replyNames = map[uint16]string{
+	ReplyContentTooLarge: "CONTENT_TOO_LARGE", ReplyNoRoute: "NO_ROUTE", ReplyNoConsumers: "NO_CONSUMERS",
+	ReplyConnectionForced: "CONNECTION_FORCED", ReplyInvalidPath: "INVALID_PATH",
+	ReplyAccessRefused: "ACCESS_REFUSED", ReplyNotFound: "NOT_FOUND", ReplyResourceLocked: "RESOURCE_LOCKED",
+	ReplyPreconditionFail: "PRECONDITION_FAILED", ReplyFrameError: "FRAME_ERROR",
+	ReplySyntaxError: "SYNTAX_ERROR", ReplyCommandInvalid: "COMMAND_INVALID", ReplyChannelError: "CHANNEL_ERROR",
+	ReplyUnexpectedFrame: "UNEXPECTED_FRAME", ReplyResourceError: "RESOURCE_ERROR",
+	ReplyNotAllowed: "NOT_ALLOWED", ReplyNotImplemented: "NOT_IMPLEMENTED", ReplyInternalError: "INTERNAL_ERROR",
+}
+
+// replyText formats a channel.close or connection.close reply text the way
+// RabbitMQ does: the reply code's name, " - ", then the explanation. Texts
+// that already carry the name are returned unchanged.
+func replyText(code uint16, text string) string {
+	name, ok := replyNames[code]
+	if !ok || strings.HasPrefix(text, name) {
+		return text
+	}
+	if text == "" {
+		return name
+	}
+	return name + " - " + text
+}

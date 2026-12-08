@@ -400,6 +400,57 @@ def scenario_permissions(host):
         api(host, "DELETE", f"/api/users/{user}")
 
 
+def scenario_redeclare_equivalence(host):
+    """Which redeclarations RabbitMQ accepts, and its exact reply texts."""
+    x, ae, q = name("eqx"), name("eqae"), name("eqq")
+    setup = connect(host)
+    ch = setup.channel()
+    ch.exchange_declare(x, "direct", durable=True)
+    ch.exchange_declare(ae, "fanout", durable=True, arguments={"alternate-exchange": "a"})
+    ch.queue_declare(q, durable=True, arguments={"x-message-ttl": 1000})
+    ttl = {"x-message-ttl": 1000}
+    cases = [
+        lambda c: c.exchange_declare(x, "fanout", passive=True),
+        lambda c: c.exchange_declare(x, "fanout", durable=True),
+        lambda c: c.exchange_declare(x, "direct", durable=False),
+        lambda c: c.exchange_declare(x, "direct", durable=True, auto_delete=True),
+        lambda c: c.exchange_declare(x, "direct", durable=True, arguments={"x-foo": 1}),
+        lambda c: c.exchange_declare(ae, "fanout", durable=True),
+        lambda c: c.exchange_declare(ae, "fanout", durable=True, arguments={"alternate-exchange": "b"}),
+        lambda c: c.exchange_declare("amq.direct", "fanout", passive=True),
+        lambda c: c.exchange_declare("amq.direct", "direct", durable=False),
+        lambda c: c.queue_declare(q, passive=True),
+        lambda c: c.queue_declare(q, durable=False, arguments=ttl),
+        lambda c: c.queue_declare(q, durable=True, exclusive=True, arguments=ttl),
+        lambda c: c.queue_declare(q, durable=True, arguments={**ttl, "x-foo": "bar", "x-delivery-limit": 3}),
+        lambda c: c.queue_declare(q, durable=True),
+        lambda c: c.queue_declare(q, durable=True, arguments={"x-message-ttl": 2000}),
+        lambda c: c.queue_declare(q, durable=True, arguments={"x-message-ttl": "1000"}),
+        lambda c: c.queue_declare(q, durable=True, arguments={**ttl, "x-queue-type": "classic"}),
+        lambda c: c.queue_declare(q, durable=True, arguments={**ttl, "x-queue-type": "quorum"}),
+        lambda c: c.queue_declare(q, durable=True, arguments={**ttl, "x-max-length": 5}),
+        lambda c: c.queue_declare(name("missing"), passive=True),
+        lambda c: c.exchange_declare(name("missing"), "direct", passive=True),
+    ]
+    results = []
+    for case in cases:
+        conn = connect(host)
+        try:
+            case(conn.channel())
+            results.append("ok")
+        except ChannelClosedByBroker as e:
+            text = e.reply_text.replace(x, "X").replace(ae, "AE").replace(q, "Q")
+            results.append(f"{e.reply_code} {text.split('diff.missing.')[0]}")
+        finally:
+            if conn.is_open:
+                conn.close()
+    ch.exchange_delete(x)
+    ch.exchange_delete(ae)
+    ch.queue_delete(q)
+    setup.close()
+    return results
+
+
 SCENARIOS = [v for k, v in sorted(globals().items()) if k.startswith("scenario_")]
 
 hosts = (os.environ["BROKER_A"], os.environ["BROKER_B"])

@@ -130,8 +130,11 @@ func (v *VHost) DeclareExchange(name, typ string, passive, durable, autoDelete, 
 		if !ok {
 			return nil, errf(CodeAccessRefused, "exchange name %q is reserved", name)
 		}
-		if existing.Type != typ || existing.Durable != durable || existing.AutoDelete != autoDelete || existing.Internal != internal {
-			return nil, errf(CodePreconditionFail, "exchange %q already exists with different properties", name)
+		if passive {
+			return existing, nil
+		}
+		if err := v.assertExchangeEquivalent(existing, typ, durable, autoDelete, internal, args); err != nil {
+			return nil, err
 		}
 		return existing, nil
 	}
@@ -139,14 +142,17 @@ func (v *VHost) DeclareExchange(name, typ string, passive, durable, autoDelete, 
 	existing, ok := v.exchanges[name]
 	v.mu.RUnlock()
 	if ok {
-		if existing.Type != typ || existing.Durable != durable || existing.AutoDelete != autoDelete || existing.Internal != internal || !argsEqual(existing.Args, args) {
-			return nil, errf(CodePreconditionFail, "exchange %q already exists with different properties", name)
+		if passive {
+			return existing, nil
+		}
+		if err := v.assertExchangeEquivalent(existing, typ, durable, autoDelete, internal, args); err != nil {
+			return nil, err
 		}
 		v.applyExchangePolicy(existing)
 		return existing, nil
 	}
 	if passive {
-		return nil, errf(CodeNotFound, "exchange %q not found", name)
+		return nil, errf(CodeNotFound, "no exchange '%s' in vhost '%s'", name, v.Name)
 	}
 	e := newExchange(v, name, typ, durable, autoDelete, internal, args)
 	v.applyExchangePolicy(e)
@@ -163,7 +169,7 @@ func (v *VHost) DeleteExchange(name string, ifUnused bool) *Error {
 	e, ok := v.exchanges[name]
 	if !ok {
 		v.mu.Unlock()
-		return errf(CodeNotFound, "exchange %q not found", name)
+		return errf(CodeNotFound, "no exchange '%s' in vhost '%s'", name, v.Name)
 	}
 	if name == "" || strings.HasPrefix(name, "amq.") {
 		v.mu.Unlock()
@@ -215,23 +221,22 @@ func (v *VHost) DeclareQueue(name string, passive, durable, exclusive, autoDelet
 	}
 	if !passive {
 		args = v.withQueueType(args)
-		if err := validateQueueArgs(v.Name, name, args); err != nil {
-			return nil, err
-		}
 	}
 	v.mu.RLock()
 	existing, ok := v.queues[name]
 	v.mu.RUnlock()
 	if ok {
 		if existing.Exclusive && existing.Owner != owner {
-			return nil, errf(CodeResourceLocked, "queue %q is exclusive to another connection", name)
+			return nil, queueLocked(v, name)
 		}
 		if passive {
 			existing.Touch()
 			return existing, nil
 		}
-		if existing.Durable != durable || existing.Exclusive != exclusive || existing.AutoDelete != autoDelete || !queueArgsEqual(existing.Args, args) {
-			return nil, errf(CodePreconditionFail, "queue %q already exists with different properties", name)
+		// Like RabbitMQ, an existing queue is checked for equivalence only;
+		// its arguments were validated when it was created.
+		if err := v.assertQueueEquivalent(existing, durable, exclusive, autoDelete, args); err != nil {
+			return nil, err
 		}
 		v.applyQueuePolicy(existing)
 		existing.Touch()
@@ -239,7 +244,10 @@ func (v *VHost) DeclareQueue(name string, passive, durable, exclusive, autoDelet
 		return existing, nil
 	}
 	if passive {
-		return nil, errf(CodeNotFound, "queue %q not found", name)
+		return nil, errf(CodeNotFound, "no queue '%s' in vhost '%s'", name, v.Name)
+	}
+	if err := validateQueueArgs(v.Name, name, args); err != nil {
+		return nil, err
 	}
 	if strArg(args["x-queue-type"]) == "stream" {
 		return nil, errf(CodeNotImplemented, "stream queues are not supported")
@@ -268,7 +276,7 @@ func (v *VHost) deleteQueue(name string, ifUnused, ifEmpty bool) *Error {
 	q, ok := v.queues[name]
 	if !ok {
 		v.mu.Unlock()
-		return errf(CodeNotFound, "queue %q not found", name)
+		return errf(CodeNotFound, "no queue '%s' in vhost '%s'", name, v.Name)
 	}
 	if ifUnused && q.HasConsumers() {
 		v.mu.Unlock()
@@ -329,7 +337,7 @@ func (v *VHost) DeleteExclusive(owner string) {
 func (v *VHost) PurgeQueue(name string) (int, *Error) {
 	q, ok := v.Queue(name)
 	if !ok {
-		return 0, errf(CodeNotFound, "queue %q not found", name)
+		return 0, errf(CodeNotFound, "no queue '%s' in vhost '%s'", name, v.Name)
 	}
 	return q.Purge(), nil
 }

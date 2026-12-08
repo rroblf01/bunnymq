@@ -314,7 +314,7 @@ func (c *amqpConn) handshakeFailure(err error) {
 	}
 	w := NewWriter()
 	w.U16(code)
-	w.ShortStr(text)
+	w.ShortStr(replyText(code, text))
 	w.U16(0)
 	w.U16(0)
 	_ = c.writeDirect(EncodeFrame(FrameMethod, 0, EncodeMethod(ClassConnection, ConnectionClose, w.Bytes())))
@@ -587,7 +587,7 @@ func (c *amqpConn) removeChannel(id uint16) {
 func (c *amqpConn) protocolError(code uint16, text string) {
 	w := NewWriter()
 	w.U16(code)
-	w.ShortStr(text)
+	w.ShortStr(replyText(code, text))
 	w.U16(0)
 	w.U16(0)
 	c.sendAndClose(EncodeFrame(FrameMethod, 0, EncodeMethod(ClassConnection, ConnectionClose, w.Bytes())))

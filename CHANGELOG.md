@@ -3,7 +3,7 @@
 ## Unreleased
 
 Correctness and drop-in release. Every change below was checked against
-RabbitMQ 4.3.8: AMQP 0-9-1 behaviour with the differential suite (22
+RabbitMQ 4.3.8: AMQP 0-9-1 behaviour with the differential suite (23
 scenarios), the management API with the HTTP differential (92 requests), and the
 image itself with the drop-in test.
 
@@ -56,6 +56,18 @@ image itself with the drop-in test.
   and `any-with-x` are supported, void values match on presence and numbers
   compare by value.
 - Concurrent metadata saves can no longer persist an older snapshot.
+- Redeclaring an exchange or queue follows RabbitMQ's equivalence rules:
+  passive declarations never compare properties (BunnyMQ answered 406 to a
+  passive declare of an existing exchange), exchanges compare only type, flags
+  and `alternate-exchange`, and queues compare their flags and RabbitMQ's list of
+  `x-*` arguments, so unknown arguments and `x-delivery-limit` no longer make a
+  redeclaration fail. Integers compare by value across AMQP integer types.
+- Channel and connection errors carry RabbitMQ's reply texts, e.g.
+  `PRECONDITION_FAILED - inequivalent arg 'durable' for queue 'q' in vhost '/':
+  received 'false' but current is 'true'`, `NOT_FOUND - no queue 'q' in vhost
+  '/'` and the `RESOURCE_LOCKED` exclusive-queue message.
+- A closed broker no longer rewrites its metadata when connections finish
+  closing after shutdown.
 - Queue arguments are validated like RabbitMQ (`x-message-ttl`, `x-expires`,
   `x-max-length`, `x-max-length-bytes`, `x-max-priority`, `x-overflow`,
   `x-queue-mode`, `x-queue-type`, `x-dead-letter-*`,

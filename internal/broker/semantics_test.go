@@ -437,3 +437,34 @@ func TestQueueTypeIsRecordedAsClassic(t *testing.T) {
 		t.Fatalf("redeclare without type: %v", err)
 	}
 }
+
+func TestRedeclareEquivalenceFollowsRabbitMQ(t *testing.T) {
+	_, v := newSemanticsBroker(t)
+	if _, err := v.DeclareExchange("x", "direct", false, true, false, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.DeclareExchange("x", "fanout", true, false, false, false, nil); err != nil {
+		t.Fatalf("passive declare compared properties: %v", err)
+	}
+	if _, err := v.DeclareExchange("x", "direct", false, true, false, false, model.Table{"x-foo": int32(1)}); err != nil {
+		t.Fatalf("unchecked exchange argument refused: %v", err)
+	}
+	_, err := v.DeclareExchange("x", "direct", false, false, false, false, nil)
+	if err == nil || err.Text != "inequivalent arg 'durable' for exchange 'x' in vhost '/': received 'false' but current is 'true'" {
+		t.Fatalf("durable mismatch = %v", err)
+	}
+
+	if _, err := v.DeclareQueue("q", false, true, false, false, model.Table{"x-message-ttl": int32(1000)}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.DeclareQueue("q", false, true, false, false, model.Table{"x-message-ttl": int64(1000), "x-foo": "bar", "x-delivery-limit": int32(3)}, ""); err != nil {
+		t.Fatalf("equivalent queue refused: %v", err)
+	}
+	_, err = v.DeclareQueue("q", false, true, false, false, nil, "")
+	if err == nil || err.Text != "inequivalent arg 'x-message-ttl' for queue 'q' in vhost '/': received none but current is the value '1000' of type 'signedint'" {
+		t.Fatalf("missing ttl = %v", err)
+	}
+	if _, err = v.DeclareQueue("q", false, true, true, false, model.Table{"x-message-ttl": int32(1000)}, ""); err == nil || err.Code != CodeResourceLocked {
+		t.Fatalf("exclusive mismatch = %v", err)
+	}
+}
