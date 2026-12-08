@@ -276,6 +276,7 @@ func runServe(cfgPath string) {
 	}))
 	m := &mgmt.Server{Broker: b, Config: cfg, Log: logger, Version: version}
 	serveHTTP("http", cfg.MGMTListen, nil, m.Handler())
+	serveHTTP("http/prometheus", cfg.PrometheusListen, nil, m.PrometheusHandler())
 
 	if startErr != nil {
 		logger.Error("cannot start", "error", startErr)

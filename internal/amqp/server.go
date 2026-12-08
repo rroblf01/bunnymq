@@ -554,6 +554,7 @@ func (c *amqpConn) openChannel(id uint16, r *Reader) *channel {
 	c.channels[id] = ch
 	c.chMu.Unlock()
 	c.srv.Broker.UpdateConnection(c.id, func(ci *broker.ConnectionInfo) { ci.Channels++ })
+	c.srv.Broker.Stats().ChannelsOpened.Add(1)
 	w := NewWriter()
 	w.LongStr(nil)
 	if err := c.send([][]byte{EncodeFrame(FrameMethod, id, EncodeMethod(ClassChannel, ChannelOpenOk, w.Bytes()))}); err != nil {
@@ -573,6 +574,7 @@ func (c *amqpConn) removeChannel(id uint16) {
 	c.chMu.Lock()
 	if _, ok := c.channels[id]; ok {
 		delete(c.channels, id)
+		c.srv.Broker.Stats().ChannelsClosed.Add(1)
 		c.srv.Broker.UpdateConnection(c.id, func(ci *broker.ConnectionInfo) {
 			if ci.Channels > 0 {
 				ci.Channels--
@@ -611,6 +613,7 @@ func (c *amqpConn) close() {
 		}
 		c.channels = make(map[uint16]*channel)
 		c.chMu.Unlock()
+		c.srv.Broker.Stats().ChannelsClosed.Add(uint64(len(chs)))
 		for _, ch := range chs {
 			ch.cleanup()
 		}

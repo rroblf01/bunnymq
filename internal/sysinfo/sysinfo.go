@@ -63,3 +63,12 @@ func meminfo(key string) uint64 {
 	}
 	return 0
 }
+
+// OpenFDs returns the number of open file descriptors, or 0 if unknown.
+func OpenFDs() int {
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		return 0
+	}
+	return len(entries)
+}

@@ -13,3 +13,12 @@ func DiskFree(path string) uint64 {
 	}
 	return st.Bavail * uint64(st.Bsize)
 }
+
+// MaxFDs returns the process's open file descriptor limit, or 0 if unknown.
+func MaxFDs() uint64 {
+	var rl syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &rl); err != nil {
+		return 0
+	}
+	return rl.Cur
+}

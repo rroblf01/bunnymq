@@ -90,6 +90,8 @@ fields.
   (`content_type`, `delivery_mode`, ...).
 - `GET /api/definitions` no longer exports `amq.*` exchanges and includes the
   cluster name, like RabbitMQ.
+- `/metrics` on the management port now serves the same `rabbitmq_*` metrics as
+  the Prometheus listener. The previous `bunnymq_*` metric names are gone.
 
 ### Added
 
@@ -144,6 +146,14 @@ fields.
   they can access (and only their own connections).
 - Queue, vhost and overview statistics include byte counts, policy, idle time
   and `message_stats` with per-second rates.
+- Prometheus endpoint on port 15692 (`prometheus.tcp.port`), as served by the
+  `rabbitmq_prometheus` plugin: `/metrics` (aggregated, or per object with
+  `prometheus.return_per_object_metrics = true`), `/metrics/per-object` and
+  `/metrics/detailed?family=queue_coarse_metrics|queue_consumer_count|queue_metrics`.
+  Metric names, types and labels follow RabbitMQ 4.3 (`rabbitmq_identity_info`,
+  `rabbitmq_queue_messages_ready`, `rabbitmq_global_messages_*`,
+  `rabbitmq_channel_messages_*`, connection, channel and queue churn,
+  memory, disk and file descriptors), so existing dashboards and alerts work.
 
 ### Security
 

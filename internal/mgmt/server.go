@@ -812,32 +812,8 @@ func (s *Server) handleVHostChannels(w http.ResponseWriter, r *http.Request) {
 	writeList(w, r, s.channels(r))
 }
 
+// handleMetrics serves the same RabbitMQ-style metrics as the Prometheus
+// listener, for deployments that scraped the management port.
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
-	var b strings.Builder
-	line := func(format string, args ...any) { fmt.Fprintf(&b, format+"\n", args...) }
-	line("# HELP bunnymq_up Whether the broker is running.")
-	line("# TYPE bunnymq_up gauge")
-	line("bunnymq_up 1")
-	line("# HELP bunnymq_connections Current client connections.")
-	line("# TYPE bunnymq_connections gauge")
-	line("bunnymq_connections %d", len(s.Broker.Connections()))
-	line("# HELP bunnymq_messages_published_total Messages published.")
-	line("# TYPE bunnymq_messages_published_total counter")
-	line("bunnymq_messages_published_total %d", s.Broker.Stats().Published.Load())
-	line("# HELP bunnymq_messages_delivered_total Messages delivered.")
-	line("# TYPE bunnymq_messages_delivered_total counter")
-	line("bunnymq_messages_delivered_total %d", s.Broker.Stats().Delivered.Load())
-	line("# HELP bunnymq_messages_acked_total Messages acknowledged.")
-	line("# TYPE bunnymq_messages_acked_total counter")
-	line("bunnymq_messages_acked_total %d", s.Broker.Stats().Acked.Load())
-	line("# HELP bunnymq_queue_messages_ready Ready messages per queue.")
-	line("# TYPE bunnymq_queue_messages_ready gauge")
-	for _, v := range s.Broker.VHosts() {
-		for _, q := range v.Queues() {
-			ready, _ := q.Depth()
-			line("bunnymq_queue_messages_ready{vhost=%q,queue=%q} %d", v.Name, q.Name, ready)
-		}
-	}
-	_, _ = io.WriteString(w, b.String())
+	s.writeMetrics(w, s.Config.PrometheusPerObject, "aggregated")
 }

@@ -207,7 +207,11 @@ func (ch *channel) Deliver(c *broker.Consumer, e model.Entry) error {
 		ch.mu.Unlock()
 		return err
 	}
-	ch.conn.srv.Broker.Stats().Delivered.Add(1)
+	st := ch.conn.srv.Broker.Stats()
+	st.Delivered.Add(1)
+	if e.Redelivered {
+		st.Redelivered.Add(1)
+	}
 	return nil
 }
 
@@ -775,6 +779,7 @@ func (ch *channel) handleBasic(methodID uint16, r *Reader) bool {
 			w := NewWriter()
 			w.ShortStr("")
 			_ = ch.sendMethod(ClassBasic, BasicGetEmpty, w.Bytes())
+			ch.conn.srv.Broker.Stats().GetEmpty.Add(1)
 			return true
 		}
 		var tag uint64
@@ -798,7 +803,12 @@ func (ch *channel) handleBasic(methodID uint16, r *Reader) bool {
 		w.U32(uint32(remaining))
 		prefix := EncodeFrame(FrameMethod, ch.id, EncodeMethod(ClassBasic, BasicGetOk, w.Bytes()))
 		_ = ch.sendContent(prefix, e.Message)
-		ch.conn.srv.Broker.Stats().Delivered.Add(1)
+		st := ch.conn.srv.Broker.Stats()
+		st.Delivered.Add(1)
+		st.Gets.Add(1)
+		if e.Redelivered {
+			st.Redelivered.Add(1)
+		}
 		return true
 
 	case BasicAck:
@@ -1039,6 +1049,7 @@ func (ch *channel) routePublish(p *pendingPublish) bool {
 		if e := ch.sendContent(prefix, msg); e != nil {
 			return false
 		}
+		ch.conn.srv.Broker.Stats().Returned.Add(1)
 	}
 	if confirm {
 		w := NewWriter()
@@ -1050,6 +1061,7 @@ func (ch *channel) routePublish(p *pendingPublish) bool {
 			_ = ch.sendMethod(ClassBasic, BasicNack, w.Bytes())
 		} else {
 			_ = ch.sendMethod(ClassBasic, BasicAck, w.Bytes())
+			ch.conn.srv.Broker.Stats().Confirmed.Add(1)
 		}
 	}
 	return true

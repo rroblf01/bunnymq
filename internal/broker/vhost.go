@@ -234,6 +234,7 @@ func (v *VHost) DeclareQueue(name string, passive, durable, exclusive, autoDelet
 		}
 		v.applyQueuePolicy(existing)
 		existing.Touch()
+		v.broker.stats.QueuesDeclared.Add(1)
 		return existing, nil
 	}
 	if passive {
@@ -250,6 +251,8 @@ func (v *VHost) DeclareQueue(name string, passive, durable, exclusive, autoDelet
 	v.mu.Lock()
 	v.queues[name] = q
 	v.mu.Unlock()
+	v.broker.stats.QueuesDeclared.Add(1)
+	v.broker.stats.QueuesCreated.Add(1)
 	v.broker.save()
 	return q, nil
 }
@@ -278,6 +281,7 @@ func (v *VHost) deleteQueue(name string, ifUnused, ifEmpty bool) *Error {
 		}
 	}
 	delete(v.queues, name)
+	v.broker.stats.QueuesDeleted.Add(1)
 	v.mu.Unlock()
 
 	q.Close()
@@ -489,7 +493,15 @@ func (v *VHost) publish(exchangeName, routingKey string, msg *model.Message, acc
 			cur = next
 		}
 	}
-	v.broker.stats.Published.Add(1)
+	if accept == nil {
+		// Client publishes only: dead-lettered messages are not counted.
+		v.broker.stats.Published.Add(1)
+		if len(queues) == 0 {
+			v.broker.stats.Unroutable.Add(1)
+		} else {
+			v.broker.stats.Routed.Add(1)
+		}
+	}
 	for _, q := range queues {
 		if accept != nil && !accept(q) {
 			continue

@@ -26,6 +26,26 @@ type Stats struct {
 	Published atomic.Uint64
 	Delivered atomic.Uint64
 	Acked     atomic.Uint64
+
+	// The counters below back RabbitMQ's Prometheus metrics.
+	Routed            atomic.Uint64 // client publishes routed to a queue
+	Unroutable        atomic.Uint64 // client publishes routed nowhere
+	Returned          atomic.Uint64 // unroutable mandatory publishes returned
+	Confirmed         atomic.Uint64 // publisher confirms sent
+	Redelivered       atomic.Uint64 // deliveries with the redelivered flag
+	Gets              atomic.Uint64 // successful basic.get
+	GetEmpty          atomic.Uint64 // basic.get on an empty queue
+	ConnectionsOpened atomic.Uint64
+	ConnectionsClosed atomic.Uint64
+	ChannelsOpened    atomic.Uint64
+	ChannelsClosed    atomic.Uint64
+	QueuesDeclared    atomic.Uint64
+	QueuesCreated     atomic.Uint64
+	QueuesDeleted     atomic.Uint64
+
+	DeadLetteredExpired  atomic.Uint64
+	DeadLetteredMaxlen   atomic.Uint64
+	DeadLetteredRejected atomic.Uint64
 }
 
 // ConnectionInfo is a management-facing view of a client connection.
@@ -265,6 +285,7 @@ func (b *Broker) RegisterConnection(info ConnectionInfo) uint64 {
 	b.mu.Lock()
 	b.conns[id] = &info
 	b.mu.Unlock()
+	b.stats.ConnectionsOpened.Add(1)
 	return id
 }
 
@@ -297,8 +318,12 @@ func (b *Broker) CloseConnection(id uint64, reason string) bool {
 // UnregisterConnection removes a connection from the registry.
 func (b *Broker) UnregisterConnection(id uint64) {
 	b.mu.Lock()
+	_, ok := b.conns[id]
 	delete(b.conns, id)
 	b.mu.Unlock()
+	if ok {
+		b.stats.ConnectionsClosed.Add(1)
+	}
 }
 
 // RegisterSubscription adds a protocol subscription or link to the registry.

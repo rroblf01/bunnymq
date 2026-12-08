@@ -1079,6 +1079,15 @@ func (q *Queue) deadLetter(e model.Entry, reason string) {
 	msg.Exchange = dlx
 	msg.RoutingKey = key
 	q.VHost.publishDeadLetter(dlx, key, msg)
+	st := &q.VHost.broker.stats
+	switch reason {
+	case "expired":
+		st.DeadLetteredExpired.Add(1)
+	case "maxlen":
+		st.DeadLetteredMaxlen.Add(1)
+	case "rejected":
+		st.DeadLetteredRejected.Add(1)
+	}
 }
 
 func asTable(v any) model.Table {
