@@ -15,14 +15,15 @@ services:
       - "15672:15672"
       - "15674:15674"
       - "15675:15675"
+      - "15692:15692"
     environment:
       BUNNYMQ_LOG_LEVEL: info
     volumes:
-      - bunnymq-data:/var/lib/bunnymq
+      - bunnymq-data:/var/lib/rabbitmq
     healthcheck:
-      test: ["CMD", "/bunnymq", "healthcheck"]
+      test: rabbitmq-diagnostics -q ping
       interval: 30s
-      timeout: 3s
+      timeout: 5s
       retries: 3
     restart: unless-stopped
 

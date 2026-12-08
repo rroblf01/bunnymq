@@ -209,6 +209,22 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+func (s *Server) handleCLIAuthenticate(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		User     string `json:"user"`
+		Password string `json:"password"`
+	}
+	if err := readBody(r, &req); err != nil {
+		badRequest(w, err.Error())
+		return
+	}
+	if !s.Broker.Auth().Authenticate(req.User, req.Password, remoteAddr("127.0.0.1:0")) {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "not_authorised", "reason": "Login failed"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"name": req.User})
+}
+
 // isManagementUser reports whether a user may use the management API at all:
 // like RabbitMQ, it needs one of the management tags.
 func (s *Server) isManagementUser(user string) bool {
@@ -218,7 +234,31 @@ func (s *Server) isManagementUser(user string) bool {
 }
 
 func (s *Server) isAdmin(user string) bool {
-	return s.Broker.Auth().HasTag(user, auth.TagAdministrator)
+	return user == CLIUser || s.Broker.Auth().HasTag(user, auth.TagAdministrator)
+}
+
+// CLIUser is the identity of requests made through the local control socket
+// by rabbitmqctl and the other command line tools. It contains a colon, so no
+// HTTP Basic credentials can ever claim it.
+const CLIUser = "rabbitmq-cli:local"
+
+// TrustedHandler serves the management API without authentication, as an
+// administrator. It is only exposed on the control socket inside the data
+// directory, which, like RabbitMQ's Erlang cookie, only the broker's own user
+// (and root) can reach.
+func (s *Server) TrustedHandler() http.Handler {
+	rt := &router{s: s}
+	s.routes(rt)
+	// rabbitmqctl authenticate_user checks a password without logging in.
+	rt.handle(http.MethodPost, "cli/authenticate", accessAdmin, s.handleCLIAuthenticate)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r = r.WithContext(context.WithValue(r.Context(), userKey, CLIUser))
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			rt.ServeHTTP(w, r)
+			return
+		}
+		notFound(w)
+	})
 }
 
 func remoteAddr(s string) netAddr { return netAddr(s) }

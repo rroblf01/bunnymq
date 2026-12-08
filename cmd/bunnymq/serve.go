@@ -278,6 +278,17 @@ func runServe(cfgPath string) {
 	serveHTTP("http", cfg.MGMTListen, nil, m.Handler())
 	serveHTTP("http/prometheus", cfg.PrometheusListen, nil, m.PrometheusHandler())
 
+	if startErr == nil {
+		ln, path, err := listenControl(cfg.DataDir)
+		if err != nil {
+			startErr = fmt.Errorf("control socket %s: %w", path, err)
+		} else {
+			srv := &http.Server{Handler: m.TrustedHandler(), ReadHeaderTimeout: 10 * time.Second}
+			httpServers = append(httpServers, srv)
+			defer os.Remove(path)
+			go func() { _ = srv.Serve(ln) }()
+		}
+	}
 	if startErr != nil {
 		logger.Error("cannot start", "error", startErr)
 		b.Close()

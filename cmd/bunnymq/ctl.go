@@ -1,0 +1,893 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/rroblf01/bunnymq/internal/config"
+)
+
+// Exit codes used by RabbitMQ's command line tools (sysexits.h).
+const (
+	exitOK          = 0
+	exitUsage       = 64
+	exitDataErr     = 65
+	exitUnavailable = 69
+	exitSoftware    = 70
+	exitTempFail    = 75
+)
+
+// cliOpts holds the global and command options of rabbitmqctl and friends.
+type cliOpts struct {
+	tool      string
+	quiet     bool
+	silent    bool
+	noHeaders bool
+	node      string
+	timeout   time.Duration
+	vhost     string
+	formatter string
+	flags     map[string]string
+	args      []string
+}
+
+// valueFlags take an argument; every other flag is boolean.
+var valueFlags = map[string]string{
+	"-n": "node", "--node": "node", "-t": "timeout", "--timeout": "timeout",
+	"-p": "vhost", "--vhost": "vhost", "--formatter": "formatter",
+	"--erlang-cookie": "erlang-cookie", "--priority": "priority", "--apply-to": "apply-to",
+	"--description": "description", "--tags": "tags", "--default-queue-type": "default-queue-type",
+	"--within": "within", "--unit": "unit",
+}
+
+func parseCLI(tool string, argv []string) *cliOpts {
+	o := &cliOpts{tool: tool, timeout: 60 * time.Second, vhost: "/", flags: map[string]string{}}
+	for i := 0; i < len(argv); i++ {
+		a := argv[i]
+		if a == "--" {
+			o.args = append(o.args, argv[i+1:]...)
+			break
+		}
+		if !strings.HasPrefix(a, "-") || a == "-" {
+			o.args = append(o.args, a)
+			continue
+		}
+		name, value, hasValue := strings.Cut(a, "=")
+		if key, ok := valueFlags[name]; ok {
+			if !hasValue {
+				if i+1 >= len(argv) {
+					usageError(o, "option "+name+" requires a value")
+				}
+				i++
+				value = argv[i]
+			}
+			o.flags[key] = value
+			continue
+		}
+		switch name {
+		case "-q", "--quiet":
+			o.quiet = true
+		case "-s", "--silent":
+			o.quiet, o.silent = true, true
+		case "--no-table-headers":
+			o.noHeaders = true
+		default:
+			o.flags[strings.TrimLeft(name, "-")] = "true"
+		}
+	}
+	if v := o.flags["vhost"]; v != "" {
+		o.vhost = v
+	}
+	o.node = o.flags["node"]
+	o.formatter = o.flags["formatter"]
+	if t := o.flags["timeout"]; t != "" {
+		if secs, err := strconv.ParseFloat(t, 64); err == nil {
+			o.timeout = time.Duration(secs * float64(time.Second))
+		}
+	}
+	return o
+}
+
+func (o *cliOpts) json() bool { return o.formatter == "json" }
+
+// info prints an informational line, suppressed by --quiet like RabbitMQ.
+func (o *cliOpts) info(format string, args ...any) {
+	if !o.quiet && !o.json() {
+		fmt.Printf(format+"\n", args...)
+	}
+}
+
+func usageError(o *cliOpts, msg string) {
+	fmt.Fprintf(os.Stderr, "Error: %s\nUsage: %s [--node <node>] [--quiet] [--timeout <seconds>] <command> [<args>]\n", msg, o.tool)
+	os.Exit(exitUsage)
+}
+
+func fail(code int, format string, args ...any) {
+	fmt.Fprintf(os.Stderr, "Error:\n"+format+"\n", args...)
+	os.Exit(code)
+}
+
+// cli is one command line tool session.
+type cli struct {
+	o    *cliOpts
+	cfg  *config.Config
+	c    *ctlClient
+	node string
+}
+
+func newCLI(tool string, argv []string) *cli {
+	o := parseCLI(tool, argv)
+	cfg, err := config.Load("")
+	if err != nil {
+		fail(exitSoftware, "configuration: %v", err)
+	}
+	node := o.node
+	if node == "" {
+		node = cfg.NodeName
+	}
+	return &cli{o: o, cfg: cfg, c: newCtlClient(cfg, o.timeout), node: node}
+}
+
+// do calls the management API and exits with RabbitMQ-style errors.
+func (x *cli) do(method, path string, body, out any) {
+	if err := x.c.call(method, path, body, out); err != nil {
+		x.exitErr(err)
+	}
+}
+
+func (x *cli) exitErr(err error) {
+	if errors.Is(err, errNodeDown) {
+		fmt.Fprintf(os.Stderr, "Error: unable to perform an operation on node '%s'. Please see diagnostics information and suggestions below.\n\n"+
+			"Most common reasons for this are:\n\n * The node is not running\n * The control socket %s is not reachable from this user\n",
+			x.node, x.c.path)
+		os.Exit(exitUnavailable)
+	}
+	var ae *apiError
+	if errors.As(err, &ae) && ae.status == http.StatusNotFound {
+		fail(exitDataErr, "%s", ae.reason)
+	}
+	fail(exitSoftware, "%v", err)
+}
+
+func (x *cli) need(n int, usage string) {
+	if len(x.o.args)-1 < n {
+		usageError(x.o, "usage: "+x.o.tool+" "+usage)
+	}
+}
+
+// arg returns positional argument i (the command is argument 0).
+func (x *cli) arg(i int) string {
+	if i < len(x.o.args) {
+		return x.o.args[i]
+	}
+	return ""
+}
+
+// table prints rows as RabbitMQ does: tab-separated with a header line, or a
+// JSON array of objects with --formatter json.
+func (x *cli) table(cols []string, rows []map[string]any) {
+	if x.o.json() {
+		out := make([]map[string]any, 0, len(rows))
+		for _, r := range rows {
+			obj := map[string]any{}
+			for _, c := range cols {
+				obj[c] = r[c]
+			}
+			out = append(out, obj)
+		}
+		writeJSONOut(out)
+		return
+	}
+	if !x.o.silent && !x.o.noHeaders {
+		fmt.Println(strings.Join(cols, "\t"))
+	}
+	for _, r := range rows {
+		vals := make([]string, len(cols))
+		for i, c := range cols {
+			vals[i] = formatValue(r[c])
+		}
+		fmt.Println(strings.Join(vals, "\t"))
+	}
+}
+
+func writeJSONOut(v any) {
+	data, _ := json.Marshal(v)
+	fmt.Println(string(data))
+}
+
+func formatValue(v any) string {
+	switch x := v.(type) {
+	case nil:
+		return ""
+	case string:
+		return x
+	case json.Number:
+		return x.String()
+	case bool:
+		return strconv.FormatBool(x)
+	case []any:
+		parts := make([]string, len(x))
+		for i, p := range x {
+			parts[i] = formatValue(p)
+		}
+		return "[" + strings.Join(parts, ", ") + "]"
+	}
+	data, _ := json.Marshal(v)
+	return string(data)
+}
+
+// columns returns the requested columns or the defaults.
+func (x *cli) columns(from int, defaults ...string) []string {
+	if len(x.o.args) > from {
+		var cols []string
+		for _, a := range x.o.args[from:] {
+			for _, c := range strings.Split(a, ",") {
+				if c = strings.TrimSpace(c); c != "" {
+					cols = append(cols, c)
+				}
+			}
+		}
+		return cols
+	}
+	return defaults
+}
+
+func (x *cli) list(path string) []map[string]any {
+	var rows []map[string]any
+	x.do(http.MethodGet, path, nil, &rows)
+	return rows
+}
+
+func runRabbitmqctl(argv []string) {
+	x := newCLI("rabbitmqctl", argv)
+	if len(x.o.args) == 0 {
+		usageError(x.o, "no command given")
+	}
+	vh := x.o.vhost
+	switch cmd := x.arg(0); cmd {
+	case "status":
+		x.status()
+	case "cluster_status":
+		x.clusterStatus()
+	case "await_startup":
+		x.awaitStartup()
+	case "version":
+		var ov map[string]any
+		x.do(http.MethodGet, "/api/overview", nil, &ov)
+		fmt.Println(formatValue(ov["rabbitmq_version"]))
+	case "ping", "node_health_check":
+		x.ping()
+
+	case "list_queues":
+		x.o.info("Timeout: %.1f seconds ...\nListing queues for vhost %s ...", x.o.timeout.Seconds(), vh)
+		rows := x.list("/api/queues/" + esc(vh))
+		for _, r := range rows {
+			r["pid"] = "<" + x.node + ".1.0.0>"
+			r["messages_ram"] = r["messages"]
+			r["messages_ready_ram"] = r["messages_ready"]
+			r["messages_unacknowledged_ram"] = r["messages_unacknowledged"]
+		}
+		x.table(x.columns(1, "name", "messages"), rows)
+	case "list_exchanges":
+		x.o.info("Listing exchanges for vhost %s ...", vh)
+		x.table(x.columns(1, "name", "type"), x.list("/api/exchanges/"+esc(vh)))
+	case "list_bindings":
+		x.o.info("Listing bindings for vhost %s...", vh)
+		rows := x.list("/api/bindings/" + esc(vh))
+		for _, r := range rows {
+			r["source_name"], r["source_kind"] = r["source"], "exchange"
+			r["destination_name"], r["destination_kind"] = r["destination"], r["destination_type"]
+		}
+		x.table(x.columns(1, "source_name", "source_kind", "destination_name", "destination_kind", "routing_key", "arguments"), rows)
+	case "list_users":
+		x.o.info("Listing users ...")
+		x.table([]string{"user", "tags"}, renameKey(x.list("/api/users"), "name", "user"))
+	case "list_vhosts":
+		x.o.info("Listing vhosts ...")
+		x.table(x.columns(1, "name"), x.list("/api/vhosts"))
+	case "list_permissions":
+		x.o.info("Listing permissions for vhost \"%s\" ...", vh)
+		x.table([]string{"user", "configure", "write", "read"}, x.list("/api/vhosts/"+esc(vh)+"/permissions"))
+	case "list_user_permissions":
+		x.need(1, "list_user_permissions <username>")
+		x.o.info("Listing permissions for user \"%s\" ...", x.arg(1))
+		x.table([]string{"vhost", "configure", "write", "read"}, x.list("/api/users/"+esc(x.arg(1))+"/permissions"))
+	case "list_connections":
+		x.o.info("Listing connections ...")
+		x.table(x.columns(1, "user", "peer_host", "peer_port", "state"), x.list("/api/connections"))
+	case "list_channels":
+		x.o.info("Listing channels ...")
+		rows := x.list("/api/channels")
+		for _, r := range rows {
+			r["pid"] = r["name"]
+		}
+		x.table(x.columns(1, "pid", "user", "consumer_count", "messages_unacknowledged"), rows)
+	case "list_consumers":
+		x.o.info("Listing consumers in vhost %s ...", vh)
+		rows := x.list("/api/consumers/" + esc(vh))
+		for _, r := range rows {
+			if q, ok := r["queue"].(map[string]any); ok {
+				r["queue_name"] = q["name"]
+			}
+			if ch, ok := r["channel_details"].(map[string]any); ok {
+				r["channel_pid"] = ch["name"]
+			}
+		}
+		x.table(x.columns(1, "queue_name", "channel_pid", "consumer_tag", "ack_required", "prefetch_count", "active", "arguments"), rows)
+	case "list_policies":
+		x.o.info("Listing policies for vhost \"%s\" ...", vh)
+		x.table([]string{"vhost", "name", "pattern", "apply-to", "definition", "priority"}, x.list("/api/policies/"+esc(vh)))
+	case "list_global_parameters":
+		x.o.info("Listing global runtime parameters ...")
+		x.table([]string{"name", "value"}, x.list("/api/global-parameters"))
+	case "list_feature_flags":
+		x.o.info("Listing feature flags ...")
+		x.table(x.columns(1, "name", "state"), x.list("/api/feature-flags"))
+	case "enable_feature_flag":
+		x.need(1, "enable_feature_flag <name|all>")
+		x.o.info("Enabling feature flag \"%s\" ...", x.arg(1))
+		if x.arg(1) != "all" {
+			x.do(http.MethodPut, "/api/feature-flags/"+esc(x.arg(1))+"/enable", map[string]any{}, nil)
+		}
+	case "list_parameters", "list_operator_policies", "list_topic_permissions", "list_vhost_limits", "list_user_limits":
+		x.table([]string{"name"}, nil)
+
+	case "add_user":
+		x.need(2, "add_user <username> <password>")
+		x.o.info("Adding user \"%s\" ...", x.arg(1))
+		if err := x.c.call(http.MethodGet, "/api/users/"+esc(x.arg(1)), nil, nil); err == nil {
+			fail(exitSoftware, "User \"%s\" already exists", x.arg(1))
+		}
+		x.do(http.MethodPut, "/api/users/"+esc(x.arg(1)), map[string]any{"password": x.arg(2), "tags": ""}, nil)
+		x.o.info("Done. Don't forget to grant the user permissions to some virtual hosts! See 'rabbitmqctl help set_permissions' to learn more.")
+	case "delete_user":
+		x.need(1, "delete_user <username>")
+		x.o.info("Deleting user \"%s\" ...", x.arg(1))
+		x.do(http.MethodDelete, "/api/users/"+esc(x.arg(1)), nil, nil)
+	case "change_password":
+		x.need(2, "change_password <username> <password>")
+		x.o.info("Changing password for user \"%s\" ...", x.arg(1))
+		var u map[string]any
+		x.do(http.MethodGet, "/api/users/"+esc(x.arg(1)), nil, &u)
+		x.do(http.MethodPut, "/api/users/"+esc(x.arg(1)), map[string]any{"password": x.arg(2), "tags": u["tags"]}, nil)
+	case "clear_password":
+		x.need(1, "clear_password <username>")
+		x.o.info("Clearing password for user \"%s\" ...", x.arg(1))
+		var u map[string]any
+		x.do(http.MethodGet, "/api/users/"+esc(x.arg(1)), nil, &u)
+		x.do(http.MethodPut, "/api/users/"+esc(x.arg(1)), map[string]any{"password_hash": "", "tags": u["tags"]}, nil)
+	case "authenticate_user":
+		x.need(2, "authenticate_user <username> <password>")
+		x.o.info("Authenticating user \"%s\" ...", x.arg(1))
+		if err := x.c.call(http.MethodPost, "/api/cli/authenticate", map[string]any{"user": x.arg(1), "password": x.arg(2)}, nil); err != nil {
+			var ae *apiError
+			if errors.As(err, &ae) && ae.status == http.StatusUnauthorized {
+				fail(exitDataErr, "Error: failed to authenticate user \"%s\"\nUser \"%s\" can't be authenticated", x.arg(1), x.arg(1))
+			}
+			x.exitErr(err)
+		}
+		x.o.info("Success")
+	case "set_user_tags":
+		x.need(1, "set_user_tags <username> <tag> [...]")
+		tags := x.o.args[2:]
+		x.o.info("Setting tags for user \"%s\" to [%s] ...", x.arg(1), strings.Join(tags, ", "))
+		x.do(http.MethodGet, "/api/users/"+esc(x.arg(1)), nil, nil)
+		x.do(http.MethodPut, "/api/users/"+esc(x.arg(1)), map[string]any{"tags": strings.Join(tags, ",")}, nil)
+	case "set_permissions":
+		x.need(4, "set_permissions [-p <vhost>] <username> <conf> <write> <read>")
+		x.o.info("Setting permissions for user \"%s\" in vhost \"%s\" ...", x.arg(1), vh)
+		if err := x.c.call(http.MethodGet, "/api/users/"+esc(x.arg(1)), nil, nil); err != nil {
+			var ae *apiError
+			if errors.As(err, &ae) && ae.status == http.StatusNotFound {
+				fail(exitDataErr, "User \"%s\" does not exist", x.arg(1))
+			}
+			x.exitErr(err)
+		}
+		x.do(http.MethodPut, "/api/permissions/"+esc(vh)+"/"+esc(x.arg(1)),
+			map[string]any{"configure": x.arg(2), "write": x.arg(3), "read": x.arg(4)}, nil)
+	case "clear_permissions":
+		x.need(1, "clear_permissions [-p <vhost>] <username>")
+		x.o.info("Clearing permissions for user \"%s\" in vhost \"%s\" ...", x.arg(1), vh)
+		x.do(http.MethodDelete, "/api/permissions/"+esc(vh)+"/"+esc(x.arg(1)), nil, nil)
+	case "add_vhost":
+		x.need(1, "add_vhost <vhost> [--description <text>] [--tags <tags>] [--default-queue-type <type>]")
+		x.o.info("Adding vhost \"%s\" ...", x.arg(1))
+		x.do(http.MethodPut, "/api/vhosts/"+esc(x.arg(1)), map[string]any{
+			"description": x.o.flags["description"], "tags": x.o.flags["tags"],
+			"default_queue_type": x.o.flags["default-queue-type"],
+		}, nil)
+	case "delete_vhost":
+		x.need(1, "delete_vhost <vhost>")
+		x.o.info("Deleting vhost \"%s\" ...", x.arg(1))
+		x.do(http.MethodDelete, "/api/vhosts/"+esc(x.arg(1)), nil, nil)
+	case "set_policy":
+		x.need(3, "set_policy [-p <vhost>] [--priority <n>] [--apply-to <kind>] <name> <pattern> <definition>")
+		priority := 0
+		if p := x.o.flags["priority"]; p != "" {
+			priority, _ = strconv.Atoi(p)
+		}
+		applyTo := x.o.flags["apply-to"]
+		if applyTo == "" {
+			applyTo = "all"
+		}
+		var def map[string]any
+		if err := json.Unmarshal([]byte(x.arg(3)), &def); err != nil {
+			fail(exitDataErr, "Could not parse JSON document: %v", err)
+		}
+		x.o.info("Setting policy \"%s\" for pattern \"%s\" to \"%s\" with priority \"%d\" for vhost \"%s\" ...", x.arg(1), x.arg(2), x.arg(3), priority, vh)
+		x.do(http.MethodPut, "/api/policies/"+esc(vh)+"/"+esc(x.arg(1)), map[string]any{
+			"pattern": x.arg(2), "definition": def, "priority": priority, "apply-to": applyTo,
+		}, nil)
+	case "clear_policy":
+		x.need(1, "clear_policy [-p <vhost>] <name>")
+		x.o.info("Clearing policy \"%s\" on vhost \"%s\" ...", x.arg(1), vh)
+		x.do(http.MethodDelete, "/api/policies/"+esc(vh)+"/"+esc(x.arg(1)), nil, nil)
+	case "purge_queue":
+		x.need(1, "purge_queue [-p <vhost>] <queue>")
+		x.o.info("Purging queue '%s' in vhost '%s' ...", x.arg(1), vh)
+		x.do(http.MethodDelete, "/api/queues/"+esc(vh)+"/"+esc(x.arg(1))+"/contents", nil, nil)
+	case "delete_queue":
+		x.need(1, "delete_queue [-p <vhost>] <queue> [--if-empty] [--if-unused]")
+		x.o.info("Deleting queue '%s' on vhost '%s' ...", x.arg(1), vh)
+		var q map[string]any
+		x.do(http.MethodGet, "/api/queues/"+esc(vh)+"/"+esc(x.arg(1)), nil, &q)
+		query := []string{}
+		if x.o.flags["if-empty"] == "true" || x.o.flags["e"] == "true" {
+			query = append(query, "if-empty=true")
+		}
+		if x.o.flags["if-unused"] == "true" || x.o.flags["u"] == "true" {
+			query = append(query, "if-unused=true")
+		}
+		path := "/api/queues/" + esc(vh) + "/" + esc(x.arg(1))
+		if len(query) > 0 {
+			path += "?" + strings.Join(query, "&")
+		}
+		x.do(http.MethodDelete, path, nil, nil)
+		x.o.info("Queue was successfully deleted with %s messages", formatValue(q["messages"]))
+	case "set_cluster_name":
+		x.need(1, "set_cluster_name <name>")
+		x.o.info("Setting cluster name to %s ...", x.arg(1))
+		x.do(http.MethodPut, "/api/cluster-name", map[string]any{"name": x.arg(1)}, nil)
+	case "close_connection":
+		x.need(2, "close_connection <connection name> <reason>")
+		x.o.info("Closing connection %s, reason: %s...", x.arg(1), x.arg(2))
+		x.closeConnection(x.arg(1), x.arg(2))
+	case "close_all_connections":
+		x.need(1, "close_all_connections [-p <vhost>] <reason>")
+		x.o.info("Closing all connections ...")
+		path := "/api/connections"
+		if x.o.flags["vhost"] != "" {
+			path = "/api/vhosts/" + esc(vh) + "/connections"
+		}
+		for _, c := range x.list(path) {
+			x.closeConnection(formatValue(c["name"]), x.arg(1))
+		}
+	case "import_definitions":
+		x.need(1, "import_definitions <file>")
+		x.o.info("Importing definitions in JSON from a file at \"%s\" ...", x.arg(1))
+		data, err := readInput(x.arg(1))
+		if err != nil {
+			fail(exitDataErr, "%v", err)
+		}
+		x.do(http.MethodPost, "/api/definitions", json.RawMessage(data), nil)
+		x.o.info("Successfully started definition import. This process is asynchronous and can take some time.")
+	case "export_definitions":
+		x.need(1, "export_definitions <file|->")
+		var defs json.RawMessage
+		x.do(http.MethodGet, "/api/definitions", nil, &defs)
+		if x.arg(1) == "-" {
+			fmt.Println(string(defs))
+			return
+		}
+		x.o.info("Exporting definitions in JSON to a file at \"%s\" ...", x.arg(1))
+		if err := os.WriteFile(x.arg(1), append(defs, '\n'), 0o600); err != nil {
+			fail(exitSoftware, "%v", err)
+		}
+	case "stop", "shutdown":
+		x.stop(cmd)
+	default:
+		x.unsupported(cmd)
+	}
+}
+
+func (x *cli) unsupported(cmd string) {
+	switch cmd {
+	case "join_cluster", "forget_cluster_node", "update_cluster_nodes", "change_cluster_node_type",
+		"reset", "force_reset", "stop_app", "start_app", "rename_cluster_node", "eval", "trace_on", "trace_off":
+		fail(exitUsage, "'%s' is not supported by BunnyMQ, which runs as a single node", cmd)
+	}
+	usageError(x.o, fmt.Sprintf("command '%s' not found", cmd))
+}
+
+func renameKey(rows []map[string]any, from, to string) []map[string]any {
+	for _, r := range rows {
+		r[to] = r[from]
+	}
+	return rows
+}
+
+func readInput(path string) ([]byte, error) {
+	if path == "-" {
+		return io.ReadAll(os.Stdin)
+	}
+	return os.ReadFile(path)
+}
+
+func (x *cli) closeConnection(name, reason string) {
+	req, _ := http.NewRequest(http.MethodDelete, "http://localhost/api/connections/"+esc(name), nil)
+	req.Header.Set("X-Reason", reason)
+	res, err := x.c.http.Do(req)
+	if err != nil {
+		x.exitErr(errNodeDown)
+	}
+	res.Body.Close()
+	if res.StatusCode == http.StatusNotFound {
+		fail(exitDataErr, "connection %s not found", name)
+	}
+}
+
+func (x *cli) ping() {
+	x.o.info("Will ping %s. This only checks if the OS process is running and registered with epmd. Timeout: %d ms.", x.node, x.o.timeout.Milliseconds())
+	if err := x.c.call(http.MethodGet, "/api/overview", nil, nil); err != nil {
+		fmt.Fprintf(os.Stderr, "Error:\nFailed to connect and authenticate to %s in %d ms\n", x.node, x.o.timeout.Milliseconds())
+		os.Exit(exitUnavailable)
+	}
+	if x.o.json() {
+		writeJSONOut(map[string]any{"result": "ok"})
+		return
+	}
+	fmt.Println("Ping succeeded")
+}
+
+// awaitStartup polls the control socket until the broker answers, up to the
+// timeout (300 s by default, as in RabbitMQ).
+func (x *cli) awaitStartup() {
+	timeout := x.o.timeout
+	if x.o.flags["timeout"] == "" {
+		timeout = 300 * time.Second
+	}
+	x.o.info("Will wait for the RabbitMQ application to boot on node %s ...", x.node)
+	deadline := time.Now().Add(timeout)
+	for {
+		if err := x.c.call(http.MethodGet, "/api/overview", nil, nil); err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			fmt.Fprintf(os.Stderr, "Error:\nRabbitMQ did not start on node %s within %s\n", x.node, timeout)
+			os.Exit(exitTempFail)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+func (x *cli) stop(cmd string) {
+	var nodes []map[string]any
+	x.do(http.MethodGet, "/api/nodes", nil, &nodes)
+	if len(nodes) == 0 {
+		x.exitErr(errNodeDown)
+	}
+	pid, err := strconv.Atoi(formatValue(nodes[0]["os_pid"]))
+	if err != nil {
+		fail(exitSoftware, "cannot find the broker process")
+	}
+	x.o.info("Stopping and halting node %s ...", x.node)
+	if cmd == "shutdown" {
+		x.o.info("Shutting down RabbitMQ node %s running at PID %d", x.node, pid)
+	}
+	if err := syscall.Kill(pid, syscall.SIGTERM); err != nil {
+		fail(exitSoftware, "cannot stop the broker: %v", err)
+	}
+	for i := 0; i < int(x.o.timeout/(100*time.Millisecond)); i++ {
+		if syscall.Kill(pid, 0) != nil {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+type statusData struct {
+	overview map[string]any
+	node     map[string]any
+}
+
+func (x *cli) fetchStatus() statusData {
+	var sd statusData
+	x.do(http.MethodGet, "/api/overview", nil, &sd.overview)
+	x.do(http.MethodGet, "/api/nodes/"+esc(formatValue(sd.overview["node"])), nil, &sd.node)
+	return sd
+}
+
+func (x *cli) status() {
+	sd := x.fetchStatus()
+	if x.o.json() {
+		writeJSONOut(map[string]any{
+			"pid": sd.node["os_pid"], "os": "Linux", "uptime": sd.node["uptime"],
+			"rabbitmq_version": sd.overview["rabbitmq_version"], "product_name": sd.overview["product_name"],
+			"product_version": sd.overview["product_version"], "erlang_version": "none",
+			"node_name": sd.overview["node"], "is_under_maintenance": false,
+			"enabled_plugins": sd.node["enabled_plugins"], "listeners": sd.overview["listeners"],
+			"memory":                         map[string]any{"total": map[string]any{"rss": sd.node["mem_used"]}},
+			"vm_memory_high_watermark_limit": sd.node["mem_limit"], "disk_free": sd.node["disk_free"],
+			"disk_free_limit": sd.node["disk_free_limit"], "alarms": []any{},
+			"data_directory": sd.node["db_dir"], "config_files": []any{}, "log_files": []any{"<stdout>"},
+		})
+		return
+	}
+	x.o.info("Status of node %s ...", x.node)
+	uptime, _ := strconv.ParseFloat(formatValue(sd.node["uptime"]), 64)
+	fmt.Printf("Runtime\n\nOS PID: %s\nOS: Linux\nUptime (seconds): %d\nIs under maintenance?: false\n"+
+		"RabbitMQ version: %s\nRabbitMQ release series support status: see https://www.rabbitmq.com/release-information\n"+
+		"Node name: %s\nErlang configuration: none (BunnyMQ is written in Go)\nCrypto library: %s\nErlang processes: %s used, %s limit\n\n",
+		formatValue(sd.node["os_pid"]), int(uptime/1000), formatValue(sd.overview["rabbitmq_version"]),
+		formatValue(sd.overview["node"]), formatValue(sd.node["crypto_lib_version"]),
+		formatValue(sd.node["proc_used"]), formatValue(sd.node["proc_total"]))
+	fmt.Printf("Plugins\n\nEnabled plugin file: %s\nEnabled plugins:\n\n", config.EnabledPluginsFile())
+	for _, p := range anyList(sd.node["enabled_plugins"]) {
+		fmt.Printf(" * %s\n", formatValue(p))
+	}
+	fmt.Printf("\nData directory\n\nNode data directory: %s\n\nConfig files\n\n", formatValue(sd.node["db_dir"]))
+	for _, f := range config.RabbitConfigFiles() {
+		if _, err := os.Stat(f); err == nil {
+			fmt.Printf(" * %s\n", f)
+		}
+	}
+	fmt.Printf("\nLog file(s)\n\n * <stdout>\n\nAlarms\n\n(none)\n\nMemory\n\nTotal memory used: %s gb\nCalculation strategy: rss\nMemory high watermark setting: 0.6 of available memory, computed to: %s gb\n\n",
+		gb(sd.node["mem_used"]), gb(sd.node["mem_limit"]))
+	fmt.Printf("Free Disk Space\n\nLow free disk space watermark: %s gb\nFree disk space: %s gb\n\n", gb(sd.node["disk_free_limit"]), gb(sd.node["disk_free"]))
+	fmt.Printf("Totals\n\nConnection count: %s\nQueue count: %s\nVirtual host count: %d\n\nListeners\n\n",
+		formatValue(lookupPath(sd.overview, "object_totals", "connections")), formatValue(lookupPath(sd.overview, "object_totals", "queues")),
+		len(x.list("/api/vhosts")))
+	x.printListeners(sd.overview["listeners"])
+}
+
+func (x *cli) printListeners(v any) {
+	for _, l := range anyList(v) {
+		m, _ := l.(map[string]any)
+		proto := formatValue(m["protocol"])
+		fmt.Printf("Interface: [%s], port: %s, protocol: %s, purpose: %s\n",
+			strings.Trim(formatValue(m["ip_address"]), "[]"), formatValue(m["port"]), proto, listenerPurpose(proto))
+	}
+}
+
+func listenerPurpose(proto string) string {
+	switch proto {
+	case "amqp":
+		return "AMQP 0-9-1 and AMQP 1.0"
+	case "amqp/ssl":
+		return "AMQP 0-9-1 and AMQP 1.0 over TLS"
+	case "mqtt":
+		return "MQTT"
+	case "mqtt/ssl":
+		return "MQTT over TLS"
+	case "stomp":
+		return "STOMP"
+	case "stomp/ssl":
+		return "STOMP over TLS"
+	case "http":
+		return "HTTP API"
+	case "http/web-stomp":
+		return "STOMP over WebSockets"
+	case "http/web-mqtt":
+		return "MQTT over WebSockets"
+	case "http/prometheus":
+		return "Prometheus exporter API over HTTP"
+	}
+	return proto
+}
+
+func gb(v any) string {
+	f, _ := strconv.ParseFloat(formatValue(v), 64)
+	return strconv.FormatFloat(f/1e9, 'f', 4, 64)
+}
+
+func anyList(v any) []any {
+	l, _ := v.([]any)
+	return l
+}
+
+func lookupPath(m map[string]any, keys ...string) any {
+	var cur any = m
+	for _, k := range keys {
+		mm, ok := cur.(map[string]any)
+		if !ok {
+			return nil
+		}
+		cur = mm[k]
+	}
+	return cur
+}
+
+func (x *cli) clusterStatus() {
+	var ov map[string]any
+	x.do(http.MethodGet, "/api/overview", nil, &ov)
+	node := formatValue(ov["node"])
+	if x.o.json() {
+		writeJSONOut(map[string]any{
+			"cluster_name": ov["cluster_name"], "disk_nodes": []string{node}, "ram_nodes": []string{},
+			"running_nodes": []string{node}, "alarms": []any{}, "network_partitions": map[string]any{},
+			"listeners": map[string]any{node: ov["listeners"]}, "versions": map[string]any{node: map[string]any{"rabbitmq_version": ov["rabbitmq_version"]}},
+		})
+		return
+	}
+	x.o.info("Cluster status of node %s ...", x.node)
+	fmt.Printf("Basics\n\nCluster name: %s\nTotal CPU cores available cluster-wide: %d\n\nDisk Nodes\n\n%s\n\nRunning Nodes\n\n%s\n\n"+
+		"Versions\n\n%s: RabbitMQ %s (BunnyMQ)\n\nAlarms\n\n(none)\n\nNetwork Partitions\n\n(none)\n\nListeners\n\n",
+		formatValue(ov["cluster_name"]), runtime.NumCPU(), node, node, node, formatValue(ov["rabbitmq_version"]))
+	for _, l := range anyList(ov["listeners"]) {
+		m, _ := l.(map[string]any)
+		fmt.Printf("Node: %s, interface: [%s], port: %s, protocol: %s, purpose: %s\n", node,
+			strings.Trim(formatValue(m["ip_address"]), "[]"), formatValue(m["port"]), formatValue(m["protocol"]), listenerPurpose(formatValue(m["protocol"])))
+	}
+	fmt.Println("\nFeature flags\n\nFlag: implicit_default_bindings, state: enabled\nFlag: quorum_queue, state: enabled")
+}
+
+// ---- rabbitmq-diagnostics ----
+
+func runDiagnostics(argv []string) {
+	x := newCLI("rabbitmq-diagnostics", argv)
+	if len(x.o.args) == 0 {
+		usageError(x.o, "no command given")
+	}
+	switch cmd := x.arg(0); cmd {
+	case "ping":
+		x.ping()
+	case "check_running", "is_running":
+		x.o.info("Checking if RabbitMQ is running on node %s ...", x.node)
+		x.check("/api/overview", "RabbitMQ on node %s is fully booted and running")
+	case "is_booting":
+		x.o.info("Asking node %s for its boot status ...", x.node)
+		x.do(http.MethodGet, "/api/overview", nil, nil)
+		fmt.Println("false")
+	case "check_local_alarms":
+		x.o.info("Asking node %s to report any local resource alarms ...", x.node)
+		x.check("/api/health/checks/local-alarms", "Node %s reported no local alarms")
+	case "check_alarms", "alarms":
+		x.o.info("Asking node %s to report any known resource alarms ...", x.node)
+		x.check("/api/health/checks/alarms", "Node %s reported no alarms, local or clusterwide")
+	case "check_virtual_hosts":
+		x.o.info("Checking if all vhosts are running on node %s ...", x.node)
+		x.check("/api/health/checks/virtual-hosts", "Node %s reported all vhosts as running")
+	case "check_port_connectivity":
+		x.portConnectivity()
+	case "check_port_listener":
+		x.need(1, "check_port_listener <port>")
+		x.o.info("Checking if there is a listener on port %s on node %s ...", x.arg(1), x.node)
+		x.check("/api/health/checks/port-listener/"+esc(x.arg(1)), "A listener for port "+x.arg(1)+" is running on node %s.")
+	case "check_protocol_listener":
+		x.need(1, "check_protocol_listener <protocol>")
+		x.o.info("Checking if there is a listener for protocol %s on node %s ...", x.arg(1), x.node)
+		x.check("/api/health/checks/protocol-listener/"+esc(x.arg(1)), "A listener for protocol "+x.arg(1)+" is running on node %s.")
+	case "check_certificate_expiration":
+		x.o.info("Checking certificate expiration on node %s ...", x.node)
+		x.check("/api/health/checks/certificate-expiration/4/weeks", "No certificates are expiring within 4 weeks.%.0s")
+	case "check_if_node_is_quorum_critical", "check_if_node_is_mirror_sync_critical", "check_if_any_deprecated_features_are_used":
+		x.o.info("Checking node %s ...", x.node)
+		x.check("/api/health/checks/node-is-quorum-critical", "Node %s reported no critical conditions")
+	case "status":
+		x.status()
+	case "cluster_status":
+		x.clusterStatus()
+	case "listeners":
+		var ov map[string]any
+		x.do(http.MethodGet, "/api/overview", nil, &ov)
+		if x.o.json() {
+			writeJSONOut(ov["listeners"])
+			return
+		}
+		x.o.info("Asking node %s to report its protocol listeners ...", x.node)
+		x.printListeners(ov["listeners"])
+	case "server_version":
+		var ov map[string]any
+		x.do(http.MethodGet, "/api/overview", nil, &ov)
+		x.o.info("Asking node %s for its RabbitMQ version...", x.node)
+		fmt.Println(formatValue(ov["rabbitmq_version"]))
+	case "erlang_version":
+		x.do(http.MethodGet, "/api/overview", nil, nil)
+		x.o.info("Asking node %s for its Erlang/OTP version...", x.node)
+		fmt.Println("none (BunnyMQ is written in Go)")
+	case "await_startup":
+		x.awaitStartup()
+	case "memory_breakdown":
+		var mem map[string]any
+		x.do(http.MethodGet, "/api/nodes/"+esc(x.cfg.NodeName)+"/memory", nil, &mem)
+		x.o.info("Reporting memory breakdown on node %s...", x.node)
+		writeJSONOut(mem["memory"])
+	case "environment", "log_location":
+		x.do(http.MethodGet, "/api/overview", nil, nil)
+		fmt.Println("<stdout>")
+	default:
+		x.unsupported(cmd)
+	}
+}
+
+// check calls a health check endpoint and prints RabbitMQ's success message,
+// or fails with exit code 69 like the RabbitMQ health checks.
+func (x *cli) check(path, okFormat string) {
+	var res map[string]any
+	if err := x.c.call(http.MethodGet, path, nil, &res); err != nil {
+		var ae *apiError
+		if errors.As(err, &ae) && ae.status == http.StatusServiceUnavailable {
+			if x.o.json() {
+				writeJSONOut(map[string]any{"result": "error", "message": ae.reason})
+			} else {
+				fmt.Fprintf(os.Stderr, "Error:\n%s\n", ae.reason)
+			}
+			os.Exit(exitUnavailable)
+		}
+		x.exitErr(err)
+	}
+	msg := fmt.Sprintf(okFormat, x.node)
+	if x.o.json() {
+		writeJSONOut(map[string]any{"result": "ok", "message": msg})
+		return
+	}
+	if !x.o.silent {
+		fmt.Println(msg)
+	}
+}
+
+// portConnectivity opens a TCP connection to every listener, like
+// rabbitmq-diagnostics check_port_connectivity.
+func (x *cli) portConnectivity() {
+	var ov map[string]any
+	x.do(http.MethodGet, "/api/overview", nil, &ov)
+	x.o.info("Testing TCP connections to all active listeners on node %s ...", x.node)
+	var ports, failed []string
+	for _, l := range anyList(ov["listeners"]) {
+		m, _ := l.(map[string]any)
+		port := formatValue(m["port"])
+		conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", port), 3*time.Second)
+		if err != nil {
+			failed = append(failed, port)
+			continue
+		}
+		conn.Close()
+		ports = append(ports, port)
+	}
+	sort.Strings(ports)
+	if len(failed) > 0 {
+		fmt.Fprintf(os.Stderr, "Error:\nConnection to ports %s on node %s has failed\n", strings.Join(failed, ", "), x.node)
+		os.Exit(exitUnavailable)
+	}
+	x.o.info("Successfully connected to ports %s on node %s.", strings.Join(ports, ", "), x.node)
+	if x.o.json() {
+		writeJSONOut(map[string]any{"result": "ok"})
+	}
+}
+
+// ---- rabbitmq-queues and rabbitmq-upgrade ----
+
+func runQueuesTool(argv []string) {
+	x := newCLI("rabbitmq-queues", argv)
+	switch cmd := x.arg(0); cmd {
+	case "check_if_node_is_quorum_critical", "check_if_node_is_mirror_sync_critical":
+		x.check("/api/health/checks/node-is-quorum-critical", "Node %s reported no quorum critical queues")
+	case "rebalance":
+		x.do(http.MethodPost, "/api/rebalance/queues", map[string]any{}, nil)
+		x.o.info("Rebalancing is not needed on a single BunnyMQ node.")
+	default:
+		x.unsupported(cmd)
+	}
+}
+
+func runUpgradeTool(argv []string) {
+	x := newCLI("rabbitmq-upgrade", argv)
+	switch cmd := x.arg(0); cmd {
+	case "drain", "revive", "post_upgrade", "await_online_quorum_plus_one", "await_online_synchronized_mirror", "await_quorum_plus_one":
+		x.do(http.MethodGet, "/api/overview", nil, nil)
+		x.o.info("Node %s: %s has nothing to do on a single BunnyMQ node.", x.node, cmd)
+	default:
+		x.unsupported(cmd)
+	}
+}

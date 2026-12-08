@@ -87,7 +87,7 @@ func (s *Server) handleVHostPut(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	if user := currentUser(r); user != "" {
+	if user := currentUser(r); user != "" && user != CLIUser {
 		_ = s.Broker.Auth().SetPermission(user, auth.Permission{VHost: name, Configure: ".*", Write: ".*", Read: ".*"})
 	}
 	w.WriteHeader(http.StatusCreated)

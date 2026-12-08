@@ -80,6 +80,15 @@ fields.
   keep working; `password_hashing_module` selects SHA-512 or MD5.
 - Default listeners bind every interface by port (`:5672`) and the default node
   name is `rabbit@<hostname>`.
+- The image follows the official RabbitMQ image layout: the volume is
+  `/var/lib/rabbitmq` (data in `/var/lib/rabbitmq/bunnymq`), configuration in
+  `/etc/rabbitmq`, the entrypoint is `docker-entrypoint.sh` with
+  `rabbitmq-server` as the command, and the broker runs as the `rabbitmq` user
+  (uid 999): started as root, the entrypoint hands the volume over and drops
+  privileges, so volumes created by RabbitMQ can be reused. Data in
+  `/var/lib/bunnymq` from earlier images is still used when present, and
+  `serve`, `/bunnymq healthcheck` and the other old commands keep working.
+- The image healthcheck runs `rabbitmq-diagnostics -q ping`.
 - Management API errors use RabbitMQ's statuses: missing objects return 404
   with `{"error":"Object Not Found","reason":"Not Found"}`, invalid
   declarations 400 and reserved names 401.
@@ -146,6 +155,32 @@ fields.
   they can access (and only their own connections).
 - Queue, vhost and overview statistics include byte counts, policy, idle time
   and `message_stats` with per-second rates.
+- `rabbitmqctl`, `rabbitmq-diagnostics`, `rabbitmq-plugins`,
+  `rabbitmq-queues` and `rabbitmq-upgrade`, with RabbitMQ's output, options
+  (`-q`, `-s`, `-n`, `-t`, `-p`, `--formatter json`) and exit codes. They
+  manage the running broker through a control socket in the data directory.
+  - `rabbitmqctl`: `status`, `cluster_status`, `await_startup`, `list_queues`,
+    `list_exchanges`, `list_bindings`, `list_connections`, `list_channels`,
+    `list_consumers`, `list_users`, `list_vhosts`, `list_permissions`,
+    `list_user_permissions`, `list_policies`, `add_user`, `delete_user`,
+    `change_password`, `authenticate_user`, `set_user_tags`,
+    `set_permissions`, `clear_permissions`, `add_vhost`, `delete_vhost`,
+    `set_policy`, `clear_policy`, `purge_queue`, `delete_queue`,
+    `close_connection`, `close_all_connections`, `import_definitions`,
+    `export_definitions`, `set_cluster_name`, `stop` and more.
+  - `rabbitmq-diagnostics`: `ping`, `check_running`, `check_local_alarms`,
+    `check_alarms`, `check_port_connectivity`, `check_port_listener`,
+    `check_protocol_listener`, `check_virtual_hosts`,
+    `check_certificate_expiration`, `status`, `listeners`, `server_version`
+    and more.
+  - `rabbitmq-plugins enable|disable|set|list` edit `enabled_plugins`
+    (`--offline` works, so Dockerfiles `FROM rabbitmq` keep building);
+    unsupported plugins are accepted with a warning.
+  - Clustering commands (`join_cluster`, `reset`, ...) fail with a clear
+    message: BunnyMQ is a single node.
+- A minimal `/bin/sh` and `curl` in the image, so string-form healthchecks
+  (`test: rabbitmq-diagnostics -q ping`), `docker exec ... sh -c` and
+  Dockerfile `RUN` lines work in the scratch image.
 - Prometheus endpoint on port 15692 (`prometheus.tcp.port`), as served by the
   `rabbitmq_prometheus` plugin: `/metrics` (aggregated, or per object with
   `prometheus.return_per_object_metrics = true`), `/metrics/per-object` and

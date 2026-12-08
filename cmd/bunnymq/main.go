@@ -20,8 +20,18 @@ import (
 var version = "dev"
 
 func main() {
+	// Started through one of the image's links (rabbitmqctl, sh, ...).
+	if fn, ok := appletFor(os.Args[0]); ok {
+		fn(os.Args[1:])
+		return
+	}
 	if len(os.Args) < 2 {
 		runServe("")
+		return
+	}
+	// `bunnymq rabbitmqctl status` and friends.
+	if fn, ok := applets[os.Args[1]]; ok {
+		fn(os.Args[2:])
 		return
 	}
 	switch os.Args[1] {
