@@ -377,7 +377,10 @@ func runRabbitmqctl(argv []string) {
 			}
 			x.exitErr(err)
 		}
-		x.o.info("Success")
+		// RabbitMQ prints the result even with --quiet.
+		if !x.o.silent {
+			fmt.Println("Success")
+		}
 	case "set_user_tags":
 		x.need(1, "set_user_tags <username> <tag> [...]")
 		tags := x.o.args[2:]

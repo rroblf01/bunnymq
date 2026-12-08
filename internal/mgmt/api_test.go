@@ -99,8 +99,8 @@ func TestExchangeBindingAndPublishEndpoints(t *testing.T) {
 	expectStatus(t, call(t, ts, "PUT", "/api/exchanges/%2F/untyped", `{}`, nil), 201)
 	res := call(t, ts, "POST", "/api/bindings/%2F/e/orders/q/created", `{"routing_key":"order.*"}`, nil)
 	expectStatus(t, res, 201)
-	if loc, _ := url.PathUnescape(res.Header.Get("Location")); loc != "order.*" {
-		t.Fatalf("Location = %q", loc)
+	if loc := res.Header.Get("Location"); loc != "order.%2A" {
+		t.Fatalf("Location = %q (properties keys are query-encoded, like RabbitMQ)", loc)
 	}
 	var bindings []map[string]any
 	expectStatus(t, call(t, ts, "GET", "/api/queues/%2F/created/bindings", "", &bindings), 200)
@@ -108,10 +108,11 @@ func TestExchangeBindingAndPublishEndpoints(t *testing.T) {
 		t.Fatalf("queue bindings = %v (want the implicit default binding first)", bindings)
 	}
 	expectStatus(t, call(t, ts, "GET", "/api/exchanges/%2F/orders/bindings/source", "", &bindings), 200)
-	if len(bindings) != 1 || bindings[0]["properties_key"] != "order.*" {
+	if len(bindings) != 1 || bindings[0]["properties_key"] != "order.%2A" {
 		t.Fatalf("source bindings = %v", bindings)
 	}
 	expectStatus(t, call(t, ts, "GET", "/api/bindings/%2F/e/orders/q/created/order.*", "", nil), 200)
+	expectStatus(t, call(t, ts, "GET", "/api/bindings/%2F/e/orders/q/created/order.%252A", "", nil), 200)
 
 	var routed map[string]any
 	expectStatus(t, call(t, ts, "POST", "/api/exchanges/%2F/orders/publish",

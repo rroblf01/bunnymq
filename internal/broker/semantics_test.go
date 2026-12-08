@@ -423,3 +423,17 @@ func TestQueueArgumentsAreValidated(t *testing.T) {
 		t.Fatalf("valid args refused: %v", err)
 	}
 }
+
+func TestQueueTypeIsRecordedAsClassic(t *testing.T) {
+	_, v := newSemanticsBroker(t)
+	q := mustDeclareQueue(t, v, "typed", nil)
+	if q.Args["x-queue-type"] != "classic" {
+		t.Fatalf("args = %v, want x-queue-type classic like RabbitMQ 4", q.Args)
+	}
+	if _, err := v.DeclareQueue("typed", false, false, false, false, model.Table{"x-queue-type": "classic"}, ""); err != nil {
+		t.Fatalf("redeclare with explicit classic: %v", err)
+	}
+	if _, err := v.DeclareQueue("typed", false, false, false, false, nil, ""); err != nil {
+		t.Fatalf("redeclare without type: %v", err)
+	}
+}

@@ -34,5 +34,25 @@ docker compose -f test/compat/differential/compose.yaml run --rm pika-diff
 docker compose -f test/compat/differential/compose.yaml run --rm paho-diff
 docker compose -f test/compat/differential/compose.yaml run --rm stomp-diff
 docker compose -f test/compat/differential/compose.yaml run --rm rhea-diff
+docker compose -f test/compat/differential/compose.yaml run --rm http-diff
 docker compose -f test/compat/differential/compose.yaml down -v
+```
+
+Both brokers read the same `rabbitmq/rabbitmq.conf` and `enabled_plugins`.
+`http-diff` exercises the management API (vhosts, exchanges, queues, bindings,
+publish/get, users, permissions, health checks, definitions) and compares the
+status code and the normalized body of every response.
+
+## Drop-in test
+
+`dropin/run.sh` builds the BunnyMQ image and starts `dropin/compose.yaml` twice,
+changing only `BROKER_IMAGE`: first `rabbitmq:4.3.8-management`, then BunnyMQ.
+The compose file mounts a `rabbitmq.conf`, `enabled_plugins` and a definitions
+file, as a real deployment would. A pika client then exercises the imported
+topology, policies and users, and `rabbitmqctl`/`rabbitmq-diagnostics` list the
+broker state; both outputs must be identical.
+
+```sh
+test/compat/dropin/run.sh                # builds bunnymq:compat
+SHOW=1 test/compat/dropin/run.sh my:tag  # an existing image, printing results
 ```

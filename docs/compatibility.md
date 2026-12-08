@@ -17,9 +17,12 @@ ecosystem.
 | STOMP 1.0/1.1/1.2 | Implemented |
 | Web-STOMP and Web-MQTT | Implemented |
 | TLS for AMQP and WebSocket | Implemented |
-| Management HTTP API and UI | Implemented (subset) |
+| Management HTTP API and UI | Implemented (RabbitMQ response format) |
 | Definitions export/import | Implemented |
-| Prometheus text metrics | Implemented |
+| Prometheus `rabbitmq_*` metrics on port 15692 | Implemented |
+| `rabbitmq.conf`, `conf.d`, `enabled_plugins`, `RABBITMQ_*` | Implemented |
+| `rabbitmqctl`, `rabbitmq-diagnostics`, `rabbitmq-plugins`, `rabbitmq-queues`, `rabbitmq-upgrade` | Implemented (single-node commands) |
+| Official image layout (`/etc/rabbitmq`, `/var/lib/rabbitmq`, uid 999) | Implemented |
 
 ## AMQP 0-9-1
 
@@ -162,20 +165,34 @@ Known limitations:
 
 ## Management API
 
-Implemented endpoints include:
+The API answers in RabbitMQ's format: the same paths (with `%2F` for the
+default vhost), status codes (201 created, 204 updated or deleted, 400, 401,
+404 with `{"error":"Object Not Found","reason":"Not Found"}`), field names and
+defaults. Implemented endpoints:
 
-- `GET /api/overview`, `/api/connections`, `/api/channels`, `/api/nodes`
-- `GET /api/exchanges`, `/api/queues`, `/api/bindings`
-- `GET|DELETE /api/queues/{vhost}/{name}`
-- `POST /api/queues/{vhost}/{name}/get`
-- `DELETE /api/queues/{vhost}/{name}/contents`
-- `GET|POST /api/definitions`
-- `GET /api/health/checks/alarms`, `/api/whoami`, `/api/policies`
-- `GET /api/users`, `GET|PUT|DELETE /api/users/{name}` (password, or
-  `password_hash` with `hashing_algorithm`; tags as a comma-separated string or
-  a list; never changes permissions)
-- `GET /api/permissions`, `GET|PUT|DELETE /api/permissions/{vhost}/{user}`
-- `GET /metrics`, `/healthz`, `/readyz`
+- `overview`, `cluster-name`, `nodes`, `nodes/{node}`, `extensions`,
+  `whoami`, `auth`, `feature-flags`
+- `vhosts`, `vhosts/{vhost}` (with `permissions`, `connections`, `channels`)
+- `exchanges`, `exchanges/{vhost}/{name}` (PUT/DELETE with `if-unused`),
+  `.../bindings/source|destination`, `.../publish`
+- `queues`, `queues/{vhost}/{name}` (PUT/DELETE with `if-empty`/`if-unused`),
+  `.../bindings`, `.../contents`, `.../get`, `.../actions`
+- `bindings` with `e`/`q` destinations and RabbitMQ properties keys
+- `connections` (DELETE closes with `CONNECTION_FORCED`), `channels`,
+  `consumers`
+- `users`, `users/{name}`, `users/bulk-delete`, `permissions`, `policies`,
+  `global-parameters`
+- `definitions` and `definitions/{vhost}` (export and import)
+- `health/checks/*` (alarms, local-alarms, virtual-hosts, port-listener,
+  protocol-listener, certificate-expiration, quorum checks, is-in-service) and
+  `aliveness-test/{vhost}`
+- `/metrics`, `/healthz`, `/readyz`
+
+List endpoints accept `page`, `page_size`, `name`, `use_regex`, `sort`,
+`sort_reverse` and `columns`, and return `message_stats` with rates. Parameters,
+operator policies, topic permissions and limits answer empty lists; endpoints
+for features BunnyMQ lacks (federation, shovels, streams) answer like a
+RabbitMQ node without the plugin.
 
 Access follows RabbitMQ's user tags: a user needs `management`, `monitoring`,
 `policymaker` or `administrator` to use the API; users, permissions and
@@ -195,7 +212,8 @@ RabbitMQ.
 - OAuth, LDAP and external identity providers.
 - Arbitrary RabbitMQ plugins.
 - AMQP 0-10 and MQTT 3.1.
-- Full `rabbitmqctl` or Erlang distribution compatibility.
+- Erlang distribution: `rabbitmqctl` reaches only the local node, through a
+  unix socket, and cluster commands report a standalone node.
 
 These are intentionally outside the single-node compatibility contract.
 
@@ -204,7 +222,14 @@ These are intentionally outside the single-node compatibility contract.
 `test/compat/differential/` starts BunnyMQ and RabbitMQ 4.3.8 (management, MQTT
 and STOMP plugins enabled), runs the same AMQP 0-9-1, MQTT, STOMP and AMQP 1.0
 scenarios against both brokers, and compares normalized message metadata and
-bodies. See [`../test/compat/README.md`](../test/compat/README.md).
+bodies. `http-diff` sends the same management API requests to both and compares
+status codes and response bodies.
+
+`test/compat/dropin/` starts one unmodified compose file twice, once with the
+`rabbitmq:4.3.8-management` image and once with BunnyMQ's, with the same
+`rabbitmq.conf`, definitions and plugins, and checks that a client and the
+command line tools observe the same broker. See
+[`../test/compat/README.md`](../test/compat/README.md).
 
 ## Tested clients
 

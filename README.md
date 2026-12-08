@@ -31,13 +31,22 @@ single-node contract.
 ### Docker
 
 ```sh
-docker run --rm -p 5672:5672 -p 15672:15672 \
-  -v bunnymq-data:/var/lib/bunnymq \
+docker run --rm -p 5672:5672 -p 15672:15672 -p 15692:15692 \
+  -v rabbitmq-data:/var/lib/rabbitmq \
   ghcr.io/rroblf01/bunnymq:1.0.0
 ```
 
 The AMQP endpoint is `amqp://guest:guest@localhost:5672/` and the management UI
-is available at <http://localhost:15672> with the same credentials.
+is available at <http://localhost:15672> with the same credentials. Prometheus
+metrics are served at <http://localhost:15692/metrics>.
+
+The image is laid out like the official `rabbitmq` image, so an existing
+deployment only changes its `image:`. It reads `/etc/rabbitmq/rabbitmq.conf`,
+`conf.d/*.conf`, `enabled_plugins` and the `RABBITMQ_*` variables, keeps its
+data under the `/var/lib/rabbitmq` volume, runs as the `rabbitmq` user
+(uid 999), and ships `rabbitmqctl`, `rabbitmq-diagnostics`, `rabbitmq-plugins`,
+`rabbitmq-queues` and `rabbitmq-upgrade` for scripts, health checks and
+`docker exec`.
 
 ### From source
 
@@ -65,13 +74,15 @@ environment overrides:
 | `BUNNYMQ_STOMP_LISTEN` | `0.0.0.0:61613` | STOMP listener |
 | `BUNNYMQ_STOMP_TLS_LISTEN` | `0.0.0.0:61614` | STOMP TLS listener |
 | `BUNNYMQ_MGMT_LISTEN` | `0.0.0.0:15672` | Management HTTP listener |
-| `BUNNYMQ_DATA_DIR` | `/var/lib/bunnymq` | Persistent data directory |
+| `BUNNYMQ_DATA_DIR` | `./data` (`/var/lib/rabbitmq/bunnymq` in the image) | Persistent data directory |
 | `BUNNYMQ_DEFAULT_USER` | `guest` | Default user |
 | `BUNNYMQ_DEFAULT_PASS` | `guest` | Default password |
 | `BUNNYMQ_DEFAULT_VHOST` | `/` | Default virtual host |
 | `BUNNYMQ_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
 
-See [`docs/configuration.md`](docs/configuration.md) for the full reference.
+RabbitMQ's `rabbitmq.conf` keys and `RABBITMQ_*` variables are read too; see
+[`docs/configuration.md`](docs/configuration.md) for the full reference and the
+precedence rules.
 
 ## Architecture
 

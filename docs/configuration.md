@@ -1,8 +1,66 @@
 # Configuration
 
-BunnyMQ reads JSON from `--config <file>` and applies environment overrides.
-Every field is optional; the defaults below are used when a file or variable is
-absent.
+BunnyMQ reads RabbitMQ's configuration files, an optional BunnyMQ JSON file
+(`--config <file>`) and environment overrides. Every setting is optional; the
+defaults below are used when a file or variable is absent.
+
+Sources are applied in this order, later ones winning:
+
+1. built-in defaults;
+2. `rabbitmq.conf` and `conf.d/*.conf` (see below);
+3. the BunnyMQ JSON file;
+4. the enabled plugins;
+5. `RABBITMQ_*` environment variables;
+6. `BUNNYMQ_*` environment variables.
+
+## RabbitMQ configuration
+
+The main file is `RABBITMQ_CONFIG_FILE` (default `/etc/rabbitmq/rabbitmq.conf`),
+followed by every `*.conf` in `RABBITMQ_CONFIG_FILES` (default
+`/etc/rabbitmq/conf.d`) in name order. The sysctl-style format is the same as
+RabbitMQ's. Supported keys:
+
+| Keys | Effect |
+| --- | --- |
+| `listeners.tcp.*`, `listeners.ssl.*` | AMQP listeners |
+| `ssl_options.certfile`, `keyfile`, `cacertfile`, `verify`, `fail_if_no_peer_cert` | TLS for every listener |
+| `management.tcp.port`/`ip` (or `management.listener.*`), `management.load_definitions` | Management HTTP API |
+| `prometheus.tcp.port`/`ip`, `prometheus.return_per_object_metrics` | Prometheus endpoint |
+| `mqtt.listeners.tcp.*`, `mqtt.listeners.ssl.*`, `mqtt.vhost` | MQTT |
+| `stomp.listeners.tcp.*`, `stomp.listeners.ssl.*`, `stomp.default_vhost` | STOMP |
+| `web_stomp.tcp.port`/`ip`, `web_mqtt.tcp.port`/`ip` | WebSocket listeners |
+| `default_user`, `default_pass`, `default_vhost`, `default_user_tags.*`, `default_permissions.*` | Bootstrap user and vhost |
+| `loopback_users`, `loopback_users.*` | Users limited to loopback connections |
+| `heartbeat`, `frame_max`, `channel_max`, `max_message_size` | Connection tuning |
+| `password_hashing_module` | `rabbit_password_hashing_sha256`, `_sha512` or `_md5` |
+| `cluster_name`, `load_definitions`, `log.console.level`, `log.default.level` | Node settings |
+
+Keys that only make sense for a RabbitMQ cluster or the Erlang VM
+(`cluster_formation.*`, `vm_memory_high_watermark*`, `disk_free_limit*`, other
+`log.*`, ...) are accepted and logged as ignored, so an existing file never
+stops the broker from starting.
+
+### Plugins
+
+`enabled_plugins` (`RABBITMQ_ENABLED_PLUGINS_FILE`, default
+`/etc/rabbitmq/enabled_plugins`) or `RABBITMQ_ENABLED_PLUGINS` select the
+protocols, exactly like RabbitMQ: without `rabbitmq_mqtt` the MQTT listener is
+not started, and so on. When neither is present every implemented plugin is
+enabled: `rabbitmq_management`, `rabbitmq_prometheus`, `rabbitmq_mqtt`,
+`rabbitmq_stomp`, `rabbitmq_web_mqtt` and `rabbitmq_web_stomp`.
+`rabbitmq_management_agent`, `rabbitmq_amqp1_0` and `rabbitmq_web_dispatch` are
+built in. Other plugins are reported as unsupported and ignored.
+
+### RabbitMQ environment variables
+
+| Variable | Effect |
+| --- | --- |
+| `RABBITMQ_DEFAULT_USER`, `RABBITMQ_DEFAULT_PASS`, `RABBITMQ_DEFAULT_VHOST` | Bootstrap user and vhost; each also accepts a `_FILE` variant (Docker secrets) |
+| `RABBITMQ_NODENAME` | Node name; `@<hostname>` is added when absent |
+| `RABBITMQ_NODE_IP_ADDRESS`, `RABBITMQ_NODE_PORT` | AMQP listener address |
+| `RABBITMQ_CONFIG_FILE`, `RABBITMQ_CONFIG_FILES` | Configuration files |
+| `RABBITMQ_ENABLED_PLUGINS_FILE`, `RABBITMQ_ENABLED_PLUGINS` | Plugins |
+| `RABBITMQ_DATA_DIR` | Parent of the data directory in the image |
 
 ## Example
 
@@ -17,7 +75,7 @@ absent.
   "mgmt_listen": "0.0.0.0:15672",
   "web_stomp_listen": "0.0.0.0:15674",
   "web_mqtt_listen": "0.0.0.0:15675",
-  "data_dir": "/var/lib/bunnymq",
+  "data_dir": "/var/lib/rabbitmq/bunnymq",
   "log_level": "info",
   "default_user": "guest",
   "default_pass": "guest",
@@ -54,7 +112,9 @@ Set a listener to `""` to disable it.
 | `BUNNYMQ_MGMT_LISTEN` | `0.0.0.0:15672` |
 | `BUNNYMQ_WEB_STOMP_LISTEN` | `0.0.0.0:15674` |
 | `BUNNYMQ_WEB_MQTT_LISTEN` | `0.0.0.0:15675` |
-| `BUNNYMQ_DATA_DIR` | `./data` (`/var/lib/bunnymq` in the image) |
+| `BUNNYMQ_PROMETHEUS_LISTEN` | `0.0.0.0:15692` |
+| `BUNNYMQ_DATA_DIR` | `./data` (`/var/lib/rabbitmq/bunnymq` in the image) |
+| `BUNNYMQ_CONTROL_SOCKET` | `<data_dir>/bunnymq.sock` |
 | `BUNNYMQ_LOG_LEVEL` | `info` |
 | `BUNNYMQ_DEFAULT_USER` | `guest` |
 | `BUNNYMQ_DEFAULT_PASS` | `guest` |
@@ -108,14 +168,25 @@ it only for benchmarks or disposable data.
 
 ```sh
 docker run -d --name bunnymq \
-  -p 5672:5672 -p 15672:15672 -p 1883:1883 -p 61613:61613 \
-  -v bunnymq-data:/var/lib/bunnymq \
+  -p 5672:5672 -p 15672:15672 -p 15692:15692 -p 1883:1883 -p 61613:61613 \
+  -v rabbitmq-data:/var/lib/rabbitmq \
+  -v ./rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro \
   ghcr.io/rroblf01/bunnymq:latest
 ```
 
-The image runs as UID/GID `10001:10001`, uses `scratch` as its base and exposes
-the standard AMQP, MQTT, STOMP, WebSocket and management ports. The default data
-directory inside the image is `/var/lib/bunnymq`.
+The image uses `scratch` as its base and follows the layout of the official
+`rabbitmq` image:
+
+- the `rabbitmq` user and group are uid/gid 999, and `HOME` is
+  `/var/lib/rabbitmq`;
+- `/etc/rabbitmq` holds the configuration and `/var/lib/rabbitmq` is the
+  volume; BunnyMQ keeps its data in `/var/lib/rabbitmq/bunnymq`;
+- the entrypoint is `docker-entrypoint.sh` and the command `rabbitmq-server`.
+  Started as root, it gives the data volume to `rabbitmq` and drops privileges,
+  so named volumes and bind mounts work as with RabbitMQ; `--user` is honoured;
+- `rabbitmqctl`, `rabbitmq-diagnostics`, `rabbitmq-plugins`, `rabbitmq-queues`,
+  `rabbitmq-upgrade`, a minimal `sh` and `curl` are on `PATH`, so health checks
+  and scripts written for the RabbitMQ image keep working.
 
 To use TLS, mount the certificate and key read-only and set
 `BUNNYMQ_TLS_CERT`/`BUNNYMQ_TLS_KEY` to their in-container paths. The container
@@ -123,6 +194,9 @@ filesystem is otherwise read-only friendly; only the data directory and the
 WebSocket/HTTP sockets need to be writable.
 
 ## Health check
+
+The image's `HEALTHCHECK` runs `rabbitmq-diagnostics -q ping`, which asks the
+running broker over its control socket. The older check is still available:
 
 ```sh
 bunnymq healthcheck

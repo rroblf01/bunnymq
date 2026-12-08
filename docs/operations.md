@@ -21,10 +21,37 @@ snapshot is written.
 | 61613 | STOMP |
 | 61614 | STOMP over TLS (when a certificate is configured) |
 | 15672 | Management UI and HTTP API |
+| 15692 | Prometheus metrics |
 | 15674 | STOMP over WebSocket |
 | 15675 | MQTT over WebSocket |
 
-## CLI
+## RabbitMQ command line tools
+
+The binary also answers to RabbitMQ's tool names (the image links them on
+`PATH`; `bunnymq rabbitmqctl ...` works too):
+
+```sh
+rabbitmqctl list_queues -p orders name messages consumers
+rabbitmqctl add_user app secret
+rabbitmqctl set_permissions -p orders app ".*" ".*" ".*"
+rabbitmqctl export_definitions /tmp/definitions.json
+rabbitmq-diagnostics -q ping
+rabbitmq-diagnostics check_port_connectivity
+rabbitmq-plugins enable rabbitmq_mqtt
+rabbitmq-queues rebalance all
+```
+
+They talk to the running broker through a unix socket,
+`<data_dir>/bunnymq.sock` (mode 0660, override with `BUNNYMQ_CONTROL_SOCKET`),
+which serves the management API as a trusted local administrator; no Erlang
+cookie or network port is involved. Output, `--formatter json`, `-q`, `-s` and
+exit codes follow RabbitMQ (64 usage, 65 data error, 69 node unavailable, 70
+internal error, 75 temporary failure). Cluster commands answer that the node is
+standalone.
+
+`rabbitmq-plugins` edits `enabled_plugins`; changes apply on restart.
+
+## BunnyMQ CLI
 
 ```sh
 bunnymq version
@@ -59,7 +86,11 @@ A metadata-only export is available through `GET /api/definitions` or
 - `GET /api/health/checks/alarms` returns the management alarm status.
 - `GET /api/overview` returns queue totals, message stats and listeners.
 
-The Docker image includes `HEALTHCHECK` using `bunnymq healthcheck`.
+- `GET :15692/metrics` exposes RabbitMQ's `rabbitmq_*` Prometheus metrics, with
+  `/metrics/per-object`, `/metrics/detailed` and `/metrics/memory-breakdown`,
+  so existing RabbitMQ dashboards and alerts work unchanged.
+
+The Docker image includes `HEALTHCHECK` using `rabbitmq-diagnostics -q ping`.
 
 ## Upgrades
 

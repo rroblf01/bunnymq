@@ -53,6 +53,16 @@ func propertiesJSON(p model.Properties) map[string]any {
 	return out
 }
 
+// propertiesOrEmptyList renders properties like RabbitMQ's get-messages, which
+// answers an empty list (an empty Erlang proplist) when no property is set.
+func propertiesOrEmptyList(p model.Properties) any {
+	out := propertiesJSON(p)
+	if len(out) == 0 {
+		return []any{}
+	}
+	return out
+}
+
 func propertiesFromJSON(in map[string]any) (model.Properties, error) {
 	var p model.Properties
 	for k, raw := range in {

@@ -4,8 +4,8 @@
 
 Correctness and drop-in release. Every change below was checked against
 RabbitMQ 4.3.8: AMQP 0-9-1 behaviour with the differential suite (22
-scenarios), and the management API by comparing HTTP status codes and response
-fields.
+scenarios), the management API with the HTTP differential (92 requests), and the
+image itself with the drop-in test.
 
 ### Fixed
 
@@ -63,7 +63,8 @@ fields.
   `PRECONDITION_FAILED` instead of being ignored.
 - Management "get messages" with requeue returned the same message `count`
   times; it now returns consecutive messages and marks requeued ones as
-  redelivered.
+  redelivered. `message_count` is the number left after each fetch, as in
+  `basic.get-ok`, and messages without properties report `properties: []`.
 
 ### Changed
 
@@ -101,6 +102,13 @@ fields.
   cluster name, like RabbitMQ.
 - `/metrics` on the management port now serves the same `rabbitmq_*` metrics as
   the Prometheus listener. The previous `bunnymq_*` metric names are gone.
+- Queues declared without `x-queue-type` record `x-queue-type: classic` (or the
+  vhost's default queue type) in their arguments, like RabbitMQ 4. Redeclaring
+  with or without an explicit `classic` type is equivalent, including for
+  queues stored by earlier releases.
+- Binding `properties_key` values are encoded like RabbitMQ's (`order.%2A`,
+  `~` for an empty key, `key~hash` with arguments); URLs accept the encoded and
+  the plain routing key.
 
 ### Added
 
@@ -189,6 +197,15 @@ fields.
   `rabbitmq_queue_messages_ready`, `rabbitmq_global_messages_*`,
   `rabbitmq_channel_messages_*`, connection, channel and queue churn,
   memory, disk and file descriptors), so existing dashboards and alerts work.
+- `test/compat/differential` gains `http-diff`, which sends the same management
+  API requests to BunnyMQ and RabbitMQ and compares status codes and bodies;
+  both brokers now read the same `rabbitmq.conf` and `enabled_plugins`.
+- `test/compat/dropin/run.sh` starts one unmodified compose file (RabbitMQ
+  configuration, definitions, plugins, CLI health check) with the RabbitMQ image
+  and then with BunnyMQ's, and checks that clients and `rabbitmqctl` see the
+  same broker.
+- Documentation for the RabbitMQ configuration, plugins, command line tools,
+  Prometheus endpoint and image layout.
 
 ### Security
 

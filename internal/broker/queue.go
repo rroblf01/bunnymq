@@ -866,9 +866,6 @@ func (q *Queue) GetMessages(count int, requeue bool) (got []model.Entry, remaini
 			e.Redelivered = true
 			q.prependLocked(e)
 		}
-		for i := range remaining {
-			remaining[i] += len(got)
-		}
 	}
 	q.scheduleExpiryLocked()
 	log := q.log

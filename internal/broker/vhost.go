@@ -214,6 +214,7 @@ func (v *VHost) DeclareQueue(name string, passive, durable, exclusive, autoDelet
 		}
 	}
 	if !passive {
+		args = v.withQueueType(args)
 		if err := validateQueueArgs(v.Name, name, args); err != nil {
 			return nil, err
 		}
@@ -229,7 +230,7 @@ func (v *VHost) DeclareQueue(name string, passive, durable, exclusive, autoDelet
 			existing.Touch()
 			return existing, nil
 		}
-		if existing.Durable != durable || existing.Exclusive != exclusive || existing.AutoDelete != autoDelete || !argsEqual(existing.Args, args) {
+		if existing.Durable != durable || existing.Exclusive != exclusive || existing.AutoDelete != autoDelete || !queueArgsEqual(existing.Args, args) {
 			return nil, errf(CodePreconditionFail, "queue %q already exists with different properties", name)
 		}
 		v.applyQueuePolicy(existing)

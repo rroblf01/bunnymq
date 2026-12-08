@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -504,7 +505,7 @@ func (s *Server) handleQueueGet(w http.ResponseWriter, r *http.Request) {
 		out = append(out, map[string]any{
 			"payload": payload, "payload_bytes": len(e.Message.Body), "payload_encoding": encoding,
 			"redelivered": e.Redelivered, "exchange": e.Message.Exchange, "routing_key": e.Message.RoutingKey,
-			"message_count": remaining[i], "properties": propertiesJSON(e.Message.Properties),
+			"message_count": remaining[i], "properties": propertiesOrEmptyList(e.Message.Properties),
 		})
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -516,15 +517,27 @@ func (s *Server) handleQueueGet(w http.ResponseWriter, r *http.Request) {
 // when there are no arguments ("~" for an empty key), otherwise the key, "~"
 // and a hash of the arguments.
 func propertiesKey(routingKey string, args model.Table) string {
+	key := strings.ReplaceAll(url.QueryEscape(routingKey), "~", "%7E")
 	if len(args) == 0 {
-		if routingKey == "" {
+		if key == "" {
 			return "~"
 		}
-		return routingKey
+		return key
 	}
 	raw, _ := json.Marshal(args)
 	sum := sha256.Sum256(raw)
-	return routingKey + "~" + base64.RawURLEncoding.EncodeToString(sum[:12])
+	return key + "~" + base64.RawURLEncoding.EncodeToString(sum[:6])
+}
+
+// propertiesKeyMatches compares the (already path-decoded) key from a URL with
+// a binding's properties key. Like RabbitMQ, the stored key is also compared
+// decoded, so both "a.*" and "a.%2A" in a URL find the binding keyed "a.%2A".
+func propertiesKeyMatches(requested, key string) bool {
+	if requested == key {
+		return true
+	}
+	decoded, err := url.QueryUnescape(key)
+	return err == nil && requested == decoded
 }
 
 func bindingJSON(vhost, source string, b broker.BindingInfo) map[string]any {
@@ -678,7 +691,7 @@ func (s *Server) handleBindingCreate(w http.ResponseWriter, r *http.Request) {
 		brokerError(w, err)
 		return
 	}
-	w.Header().Set("Location", url.PathEscape(propertiesKey(req.RoutingKey, args)))
+	w.Header().Set("Location", propertiesKey(req.RoutingKey, args))
 	w.WriteHeader(http.StatusCreated)
 }
 
@@ -688,7 +701,7 @@ func (s *Server) findBinding(r *http.Request) (map[string]any, bool) {
 		return nil, false
 	}
 	for _, b := range items {
-		if b["properties_key"] == r.PathValue("props") {
+		if propertiesKeyMatches(r.PathValue("props"), fmt.Sprint(b["properties_key"])) {
 			return b, true
 		}
 	}

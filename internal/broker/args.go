@@ -137,3 +137,41 @@ func fieldType(v any) string {
 	}
 	return "long"
 }
+
+// withQueueType records the queue type in the arguments like RabbitMQ 4: a
+// queue declared without x-queue-type gets the vhost's default queue type
+// (classic unless the vhost metadata says otherwise). The caller's table is
+// not modified.
+func (v *VHost) withQueueType(args model.Table) model.Table {
+	if _, ok := args["x-queue-type"]; ok {
+		return args
+	}
+	qt := v.Metadata().DefaultQueueType
+	if qt == "" {
+		qt = "classic"
+	}
+	out := make(model.Table, len(args)+1)
+	for k, val := range args {
+		out[k] = val
+	}
+	out["x-queue-type"] = qt
+	return out
+}
+
+// queueArgsEqual compares queue arguments for redeclaration, treating a
+// missing x-queue-type as classic so queues stored by earlier releases stay
+// equivalent.
+func queueArgsEqual(a, b model.Table) bool {
+	withType := func(t model.Table) model.Table {
+		if _, ok := t["x-queue-type"]; ok {
+			return t
+		}
+		out := make(model.Table, len(t)+1)
+		for k, val := range t {
+			out[k] = val
+		}
+		out["x-queue-type"] = "classic"
+		return out
+	}
+	return argsEqual(withType(a), withType(b))
+}

@@ -1,0 +1,28 @@
+# A RabbitMQ deployment as people write it for the official image. run.sh
+# starts it with RabbitMQ and with BunnyMQ, changing only BROKER_IMAGE, and
+# checks that clients, the management API, Prometheus and rabbitmqctl see the
+# same broker.
+services:
+  broker:
+    image: ${BROKER_IMAGE:-rabbitmq:4.3.8-management}
+    hostname: rabbit
+    volumes:
+      - ./rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+      - ./definitions.json:/etc/rabbitmq/definitions.json:ro
+      - broker-data:/var/lib/rabbitmq
+    healthcheck:
+      test: rabbitmq-diagnostics -q check_running && rabbitmq-diagnostics -q check_local_alarms
+      interval: 3s
+      timeout: 10s
+      retries: 40
+
+  client:
+    build: .
+    depends_on:
+      broker:
+        condition: service_healthy
+    environment:
+      BROKER_HOST: broker
+
+volumes:
+  broker-data:

@@ -3,13 +3,12 @@ services:
     build:
       context: ../../..
     image: bunnymq:compat
-    ports:
-      - "5672:5672"
-      - "1883:1883"
-      - "61613:61613"
-      - "15672:15672"
+    # Same configuration files as the RabbitMQ service below.
+    volumes:
+      - ../rabbitmq/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+      - ../rabbitmq/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
     healthcheck:
-      test: ["CMD", "/bunnymq", "healthcheck"]
+      test: rabbitmq-diagnostics -q ping
       interval: 5s
       timeout: 3s
       retries: 20
@@ -72,6 +71,19 @@ services:
     build:
       context: .
       dockerfile: rhea.Dockerfile
+    depends_on:
+      bunnymq:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    environment:
+      BROKER_A: bunnymq
+      BROKER_B: rabbitmq
+
+  http-diff:
+    build:
+      context: .
+      dockerfile: http.Dockerfile
     depends_on:
       bunnymq:
         condition: service_healthy

@@ -9,7 +9,7 @@ services:
       - "61613:61613"
       - "15672:15672"
     healthcheck:
-      test: ["CMD", "/bunnymq", "healthcheck"]
+      test: rabbitmq-diagnostics -q ping
       interval: 5s
       timeout: 3s
       retries: 20
