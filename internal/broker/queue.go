@@ -637,7 +637,16 @@ func (q *Queue) ready() int {
 func (q *Queue) dispatchLoop() {
 	for {
 		q.mu.Lock()
-		for !q.closed && (q.readyLenLocked() == 0 || q.pickConsumerLocked() == nil) {
+		// Pick the consumer once: whether a consumer can take a delivery
+		// changes outside the queue lock (its connection's backlog, channel
+		// flow), and each pick advances the round-robin.
+		var c *Consumer
+		for !q.closed {
+			if q.readyLenLocked() > 0 {
+				if c = q.pickConsumerLocked(); c != nil {
+					break
+				}
+			}
 			q.cond.Wait()
 		}
 		if q.closed {
@@ -648,7 +657,6 @@ func (q *Queue) dispatchLoop() {
 			q.mu.Unlock()
 			continue
 		}
-		c := q.pickConsumerLocked()
 		e := q.popLocked()
 		q.scheduleExpiryLocked()
 		// A consumer is ready, so a zero-TTL message can still be delivered.

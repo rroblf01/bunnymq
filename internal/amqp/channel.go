@@ -174,7 +174,7 @@ func (ch *channel) CanDeliver(c *broker.Consumer) bool {
 	if gp > 0 && ch.unackedN.Load() >= int64(gp) {
 		return false
 	}
-	return true
+	return ch.conn.writable()
 }
 
 func (ch *channel) Deliver(c *broker.Consumer, e model.Entry) error {

@@ -58,9 +58,20 @@ type conn struct {
 	srv *Server
 	nc  net.Conn
 	br  *bufio.Reader
-	bw  *bufio.Writer
 
-	writeMu sync.Mutex
+	// Outgoing frames are appended to pending and written by writer, so a
+	// client that reads slowly never blocks the queue dispatcher. queued
+	// counts the bytes not yet written; above writeHighWater the
+	// connection's subscriptions stop receiving deliveries until the writer
+	// drains below writeLowWater.
+	writeMu    sync.Mutex
+	pendMu     sync.Mutex
+	pending    []byte
+	queued     atomic.Int64
+	congested  atomic.Bool
+	wake       chan struct{}
+	writerDone chan struct{}
+
 	stateMu sync.Mutex
 	closed  atomic.Bool
 	connID  uint64
@@ -82,10 +93,10 @@ type conn struct {
 func (s *Server) Serve(nc net.Conn, br *bufio.Reader) {
 	c := &conn{
 		srv: s, nc: nc, br: br,
-		bw: bufio.NewWriterSize(nc, 16<<10),
 		id: randomSession(), subs: make(map[string]*subscription),
 		unacked: make(map[string]*delivery), tx: make(map[string][]txOp),
-		done: make(chan struct{}),
+		done: make(chan struct{}), wake: make(chan struct{}, 1),
+		writerDone: make(chan struct{}),
 	}
 	_ = nc.SetDeadline(time.Now().Add(15 * time.Second))
 	f, err := readFrame(br)
@@ -94,10 +105,12 @@ func (s *Server) Serve(nc net.Conn, br *bufio.Reader) {
 		return
 	}
 	if !c.connect(f) {
+		_ = c.flushPending()
 		nc.Close()
 		return
 	}
 	_ = nc.SetDeadline(time.Time{})
+	go c.writer()
 	c.readLoop()
 }
 
@@ -171,13 +184,7 @@ func (c *conn) heartbeatLoop() {
 	for {
 		select {
 		case <-t.C:
-			c.writeMu.Lock()
-			_, err := c.bw.Write([]byte("\n"))
-			if err == nil {
-				err = c.bw.Flush()
-			}
-			c.writeMu.Unlock()
-			if err != nil {
+			if c.enqueue([]byte("\n")) != nil {
 				return
 			}
 		case <-c.done:
@@ -501,7 +508,97 @@ func (c *conn) handleCommit(f *frame) {
 }
 
 // CanDeliver implements broker.DeliverySink.
-func (c *conn) CanDeliver(*broker.Consumer) bool { return !c.closed.Load() }
+func (c *conn) CanDeliver(*broker.Consumer) bool {
+	if c.closed.Load() {
+		return false
+	}
+	if c.queued.Load() < writeHighWater {
+		return true
+	}
+	c.congested.Store(true)
+	// The writer may have drained meanwhile; it only wakes the queues when
+	// it sees the flag, so check again.
+	return c.queued.Load() < writeLowWater
+}
+
+const (
+	writeHighWater = 4 << 20
+	writeLowWater  = 1 << 20
+)
+
+// enqueue hands bytes to the writer.
+func (c *conn) enqueue(b []byte) error {
+	c.pendMu.Lock()
+	if c.closed.Load() {
+		c.pendMu.Unlock()
+		return errors.New("stomp: closed")
+	}
+	c.pending = append(c.pending, b...)
+	c.queued.Add(int64(len(b)))
+	c.pendMu.Unlock()
+	select {
+	case c.wake <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+// writer writes queued frames until the connection is cleaned up, then
+// flushes what is left (an ERROR or RECEIPT sent just before closing).
+func (c *conn) writer() {
+	defer close(c.writerDone)
+	for {
+		select {
+		case <-c.wake:
+			if c.flushPending() != nil {
+				_ = c.nc.Close()
+				return
+			}
+		case <-c.done:
+			_ = c.flushPending()
+			return
+		}
+	}
+}
+
+func (c *conn) flushPending() error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	var spare []byte
+	for {
+		c.pendMu.Lock()
+		buf := c.pending
+		c.pending = spare[:0]
+		c.pendMu.Unlock()
+		if len(buf) == 0 {
+			return nil
+		}
+		_, err := c.nc.Write(buf)
+		if c.queued.Add(-int64(len(buf))) < writeLowWater && c.congested.Load() && c.congested.CompareAndSwap(true, false) {
+			c.wakeQueues()
+		}
+		if err != nil {
+			return err
+		}
+		if cap(buf) <= 1<<20 {
+			spare = buf
+		}
+	}
+}
+
+// wakeQueues tells the queues of the connection's subscriptions that it can
+// take deliveries again.
+func (c *conn) wakeQueues() {
+	c.stateMu.Lock()
+	queues := make([]*broker.Queue, 0, len(c.subs))
+	for _, s := range c.subs {
+		queues = append(queues, s.queue)
+	}
+	c.stateMu.Unlock()
+	for _, q := range queues {
+		q.Notify()
+	}
+}
 
 // Deliver implements broker.DeliverySink.
 func (c *conn) Deliver(consumer *broker.Consumer, e model.Entry) error {
@@ -591,15 +688,7 @@ func (c *conn) writeFrame(command string, headers map[string]string, body []byte
 	b.WriteByte('\n')
 	b.Write(body)
 	b.WriteByte(0)
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	if c.closed.Load() {
-		return errors.New("stomp: closed")
-	}
-	if _, err := c.bw.WriteString(b.String()); err != nil {
-		return err
-	}
-	return c.bw.Flush()
+	return c.enqueue([]byte(b.String()))
 }
 
 func escapeHeader(s string) string {
@@ -712,5 +801,9 @@ func (c *conn) cleanup() {
 		c.v.DeleteExclusive(fmt.Sprintf("stomp-%d", c.connID))
 	}
 	c.srv.Broker.UnregisterConnection(c.connID)
+	// Let the writer flush a final ERROR or RECEIPT, but do not wait long
+	// for a client that stopped reading.
+	_ = c.nc.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	<-c.writerDone
 	_ = c.nc.Close()
 }

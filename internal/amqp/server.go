@@ -134,6 +134,13 @@ type amqpConn struct {
 	done chan struct{}
 	once sync.Once
 
+	// queued counts the bytes waiting for the writer. Above writeHighWater
+	// the connection's consumers stop receiving deliveries, so a client that
+	// reads slowly cannot stall a queue shared with other consumers; once the
+	// writer drains below writeLowWater their queues are woken.
+	queued    atomic.Int64
+	congested atomic.Bool
+
 	id          uint64
 	lastRead    atomic.Int64
 	clientProps model.Table
@@ -402,7 +409,9 @@ func (c *amqpConn) writer() {
 		select {
 		case batch := <-c.out:
 			c.writeMu.Lock()
+			var n int64
 			for _, f := range batch {
+				n += int64(len(f))
 				if _, err := c.bw.Write(f); err != nil {
 					c.writeMu.Unlock()
 					c.close()
@@ -417,6 +426,9 @@ func (c *amqpConn) writer() {
 				}
 			}
 			c.writeMu.Unlock()
+			if c.queued.Add(-n) < writeLowWater && c.congested.Load() && c.congested.CompareAndSwap(true, false) {
+				c.wakeConsumers()
+			}
 		case <-c.done:
 			c.writeMu.Lock()
 			_ = c.bw.Flush()
@@ -426,11 +438,51 @@ func (c *amqpConn) writer() {
 	}
 }
 
+const (
+	writeHighWater = 4 << 20
+	writeLowWater  = 1 << 20
+)
+
+// writable reports whether deliveries may be queued for this connection.
+func (c *amqpConn) writable() bool {
+	if c.queued.Load() < writeHighWater {
+		return true
+	}
+	c.congested.Store(true)
+	// The writer may have drained meanwhile; it only wakes consumers when it
+	// sees the flag, so check again.
+	return c.queued.Load() < writeLowWater
+}
+
+// wakeConsumers tells the queues of every consumer on the connection that it
+// can take deliveries again.
+func (c *amqpConn) wakeConsumers() {
+	c.chMu.Lock()
+	var queues []*broker.Queue
+	for _, ch := range c.channels {
+		ch.mu.Lock()
+		for _, cons := range ch.consumers {
+			queues = append(queues, cons.Queue)
+		}
+		ch.mu.Unlock()
+	}
+	c.chMu.Unlock()
+	for _, q := range queues {
+		q.Notify()
+	}
+}
+
 func (c *amqpConn) send(batch [][]byte) error {
+	var n int64
+	for _, f := range batch {
+		n += int64(len(f))
+	}
+	c.queued.Add(n)
 	select {
 	case c.out <- batch:
 		return nil
 	case <-c.done:
+		c.queued.Add(-n)
 		return errors.New("amqp: connection closed")
 	}
 }

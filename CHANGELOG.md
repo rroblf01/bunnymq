@@ -79,6 +79,8 @@ image itself with the drop-in test.
   times; it now returns consecutive messages and marks requeued ones as
   redelivered. `message_count` is the number left after each fetch, as in
   `basic.get-ok`, and messages without properties report `properties: []`.
+- The queue dispatcher could skip a consumer in the round-robin, and crash when
+  a consumer stopped accepting deliveries between two checks.
 
 ### Changed
 
@@ -117,6 +119,11 @@ image itself with the drop-in test.
   duplicate-binding checks use an index. With 10,000 topic bindings (one per
   MQTT subscription, say) routing a message takes about 200 ns instead of
   evaluating every pattern. Routing allocates less per publish.
+- A consumer that reads its socket slowly no longer stalls a queue it shares
+  with other consumers. AMQP and STOMP connections queue outgoing frames for a
+  writer goroutine; once 4 MiB are waiting, the connection's consumers are
+  skipped until the backlog drains below 1 MiB. Before, one stalled client
+  blocked deliveries to every consumer of the queue.
 - Only durable queues, exchanges and bindings survive a restart, as in
   RabbitMQ.
 - The management API enforces RabbitMQ user tags. Users need a management tag
