@@ -82,6 +82,15 @@ Implemented:
   purge needs read, publishing to the default exchange needs write on
   `amq.default`) and loopback-restricted accounts.
 - TLS 1.2/1.3, heartbeats and graceful shutdown.
+- Consumer timeouts as in RabbitMQ 4.3: only quorum queues enforce them, from
+  the consumer's `x-consumer-timeout` argument, the queue's (argument or
+  `consumer-timeout` policy, the lower wins) or `consumer_timeout`. With the
+  default `notify_consumer` response, the consumer receives `basic.cancel` and
+  its unacknowledged messages return to the queue, redelivered; the consumer
+  stays registered until the client cancels it, and late acknowledgements are
+  ignored. `close_channel` closes the channel with `PRECONDITION_FAILED`.
+  Timed-out `basic.get` deliveries are returned too. `x-consumer-timeout` on a
+  classic queue is refused, as in RabbitMQ.
 - Memory and disk alarms: publishing connections are blocked with
   `connection.blocked`/`connection.unblocked` (see Operations).
 

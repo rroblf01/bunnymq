@@ -25,6 +25,11 @@ type testClient struct {
 
 func newTestBroker(t *testing.T) (*broker.Broker, *amqp.Server) {
 	t.Helper()
+	return newTestBrokerWith(t, broker.Config{DefaultVHost: "/", SyncWrites: false})
+}
+
+func newTestBrokerWith(t *testing.T, cfg broker.Config) (*broker.Broker, *amqp.Server) {
+	t.Helper()
 	dir := t.TempDir()
 	au, err := auth.New(dir, []auth.SeedUser{{Name: "guest", Password: "guest", VHost: "/", Tags: []string{auth.TagAdministrator}}}, nil)
 	if err != nil {
@@ -34,7 +39,7 @@ func newTestBroker(t *testing.T) (*broker.Broker, *amqp.Server) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := broker.New(broker.Config{DefaultVHost: "/", SyncWrites: false}, st, au)
+	b, err := broker.New(cfg, st, au)
 	if err != nil {
 		t.Fatal(err)
 	}

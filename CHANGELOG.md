@@ -168,6 +168,14 @@ image itself with the drop-in test.
 
 ### Added
 
+- Consumer timeouts, following RabbitMQ 4.3.8: `consumer_timeout`,
+  `consumer_timeout_response`, the `x-consumer-timeout` queue and consumer
+  arguments and the `consumer-timeout` policy apply to quorum queues. A
+  consumer holding a delivery past its timeout receives `basic.cancel` and
+  its messages return to the queue (or its channel is closed with
+  `close_channel`); the management API reports `consumer_timeout` per
+  consumer. `x-consumer-timeout` is refused for classic queues, and
+  `consumer_timeout` is no longer reported as an ignored setting.
 - Memory and disk resource alarms, as in RabbitMQ: `vm_memory_high_watermark`
   and `disk_free_limit` (relative or absolute, with RabbitMQ's size units) are
   enforced instead of ignored. While an alarm is in effect, connections that

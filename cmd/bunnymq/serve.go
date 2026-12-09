@@ -89,7 +89,12 @@ func openBroker(cfg *config.Config) (*broker.Broker, error) {
 	if err != nil {
 		return nil, fmt.Errorf("cannot initialize store: %w", err)
 	}
-	return broker.New(broker.Config{DefaultVHost: cfg.DefaultVHost, SyncWrites: cfg.SyncWrites, NodeName: cfg.NodeName}, st, au)
+	// consumer_timeout = 0 times deliveries out at once, as in RabbitMQ.
+	timeout := max(time.Duration(cfg.ConsumerTimeout)*time.Millisecond, time.Nanosecond)
+	return broker.New(broker.Config{
+		DefaultVHost: cfg.DefaultVHost, SyncWrites: cfg.SyncWrites, NodeName: cfg.NodeName,
+		ConsumerTimeout: timeout, ConsumerTimeoutClose: cfg.ConsumerTimeoutResponse == "close_channel",
+	}, st, au)
 }
 
 // resolveDataDir keeps data written by BunnyMQ v1.0 images in use, and warns

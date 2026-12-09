@@ -35,6 +35,8 @@ func policyKey(key string) string {
 		return "x-queue-mode"
 	case "alternate-exchange":
 		return "alternate-exchange"
+	case "consumer-timeout":
+		return "x-consumer-timeout"
 	}
 	return ""
 }

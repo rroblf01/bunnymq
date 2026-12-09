@@ -323,7 +323,16 @@ func applyRabbitKey(cfg *Config, key, value string, seen map[string]bool) error 
 		// Memory is always measured as resident set size, as RabbitMQ's
 		// default "rss" strategy, and there is no paging ratio.
 	case key == "consumer_timeout":
-		cfg.Pending[key] = value
+		n, err := strconv.ParseInt(value, 10, 64)
+		if err != nil || n < 0 {
+			return fmt.Errorf("invalid consumer_timeout %q", value)
+		}
+		cfg.ConsumerTimeout = n
+	case key == "consumer_timeout_response":
+		if value != "notify_consumer" && value != "close_channel" {
+			return fmt.Errorf("invalid consumer_timeout_response %q", value)
+		}
+		cfg.ConsumerTimeoutResponse = value
 	case strings.HasPrefix(key, "deprecated_features."), strings.HasPrefix(key, "cluster_formation."),
 		strings.HasPrefix(key, "cluster_partition_handling"), strings.HasPrefix(key, "collect_statistics"):
 		// Cluster and deprecation settings have no single-node meaning.

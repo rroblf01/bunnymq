@@ -297,6 +297,13 @@ func (s *Server) consumerJSON(v *broker.VHost, q *broker.Queue, c *broker.Consum
 		"active": true, "activity_status": "up", "arguments": args,
 		"channel_details": map[string]any{},
 	}
+	if c.HasTimeout {
+		args["x-consumer-timeout"] = c.Timeout.Milliseconds()
+	}
+	// Quorum queue consumers report the timeout that applies to them.
+	if d, ok := q.ConsumerTimeout(c); ok {
+		out["consumer_timeout"] = d.Milliseconds()
+	}
 	ref, ok := c.Sink.(broker.ChannelRef)
 	if !ok {
 		return out

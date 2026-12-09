@@ -100,6 +100,8 @@ stomp.default_vhost = web
 log.console.level = debug
 vm_memory_high_watermark.relative = 0.4
 disk_free_limit.absolute = 2GB
+consumer_timeout = 900000
+consumer_timeout_response = close_channel
 deprecated_features.permit.transient_nonexcl_queues = true
 federation.something = 1
 `)
@@ -130,6 +132,8 @@ federation.something = 1
 		"fail":        {cfg.TLSFailIfNoPeerCert, true},
 		"watermark":   {cfg.MemoryHighWatermark, 0.4},
 		"disk limit":  {cfg.DiskFreeLimit, uint64(2_000_000_000)},
+		"timeout":     {cfg.ConsumerTimeout, int64(900_000)},
+		"response":    {cfg.ConsumerTimeoutResponse, "close_channel"},
 	}
 	for name, c := range checks {
 		if c[0] != c[1] {

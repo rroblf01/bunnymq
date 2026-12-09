@@ -34,6 +34,7 @@ RabbitMQ's. Supported keys:
 | `heartbeat`, `frame_max`, `channel_max`, `max_message_size` | Connection tuning |
 | `password_hashing_module` | `rabbit_password_hashing_sha256`, `_sha512` or `_md5` |
 | `cluster_name`, `load_definitions`, `log.console.level`, `log.default.level` | Node settings |
+| `consumer_timeout` (ms, default 1800000), `consumer_timeout_response` (`notify_consumer` or `close_channel`) | Quorum queue consumer timeouts |
 | `vm_memory_high_watermark.relative`/`.absolute`, `disk_free_limit.absolute`/`.relative` | Resource alarm thresholds (default 0.6 of the memory and 50 MB, as RabbitMQ; sizes accept `MB`, `GiB`, ... units) |
 
 Keys that only make sense for a RabbitMQ cluster or the Erlang VM

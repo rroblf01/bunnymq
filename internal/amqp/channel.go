@@ -15,6 +15,9 @@ type channelDelivery struct {
 	entry    model.Entry
 	queue    *broker.Queue
 	tag      uint64
+	// stale deliveries were returned to their queue by a consumer timeout:
+	// acknowledging them is accepted and does nothing.
+	stale bool
 }
 
 type pendingPublish struct {
@@ -159,13 +162,13 @@ func (ch *channel) cleanup() {
 	ch.mu.Unlock()
 
 	for _, d := range unacked {
-		if d.queue != nil {
+		if d.queue != nil && !d.stale {
 			d.queue.Requeue(d.consumer, d.entry.ID)
 		}
 	}
 	for _, st := range settles {
 		for _, d := range st.deliveries {
-			if d.queue != nil {
+			if d.queue != nil && !d.stale {
 				d.queue.Requeue(d.consumer, d.entry.ID)
 			}
 		}
@@ -709,9 +712,15 @@ func (ch *channel) handleBasic(methodID uint16, r *Reader) bool {
 			return false
 		}
 		ch.mu.Unlock()
+		timeout, hasTimeout, terr := q.ConsumerTimeoutArg(args)
+		if terr != nil {
+			ch.fail(terr.Code, terr.Text)
+			return false
+		}
 		c := &broker.Consumer{
 			Tag: tag, Queue: q, NoAck: noAck, Exclusive: exclusive,
 			Priority: int(argInt(args["x-priority"])), Prefetch: int(ch.perConsumerPrefetch), Sink: ch,
+			Timeout: timeout, HasTimeout: hasTimeout,
 		}
 		ch.mu.Lock()
 		ch.consumers[tag] = c
@@ -1175,8 +1184,11 @@ func (ch *channel) settle(tag uint64, multiple, requeue, reject bool) bool {
 }
 
 func (ch *channel) applySettle(deliveries []*channelDelivery, requeue, reject bool) {
-	ch.unackedN.Add(-int64(len(deliveries)))
 	for _, d := range deliveries {
+		if d.stale {
+			continue
+		}
+		ch.unackedN.Add(-1)
 		if reject {
 			d.queue.Reject(d.consumer, d.entry.ID, requeue)
 		} else {
@@ -1196,7 +1208,47 @@ func (ch *channel) requeueAll() {
 	ch.unackedN.Store(0)
 	ch.mu.Unlock()
 	for _, d := range deliveries {
-		d.queue.Requeue(d.consumer, d.entry.ID)
+		if !d.stale {
+			d.queue.Requeue(d.consumer, d.entry.ID)
+		}
+	}
+}
+
+// ConsumerTimedOut implements broker.TimeoutSink. With closeChannel the
+// channel is closed as RabbitMQ's close_channel response does; otherwise the
+// queue already returned the consumer's deliveries, so they are marked stale
+// and the client receives basic.cancel. Like RabbitMQ, the consumer stays
+// registered, so the client may still cancel it.
+func (ch *channel) ConsumerTimedOut(c *broker.Consumer, closeChannel bool) {
+	if closeChannel {
+		ch.fail(ReplyPreconditionFail, fmt.Sprintf("delivery acknowledgement on channel %d timed out. "+
+			"This timeout value can be configured, see consumers doc guide to learn more", ch.id))
+		return
+	}
+	ch.mu.Lock()
+	for _, d := range ch.unacked {
+		if d.consumer == c && !d.stale {
+			d.stale = true
+			ch.unackedN.Add(-1)
+		}
+	}
+	for _, st := range ch.txSettles {
+		for _, d := range st.deliveries {
+			if d.consumer == c && !d.stale {
+				// Deferred acknowledgements still count against prefetch.
+				d.stale = true
+				ch.unackedN.Add(-1)
+			}
+		}
+	}
+	active := ch.consumers[c.Tag] == c
+	closed := ch.closed
+	ch.mu.Unlock()
+	if active && !closed {
+		w := NewWriter()
+		w.ShortStr(c.Tag)
+		w.U8(0)
+		_ = ch.sendMethod(ClassBasic, BasicCancel, w.Bytes())
 	}
 }
 

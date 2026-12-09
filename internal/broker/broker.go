@@ -18,6 +18,13 @@ type Config struct {
 	DefaultVHost string
 	SyncWrites   bool
 	NodeName     string
+	// ConsumerTimeout is consumer_timeout: how long a delivery to a quorum
+	// queue consumer may stay unacknowledged. 0 disables it.
+	ConsumerTimeout time.Duration
+	// ConsumerTimeoutClose closes the channel on timeout
+	// (consumer_timeout_response = close_channel) instead of cancelling the
+	// consumer and returning its messages.
+	ConsumerTimeoutClose bool
 }
 
 // Stats holds broker-wide counters.

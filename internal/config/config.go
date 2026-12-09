@@ -80,11 +80,14 @@ type Config struct {
 	DiskFreeLimit               uint64  `json:"disk_free_limit"`
 	DiskFreeLimitRelative       float64 `json:"disk_free_limit_relative"`
 
+	// ConsumerTimeout is consumer_timeout in milliseconds (quorum queues).
+	// ConsumerTimeoutResponse is notify_consumer (cancel the consumer and
+	// return its messages) or close_channel.
+	ConsumerTimeout         int64  `json:"consumer_timeout"`
+	ConsumerTimeoutResponse string `json:"consumer_timeout_response"`
+
 	// EnabledPlugins is the effective plugin list (rabbitmq_* names).
 	EnabledPlugins []string `json:"-"`
-	// Pending holds recognised RabbitMQ settings that are not enforced yet,
-	// such as memory and disk alarm thresholds.
-	Pending map[string]string `json:"-"`
 	// Warnings collects configuration that was accepted but ignored.
 	Warnings []string `json:"-"`
 }
@@ -134,7 +137,6 @@ func Default() *Config {
 		DefaultPermissions: Permissions{Configure: ".*", Write: ".*", Read: ".*"},
 		VHosts:             []string{"/"},
 		NodeName:           defaultNodeName(),
-		Pending:            map[string]string{},
 		Heartbeat:          60,
 		FrameMax:           131072,
 		ChannelMax:         2047,
@@ -143,6 +145,9 @@ func Default() *Config {
 
 		MemoryHighWatermark: 0.6,
 		DiskFreeLimit:       50_000_000,
+
+		ConsumerTimeout:         1_800_000,
+		ConsumerTimeoutResponse: "notify_consumer",
 	}
 }
 

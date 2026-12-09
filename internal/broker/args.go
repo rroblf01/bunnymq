@@ -89,6 +89,15 @@ func validateQueueArgs(vhost, queue string, args model.Table) *Error {
 	if err := oneOf("x-queue-type", "classic", "quorum", "stream"); err != nil {
 		return err
 	}
+	if v, ok := args["x-consumer-timeout"]; ok {
+		queueType, _ := args["x-queue-type"].(string)
+		if queueType == "" {
+			queueType = "classic"
+		}
+		if err := checkConsumerTimeout(vhost, queue, queueType, v); err != nil {
+			return err
+		}
+	}
 	if v, ok := args["x-single-active-consumer"]; ok {
 		if _, isBool := v.(bool); !isBool {
 			return errf(CodePreconditionFail, "invalid type '%s' for arg 'x-single-active-consumer' in queue '%s' in vhost '%s'", fieldType(v), queue, vhost)

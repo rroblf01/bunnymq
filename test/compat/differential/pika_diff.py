@@ -544,6 +544,48 @@ def scenario_direct_reply_to(host):
     return out
 
 
+def scenario_consumer_timeout(host):
+    """Quorum queue consumer timeouts (notify_consumer) and argument checks."""
+    out = {}
+    conn = connect(host)
+    ch = conn.channel()
+    q = name("ctimeout")
+    ch.queue_declare(q, durable=True, arguments={"x-queue-type": "quorum", "x-consumer-timeout": 1000})
+    for i in range(3):
+        ch.basic_publish("", q, f"m{i}".encode())
+    ch.basic_qos(prefetch_count=2)
+    got, cancelled = [], []
+    start = time.time()
+    ch.add_on_cancel_callback(lambda m: cancelled.append(round(time.time() - start)))
+    tag = ch.basic_consume(q, lambda c, m, p, b: got.append((b.decode(), m.delivery_tag)), auto_ack=False)
+    while time.time() - start < 10 and not cancelled:
+        conn.process_data_events(0.2)
+    out["got"] = [g[0] for g in got]
+    out["cancelled_after_s"] = cancelled
+    ok = ch.queue_declare(q, passive=True).method
+    # The timed-out consumer stays registered, without messages.
+    out["ready_and_consumers"] = (ok.message_count, ok.consumer_count)
+    ch.basic_ack(got[0][1])  # a late ack is harmless
+    out["channel_open_after_late_ack"] = ch.queue_declare(q, passive=True).method.message_count
+    m, _, body = ch.basic_get(q, auto_ack=True)
+    out["next"] = (body.decode(), m.redelivered)
+    # Deleting the queue cancels the timed-out consumer a second time, which
+    # pika's BlockingChannel does not expect: delete it from another connection
+    # once this one is closed.
+    conn.close()
+    conn = connect(host)
+    conn.channel().queue_delete(q)
+    out["classic_arg"] = closed_code(lambda: conn.channel().queue_declare(
+        name("ct"), durable=True, arguments={"x-consumer-timeout": 1000}))
+    c2 = conn.channel()
+    q2 = c2.queue_declare(name("ct"), durable=True, arguments={"x-queue-type": "quorum"}).method.queue
+    out["negative_consumer_arg"] = closed_code(lambda: c2.basic_consume(
+        q2, lambda *a: None, arguments={"x-consumer-timeout": -1}))
+    conn.channel().queue_delete(q2)
+    conn.close()
+    return out
+
+
 SCENARIOS = [v for k, v in sorted(globals().items()) if k.startswith("scenario_")]
 
 hosts = (os.environ["BROKER_A"], os.environ["BROKER_B"])

@@ -32,10 +32,17 @@ type Consumer struct {
 	Sink      DeliverySink
 	Closed    bool
 	Ready     atomic.Bool
+	// Timeout is the consumer's x-consumer-timeout argument, if HasTimeout.
+	Timeout    time.Duration
+	HasTimeout bool
+	// TimedOut is set (under the queue lock) once a delivery timed out: the
+	// consumer stays registered, as in RabbitMQ, but gets no more messages
+	// until the client cancels it.
+	TimedOut bool
 }
 
 func (c *Consumer) canDeliver() bool {
-	if c.Closed || c.Sink == nil || !c.Ready.Load() {
+	if c.Closed || c.TimedOut || c.Sink == nil || !c.Ready.Load() {
 		return false
 	}
 	if c.Prefetch > 0 && c.InFlight >= c.Prefetch {
@@ -59,6 +66,9 @@ type QueueOptions struct {
 	QueueType          string
 	SingleActive       bool
 	Lazy               bool
+	// ConsumerTimeout is x-consumer-timeout (argument or policy).
+	ConsumerTimeout    time.Duration
+	HasConsumerTimeout bool
 }
 
 // Queue stores ready and unacknowledged entries.
@@ -101,6 +111,17 @@ type Queue struct {
 
 	stats  QueueStats
 	policy string
+
+	// Consumer timeouts (quorum queues): the deadline of each tracked
+	// unacknowledged delivery and a timer for the earliest one.
+	deadlines map[uint64]deliveryDeadline
+	ctTimer   *time.Timer
+	ctAt      time.Time
+}
+
+type deliveryDeadline struct {
+	c  *Consumer // nil for basic.get
+	at time.Time
 }
 
 // QueueStats holds cheap counters used by the management API.
@@ -183,6 +204,11 @@ func parseQueueOptions(args model.Table) QueueOptions {
 	o.QueueType = strArg(args["x-queue-type"])
 	o.SingleActive = boolArg(args["x-single-active-consumer"])
 	o.Lazy = strArg(args["x-queue-mode"]) == "lazy"
+	if v, ok := args["x-consumer-timeout"]; ok {
+		if n, isInt := wholeNumber(v); isInt && n >= 0 {
+			o.ConsumerTimeout, o.HasConsumerTimeout = time.Duration(n)*time.Millisecond, true
+		}
+	}
 	if o.QueueType == "" {
 		o.QueueType = "classic"
 	}
@@ -571,6 +597,7 @@ var minPolicyKeys = map[string]bool{
 	"x-expires":          true,
 	"x-max-length":       true,
 	"x-max-length-bytes": true,
+	"x-consumer-timeout": true,
 }
 
 func mergePolicyArgs(args, def model.Table) model.Table {
@@ -668,6 +695,7 @@ func (q *Queue) dispatchLoop() {
 		if !c.NoAck {
 			c.InFlight++
 			q.unacked[e.ID] = e
+			q.trackDeadlineLocked(e.ID, c)
 		}
 		noAckLog := q.log
 		q.stats.Deliver++
@@ -680,6 +708,7 @@ func (q *Queue) dispatchLoop() {
 			q.mu.Lock()
 			if !c.NoAck {
 				delete(q.unacked, e.ID)
+				delete(q.deadlines, e.ID)
 				if c.InFlight > 0 {
 					c.InFlight--
 				}
@@ -805,6 +834,7 @@ func (q *Queue) Ack(c *Consumer, id uint64) bool {
 		return false
 	}
 	delete(q.unacked, id)
+	delete(q.deadlines, id)
 	if c != nil && c.InFlight > 0 {
 		c.InFlight--
 	}
@@ -827,6 +857,7 @@ func (q *Queue) Requeue(c *Consumer, id uint64) bool {
 		return false
 	}
 	delete(q.unacked, id)
+	delete(q.deadlines, id)
 	if c != nil && c.InFlight > 0 {
 		c.InFlight--
 	}
@@ -851,6 +882,7 @@ func (q *Queue) Reject(c *Consumer, id uint64, requeue bool) bool {
 		return false
 	}
 	delete(q.unacked, id)
+	delete(q.deadlines, id)
 	if c != nil && c.InFlight > 0 {
 		c.InFlight--
 	}
@@ -880,6 +912,7 @@ func (q *Queue) Get(noAck bool) (model.Entry, int, bool) {
 		q.scheduleExpiryLocked()
 		if !noAck {
 			q.unacked[e.ID] = e
+			q.trackDeadlineLocked(e.ID, nil)
 		}
 		log := q.log
 		q.stats.Deliver++
@@ -1016,6 +1049,9 @@ func (q *Queue) Close() error {
 	q.closed = true
 	if q.expTimer != nil {
 		q.expTimer.Stop()
+	}
+	if q.ctTimer != nil {
+		q.ctTimer.Stop()
 	}
 	if q.idleTimer != nil {
 		q.idleTimer.Stop()
