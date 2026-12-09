@@ -117,7 +117,7 @@ func toFloat(v any) float64 {
 
 func (v *VHost) assertExchangeEquivalent(e *Exchange, typ string, durable, autoDelete, internal bool, args model.Table) *Error {
 	res := v.resourceName("exchange", e.Name)
-	if err := assertField(res, "type", e.Type, typ); err != nil {
+	if err := assertField(res, "type", erlangAtom(e.Type), erlangAtom(typ)); err != nil {
 		return err
 	}
 	if err := assertField(res, "durable", e.Durable, durable); err != nil {
@@ -149,4 +149,18 @@ func (v *VHost) assertQueueEquivalent(q *Queue, durable, exclusive, autoDelete b
 
 func queueLocked(v *VHost, name string) *Error {
 	return errf(CodeResourceLocked, "cannot obtain exclusive access to locked queue '%s' in vhost '%s'. It could be originally declared on another connection or the exclusive property value does not match that of the original declaration.", name, v.Name)
+}
+
+// erlangAtom formats an exchange type as RabbitMQ prints the atom: quoted
+// when it is not a plain lowercase word, as in ”x-delayed-message”.
+func erlangAtom(s string) string {
+	plain := s != "" && s[0] >= 'a' && s[0] <= 'z'
+	for i := 0; plain && i < len(s); i++ {
+		c := s[i]
+		plain = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '@'
+	}
+	if plain {
+		return s
+	}
+	return "'" + s + "'"
 }

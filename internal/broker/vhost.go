@@ -23,6 +23,8 @@ type VHost struct {
 
 	// replies maps direct reply-to address ids to their consumers.
 	replies sync.Map
+	// delayed holds the messages of delayed message exchanges.
+	delayed *delayedMessages
 }
 
 func newVHost(b *Broker, name string) *VHost {
@@ -33,6 +35,7 @@ func newVHost(b *Broker, name string) *VHost {
 		queues:    make(map[string]*Queue),
 		policies:  make(map[string]*Policy),
 	}
+	v.delayed = newDelayedMessages(v)
 	v.ensureBuiltins()
 	return v
 }
@@ -122,7 +125,7 @@ func (v *VHost) DeclareExchange(name, typ string, passive, durable, autoDelete, 
 		typ = "direct"
 	}
 	switch typ {
-	case "direct", "fanout", "topic", "headers":
+	case "direct", "fanout", "topic", "headers", DelayedExchangeType:
 	default:
 		return nil, errf(CodeCommandInvalid, "unknown exchange type %q", typ)
 	}
@@ -156,6 +159,12 @@ func (v *VHost) DeclareExchange(name, typ string, passive, durable, autoDelete, 
 	}
 	if passive {
 		return nil, errf(CodeNotFound, "no exchange '%s' in vhost '%s'", name, v.Name)
+	}
+	if typ == DelayedExchangeType {
+		// Like the plugin, only a new exchange is validated.
+		if err := validateDelayedType(args); err != nil {
+			return nil, err
+		}
 	}
 	e := newExchange(v, name, typ, durable, autoDelete, internal, args)
 	v.applyExchangePolicy(e)
@@ -531,7 +540,14 @@ func (v *VHost) publish(exchangeName, routingKey string, msg *model.Message, d *
 			return res, errf(CodeAccessRefused, "cannot publish to internal exchange '%s' in vhost '%s'", exchangeName, v.Name)
 		}
 		seen := map[*Exchange]bool{}
-		queues = v.route(ex, routingKey, msg.Properties.Headers)
+		if delay, ok := delayOf(ex, msg); ok {
+			// The message waits in the vhost: this publish routes nowhere.
+			if err := v.delayed.hold(ex, routingKey, msg, delay, d); err != nil {
+				return res, err
+			}
+		} else {
+			queues = v.route(ex, routingKey, msg.Properties.Headers)
+		}
 		// Follow the alternate-exchange chain while the message is unroutable.
 		for cur := ex; len(queues) == 0 && cur != nil; {
 			seen[cur] = true
@@ -661,6 +677,7 @@ func (v *VHost) Close() {
 		return
 	}
 	v.closed = true
+	v.delayed.close(false)
 	queues := make([]*Queue, 0, len(v.queues))
 	for _, q := range v.queues {
 		queues = append(queues, q)

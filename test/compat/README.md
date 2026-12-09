@@ -35,13 +35,17 @@ docker compose -f test/compat/differential/compose.yaml run --rm paho-diff
 docker compose -f test/compat/differential/compose.yaml run --rm stomp-diff
 docker compose -f test/compat/differential/compose.yaml run --rm rhea-diff
 docker compose -f test/compat/differential/compose.yaml run --rm http-diff
+docker compose -f test/compat/differential/compose.yaml up -d --build rabbitmq-delayed
+docker compose -f test/compat/differential/compose.yaml run --rm delayed-diff
 docker compose -f test/compat/differential/compose.yaml down -v
 ```
 
 Both brokers read the same `rabbitmq/rabbitmq.conf` and `enabled_plugins`.
 `http-diff` exercises the management API (vhosts, exchanges, queues, bindings,
 publish/get, users, permissions, health checks, definitions) and compares the
-status code and the normalized body of every response.
+status code and the normalized body of every response. `delayed-diff` compares
+the delayed message exchange against `rabbitmq-delayed`: RabbitMQ 4.2 with the
+`rabbitmq_delayed_message_exchange` 4.2.0 plugin, which does not load on 4.3.
 
 ## Drop-in test
 

@@ -18,6 +18,10 @@ type Exchange struct {
 	Internal   bool
 	Args       model.Table
 
+	// kind is the type that routes messages: Type, or the x-delayed-type of
+	// a delayed message exchange.
+	kind string
+
 	mu       sync.RWMutex
 	bindings []*Binding // in creation order, for listings and fanout/headers routing
 	byKey    map[bindingKey][]*Binding
@@ -54,8 +58,17 @@ func newExchange(v *VHost, name, typ string, durable, autoDelete, internal bool,
 	if args == nil {
 		args = model.Table{}
 	}
+	kind := typ
+	if typ == DelayedExchangeType {
+		// Exchanges recovered or redeclared without a valid x-delayed-type
+		// route like a direct exchange.
+		kind = "direct"
+		if t, ok := stringValue(args["x-delayed-type"]); ok && routingType(t) {
+			kind = t
+		}
+	}
 	return &Exchange{
-		Name: name, Type: typ, Durable: durable, AutoDelete: autoDelete,
+		Name: name, Type: typ, kind: kind, Durable: durable, AutoDelete: autoDelete,
 		Internal: internal, Args: args, vhost: v,
 	}
 }
@@ -153,7 +166,7 @@ func (e *Exchange) removeDestination(q *Queue, dst *Exchange) bool {
 func (e *Exchange) match(routingKey string, headers model.Table) []*Binding {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	switch e.Type {
+	switch e.kind {
 	case "direct":
 		return append([]*Binding(nil), e.direct[routingKey]...)
 	case "topic":

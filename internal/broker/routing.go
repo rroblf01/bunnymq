@@ -140,7 +140,7 @@ func (e *Exchange) index(b *Binding) {
 	}
 	k := keyOf(b)
 	e.byKey[k] = append(e.byKey[k], b)
-	switch e.Type {
+	switch e.kind {
 	case "direct":
 		if e.direct == nil {
 			e.direct = make(map[string][]*Binding)
@@ -161,7 +161,7 @@ func (e *Exchange) unindex(b *Binding) {
 	if len(e.byKey[k]) == 0 {
 		delete(e.byKey, k)
 	}
-	switch e.Type {
+	switch e.kind {
 	case "direct":
 		e.direct[b.RoutingKey] = without(e.direct[b.RoutingKey], b)
 		if len(e.direct[b.RoutingKey]) == 0 {

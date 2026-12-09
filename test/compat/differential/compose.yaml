@@ -28,6 +28,20 @@ services:
       retries: 20
       start_period: 20s
 
+  # RabbitMQ 4.2 with the delayed message exchange plugin, the reference for
+  # delayed-diff.
+  rabbitmq-delayed:
+    build:
+      context: .
+      dockerfile: rabbitmq-delayed.Dockerfile
+    hostname: rabbitmq-delayed
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 10s
+      retries: 20
+      start_period: 20s
+
   pika-diff:
     build:
       context: .
@@ -92,3 +106,16 @@ services:
     environment:
       BROKER_A: bunnymq
       BROKER_B: rabbitmq
+
+  delayed-diff:
+    build:
+      context: .
+      dockerfile: delayed.Dockerfile
+    depends_on:
+      bunnymq:
+        condition: service_healthy
+      rabbitmq-delayed:
+        condition: service_healthy
+    environment:
+      BROKER_A: bunnymq
+      BROKER_B: rabbitmq-delayed

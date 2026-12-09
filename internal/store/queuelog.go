@@ -140,6 +140,12 @@ func (s *Store) OpenQueue(vhost, queue string, syncWrites bool, resident int) (*
 	return l, entries, nil
 }
 
+// HasQueue reports whether a queue has a message store on disk.
+func (s *Store) HasQueue(vhost, queue string) bool {
+	_, err := os.Stat(s.queueDir(vhost, queue))
+	return err == nil
+}
+
 // DeleteQueue removes the message store of a queue after it has been closed.
 func (s *Store) DeleteQueue(vhost, queue string) error {
 	legacy := filepath.Join(s.dir, "queues", queueDirName(vhost, queue)+".log")

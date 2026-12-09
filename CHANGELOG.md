@@ -3,12 +3,15 @@
 ## Unreleased
 
 Correctness and drop-in release. Every change below was checked against
-RabbitMQ 4.3.8: AMQP 0-9-1 behaviour with the differential suite (24
+RabbitMQ 4.3.8: AMQP 0-9-1 behaviour with the differential suite (27
 scenarios), the management API with the HTTP differential (92 requests), and the
 image itself with the drop-in test.
 
 ### Fixed
 
+- 64-bit integers in AMQP 0-9-1 field tables are sent as the signed long `l`,
+  as RabbitMQ does, and `l` is read as signed. BunnyMQ sent `L`, which clients
+  such as the Java one reject, for headers such as `x-death` counts.
 - Messages dead-lettered after a delivery (rejected) arrive in the
   dead-letter queue marked redelivered, as in RabbitMQ.
 - `x-delivery-limit` is refused for classic queues and accepted with any value
@@ -172,6 +175,13 @@ image itself with the drop-in test.
 
 ### Added
 
+- The delayed message exchange (`x-delayed-message` exchanges with
+  `x-delayed-type` and the `x-delay` header), built in and following the
+  `rabbitmq_delayed_message_exchange` plugin on RabbitMQ 4.2: the same
+  declaration errors, negated `x-delay` on delivery, returns and alternate
+  exchange copies for the delayed publish, messages kept by exchange name and
+  persisted for durable exchanges, and `messages_delayed` in the management
+  API. A new `delayed-diff` differential suite compares it with the plugin.
 - Quorum queue delivery limits, following RabbitMQ 4.3.8: returned messages
   carry `x-acquired-count` and, after failed returns (reject with requeue or a
   closed channel, not nack or recover), `x-delivery-count`. Past

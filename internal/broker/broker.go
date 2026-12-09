@@ -287,6 +287,7 @@ func (b *Broker) DeleteVHost(name string) error {
 	for _, q := range v.Queues() {
 		_ = v.deleteQueue(q.Name, false, false)
 	}
+	v.delayed.close(true)
 	v.Close()
 	if b.auth != nil {
 		b.auth.DeleteVHostPermissions(name)
@@ -645,6 +646,9 @@ func (b *Broker) restore(snap Snapshot) error {
 					}
 				}
 			}
+		}
+		if err := v.delayed.recover(); err != nil {
+			return err
 		}
 	}
 	if maxID >= b.nextID.Load() {

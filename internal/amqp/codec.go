@@ -161,9 +161,10 @@ func (r *Reader) FieldValue() any {
 		return int32(r.U32())
 	case 'i':
 		return r.U32()
-	case 'L':
-		return int64(r.U64())
 	case 'l':
+		// RabbitMQ's long is signed, whatever the 0-9-1 specification says.
+		return int64(r.U64())
+	case 'L':
 		return r.U64()
 	case 'f':
 		return math.Float32frombits(r.U32())
@@ -283,13 +284,15 @@ func (w *Writer) FieldValue(v any) {
 		w.U8('i')
 		w.U32(x)
 	case int64:
-		w.U8('L')
+		// RabbitMQ only emits the signed long 'l': clients such as the Java
+		// one reject 'L'.
+		w.U8('l')
 		w.U64(uint64(x))
 	case uint64:
 		w.U8('l')
 		w.U64(x)
 	case int:
-		w.U8('L')
+		w.U8('l')
 		w.U64(uint64(x))
 	case uint:
 		w.U8('l')

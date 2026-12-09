@@ -135,7 +135,21 @@ func (s *Server) exchangeJSON(v *broker.VHost, e *broker.Exchange) map[string]an
 	if p := e.Policy(); p != "" {
 		out["policy"] = p
 	}
+	if e.Type == broker.DelayedExchangeType {
+		out["messages_delayed"] = e.DelayedMessages()
+	}
 	return out
+}
+
+// exchangeTypes lists the exchange types for the overview and nodes.
+func exchangeTypes() []map[string]any {
+	return []map[string]any{
+		{"name": "direct", "description": "AMQP direct exchange, as per the AMQP specification", "enabled": true},
+		{"name": "fanout", "description": "AMQP fanout exchange, as per the AMQP specification", "enabled": true},
+		{"name": "headers", "description": "AMQP headers exchange, as per the AMQP specification", "enabled": true},
+		{"name": "topic", "description": "AMQP topic exchange, as per the AMQP specification", "enabled": true},
+		{"name": broker.DelayedExchangeType, "description": "Delayed Message Exchange.", "enabled": true},
+	}
 }
 
 // exchangeName maps the management API's name for the default exchange.

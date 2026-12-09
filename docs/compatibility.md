@@ -101,6 +101,21 @@ Implemented:
   classic queue is refused, as in RabbitMQ.
 - Memory and disk alarms: publishing connections are blocked with
   `connection.blocked`/`connection.unblocked` (see Operations).
+- The `x-delayed-message` exchange type of the delayed message exchange
+  plugin, built in (no plugin file to mount) and checked against RabbitMQ 4.2
+  with the plugin's 4.2.0 release. `x-delayed-type` picks the routing (direct,
+  fanout, topic or headers) and is validated, with the plugin's errors, when
+  the exchange is created. A message with a positive `x-delay` (milliseconds,
+  an integer or a decimal string, at most 2^32-1) is routed once the delay has
+  passed, with `x-delay` negated; other messages are routed right away. As
+  with the plugin, the delayed publish itself routes nowhere (a mandatory
+  message is returned and the alternate exchange gets a copy), messages are
+  kept by exchange name (deleting and redeclaring the exchange keeps them),
+  messages sent to a durable exchange survive a restart whatever their
+  delivery mode, message TTL counts from the delayed routing, and the
+  management API reports `messages_delayed`. Unlike the plugin on RabbitMQ
+  4.2, topic delayed exchanges route, and a non-numeric `x-delay` string routes
+  the message right away instead of closing the connection.
 
 Known limitations:
 
@@ -238,7 +253,7 @@ RabbitMQ.
 - Clustering, mirrors, quorum queues with Raft, stream queues.
 - Federation and shovel.
 - OAuth, LDAP and external identity providers.
-- Arbitrary RabbitMQ plugins.
+- Arbitrary RabbitMQ plugins (the delayed message exchange is built in).
 - AMQP 0-10 and MQTT 3.1.
 - Erlang distribution: `rabbitmqctl` reaches only the local node, through a
   unix socket, and cluster commands report a standalone node.
@@ -251,7 +266,9 @@ These are intentionally outside the single-node compatibility contract.
 and STOMP plugins enabled), runs the same AMQP 0-9-1, MQTT, STOMP and AMQP 1.0
 scenarios against both brokers, and compares normalized message metadata and
 bodies. `http-diff` sends the same management API requests to both and compares
-status codes and response bodies.
+status codes and response bodies. `delayed-diff` compares the delayed message
+exchange with RabbitMQ 4.2 running the plugin's 4.2.0 release, which does not
+load on 4.3.
 
 `test/compat/dropin/` starts one unmodified compose file twice, once with the
 `rabbitmq:4.3.8-management` image and once with BunnyMQ's, with the same
