@@ -48,6 +48,19 @@ func appendRecordFlags(buf []byte, e model.Entry, flags byte) ([]byte, error) {
 	buf = binary.BigEndian.AppendUint32(buf, recordMagicV2)
 	buf = append(buf, 0, 0, 0, 0, 0, 0, 0, 0, 0) // length, crc and flags, filled below
 	p := len(buf)
+	buf = appendPayload(buf, e)
+	payloadLen := len(buf) - p
+	if payloadLen > maxRecordLen {
+		return buf[:start], errors.New("store: message too large")
+	}
+	binary.BigEndian.PutUint32(buf[start+4:start+8], uint32(payloadLen))
+	binary.BigEndian.PutUint32(buf[start+8:start+12], crc32.Checksum(buf[p:], crcTable))
+	buf[start+flagsOffset] = flags
+	return buf, nil
+}
+
+// appendPayload appends the encoded message of e (a record's payload).
+func appendPayload(buf []byte, e model.Entry) []byte {
 	buf = append(buf, 'N')
 	buf = binary.BigEndian.AppendUint64(buf, e.ID)
 	buf = binary.BigEndian.AppendUint64(buf, uint64(unixNano(e.Enqueued)))
@@ -65,15 +78,7 @@ func appendRecordFlags(buf []byte, e model.Entry, flags byte) ([]byte, error) {
 	} else {
 		buf = appendBytes(buf, e.Message.Body)
 	}
-	buf = appendExtension(buf, e.Message)
-	payloadLen := len(buf) - p
-	if payloadLen > maxRecordLen {
-		return buf[:start], errors.New("store: message too large")
-	}
-	binary.BigEndian.PutUint32(buf[start+4:start+8], uint32(payloadLen))
-	binary.BigEndian.PutUint32(buf[start+8:start+12], crc32.Checksum(buf[p:], crcTable))
-	buf[start+flagsOffset] = flags
-	return buf, nil
+	return appendExtension(buf, e.Message)
 }
 
 // decodeMessage parses a message payload. The body is copied.

@@ -52,6 +52,11 @@ Implemented:
   not exist`.
 - Message and queue TTL (the lower of both applies, `expiration: "0"` is
   honoured), expired at the head of the queue even without consumers.
+- Published properties are validated like RabbitMQ: `user_id` must name the
+  authenticated user (unless it has the `impersonator` tag) and `expiration`
+  must be a whole number of milliseconds up to 4294967295, with RabbitMQ's
+  406 errors (`no_integer`, `{value_negative,N}`, `{leftover_string,S}`,
+  `{value_too_large,N}`).
 - Dead-letter exchanges, including the default exchange (`""`), dead-letter
   routing keys and RabbitMQ's `x-death` format: one entry per queue and reason
   with an incrementing `count`, `original-expiration`, and the
@@ -138,8 +143,10 @@ Known limitations:
   RabbitMQ.
 - Quorum queues run on a single node: they follow RabbitMQ's quorum queue
   semantics (delivery limits, consumer timeouts) but there is no Raft
-  replication. Stream queues are not supported.
+  replication.
 - `channel.flow` pauses/resumes delivery but is otherwise a compatibility shim.
+- Stream queues are reachable over AMQP 0-9-1, AMQP 1.0 and STOMP, not over
+  the binary stream protocol (port 5552), and run on a single node.
 - `x-queue-mode=lazy` is accepted and has no extra effect: as with RabbitMQ's
   classic queues v2, every queue keeps at most 2048 messages (8 MiB) in memory
   and pages the rest of its backlog to disk. Priority queues keep one FIFO
@@ -194,8 +201,8 @@ Implemented:
 
 Known limitations:
 
-- No link resumption, no AMQP 1.0 transactions, no stream filters and no
-  dynamic (temporary queue) sources. AMQP 1.0 transactions are an explicit
+- No link resumption, no AMQP 1.0 transactions, no SQL or property filter
+  expressions and no dynamic (temporary queue) sources. AMQP 1.0 transactions are an explicit
   non-goal; see [`v1-scope.md`](v1-scope.md).
 - Binding locations returned by `GET /bindings` identify arguments with a
   32-bit hash of the same shape as RabbitMQ's, but not RabbitMQ's
@@ -264,7 +271,17 @@ Implemented:
 - STOMP-over-WebSocket on port 15674.
 
 STOMP topic destinations are mapped to AMQP routing keys by replacing `/` with
-`.`. The original destination is preserved in the `x-stomp-destination` header.
+`.`.
+
+Frames are converted to and from AMQP 0-9-1 like RabbitMQ: on SEND,
+`content-type`, `content-encoding`, `persistent` (`true`), `priority`,
+`correlation-id`, `reply-to`, `expiration`, `amqp-message-id`, `timestamp`,
+`type`, `user-id` and `app-id` become properties and the other headers
+(including `receipt`) message headers; a repeated header keeps its first value
+and `message-id` is refused. A MESSAGE carries those properties, the string and
+integer message headers, `redelivered`, and a `destination` built from the
+exchange and routing key (`/queue/q`, `/topic/k`, `/exchange/x/k`); a
+`reply-to` without a leading `/` becomes `/reply-queue/...`.
 
 Known limitations:
 
@@ -319,9 +336,42 @@ the vhosts' `limits`).
 The vhost component in queue paths uses `%2F` for the default vhost, as in
 RabbitMQ.
 
+## Stream queues
+
+`x-queue-type: stream` declares an append-only log stored in BunnyMQ's own
+segment files (`streams/` in the data directory). As in RabbitMQ 4.3:
+
+- Streams are durable, not exclusive and not auto-delete; queue arguments other
+  than `x-max-length-bytes`, `x-max-age`, `x-stream-max-segment-size-bytes`,
+  `x-stream-filter-size-bytes`, `x-initial-cluster-size` and
+  `x-queue-leader-locator` are refused with RabbitMQ's errors. The `max-age`
+  and `stream-max-segment-size-bytes` policy keys apply too.
+- Messages are written in chunks; a chunk never makes its segment much larger
+  than the segment size, and each new segment uses up one offset (osiris'
+  tracking chunk). Retention removes whole segments from the start, by size or
+  by age, keeping the active one.
+- Consumers need a prefetch and manual acknowledgements. `x-stream-offset`
+  takes `first`, `last` (the start of the last chunk), `next` (the default), an
+  offset, a timestamp or an interval such as `1h`; deliveries carry the
+  `x-stream-offset` header. Acknowledging only returns credit: nack, reject and
+  AMQP 1.0 `released` never redeliver, and `redelivered` is always false.
+- `x-stream-filter-value` (a header, or a message annotation for AMQP 1.0
+  publishers) feeds a per-chunk Bloom filter; `x-stream-filter` and
+  `x-stream-match-unfiltered` skip chunks without a matching value, so a chunk
+  shared with matching messages is delivered whole, as in RabbitMQ.
+- `basic.get`, `queue.purge` and automatic acknowledgement close the
+  connection with `NOT_IMPLEMENTED`; `x-priority` is refused.
+- AMQP 1.0 receivers use the `rabbitmq:stream-offset-spec`,
+  `rabbitmq:stream-filter` and `rabbitmq:stream-match-unfiltered` source
+  filters and may be pre-settled. STOMP subscriptions use the
+  `x-stream-offset` (`first`, `last`, `next`, `offset=N`, `timestamp=T`),
+  `x-stream-filter` (comma-separated) and `x-stream-match-unfiltered` headers
+  and need `ack:client` and a `prefetch-count`.
+
 ## Not implemented
 
-- Clustering, mirrors, quorum queues with Raft, stream queues.
+- Clustering, mirrors, quorum queues with Raft, the binary stream protocol and
+  super streams.
 - Federation and shovel.
 - OAuth, LDAP and external identity providers.
 - Arbitrary RabbitMQ plugins (the delayed message exchange is built in).

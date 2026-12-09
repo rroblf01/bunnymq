@@ -27,6 +27,7 @@ type pendingPublish struct {
 	immediate  bool
 	bodySize   uint64
 	props      model.Properties
+	hasExpiry  bool // the expiration property was sent, even empty
 	body       []byte
 }
 
@@ -616,8 +617,13 @@ func (ch *channel) handleQueue(methodID uint16, r *Reader) bool {
 			ch.fail(ReplyAccessRefused, "access refused to queue "+queue)
 			return false
 		}
-		if _, err := v.QueueFor(queue, ch.conn.baseCtx); err != nil {
+		pq, err := v.QueueFor(queue, ch.conn.baseCtx)
+		if err != nil {
 			ch.fail(err.Code, err.Text)
+			return false
+		}
+		if pq.IsStream() {
+			ch.conn.protocolError(ReplyNotImplemented, fmt.Sprintf("queue.purge not supported by stream queues queue '%s' in vhost '%s'", queue, ch.conn.vhostName))
 			return false
 		}
 		n, err := v.PurgeQueue(queue)
@@ -655,7 +661,9 @@ func (ch *channel) handleQueue(methodID uint16, r *Reader) bool {
 			ch.fail(qerr.Code, qerr.Text)
 			return false
 		default:
-			count, _ = q.Depth()
+			if !q.IsStream() { // RabbitMQ reports 0 for streams
+				count, _ = q.Depth()
+			}
 			if err := v.DeleteQueue(queue, ifUnused, ifEmpty); err != nil && err.Code != ReplyNotFound {
 				ch.fail(err.Code, err.Text)
 				return false
@@ -744,6 +752,25 @@ func (ch *channel) handleBasic(methodID uint16, r *Reader) bool {
 			return false
 		}
 		ch.mu.Unlock()
+		var stream *broker.StreamSpec
+		if q.IsStream() {
+			// As in RabbitMQ: stream consumers need a prefetch count and
+			// manual acknowledgements.
+			where := fmt.Sprintf("stream queue '%s' in vhost '%s'", q.Name, ch.conn.vhostName)
+			if ch.perConsumerPrefetch == 0 && ch.globalPrefetch.Load() == 0 {
+				ch.fail(ReplyPreconditionFail, "consumer prefetch count is not set for "+where)
+				return false
+			}
+			if noAck {
+				ch.conn.protocolError(ReplyNotImplemented, "automatic acknowledgement not supported by "+where)
+				return false
+			}
+			var serr *broker.Error
+			if stream, serr = q.ParseStreamConsumerArgs(args); serr != nil {
+				ch.fail(serr.Code, serr.Text)
+				return false
+			}
+		}
 		timeout, hasTimeout, terr := q.ConsumerTimeoutArg(args)
 		if terr != nil {
 			ch.fail(terr.Code, terr.Text)
@@ -752,7 +779,7 @@ func (ch *channel) handleBasic(methodID uint16, r *Reader) bool {
 		c := &broker.Consumer{
 			Tag: tag, Queue: q, NoAck: noAck, Exclusive: exclusive,
 			Priority: int(argInt(args["x-priority"])), Prefetch: int(ch.perConsumerPrefetch), Sink: ch,
-			Timeout: timeout, HasTimeout: hasTimeout,
+			Timeout: timeout, HasTimeout: hasTimeout, Stream: stream,
 		}
 		ch.mu.Lock()
 		ch.consumers[tag] = c
@@ -854,6 +881,10 @@ func (ch *channel) handleBasic(methodID uint16, r *Reader) bool {
 		q, qerr := ch.conn.vhost.QueueFor(queueName, ch.conn.baseCtx)
 		if qerr != nil {
 			ch.fail(qerr.Code, qerr.Text)
+			return false
+		}
+		if q.IsStream() {
+			ch.conn.protocolError(ReplyNotImplemented, fmt.Sprintf("basic.get not supported by stream queues queue '%s' in vhost '%s'", queueName, ch.conn.vhostName))
 			return false
 		}
 		e, remaining, ok := q.Get(noAck)
@@ -1054,6 +1085,7 @@ func (ch *channel) handleHeader(payload []byte) bool {
 	ch.mu.Lock()
 	p.bodySize = bodySize
 	p.props = props
+	p.hasExpiry = len(payload) >= 14 && ParsePropertyFlags(payload[12:])&flagExpiration != 0
 	p.body = make([]byte, 0, int(bodySize))
 	ch.mu.Unlock()
 	if bodySize == 0 {
@@ -1132,6 +1164,12 @@ func (ch *channel) routePublish(p *pendingPublish, durable *sync.WaitGroup) bool
 			return false
 		}
 		p.props.ReplyTo = addr
+	}
+	if err := broker.CheckPublishProperties(p.props.UserID, ch.conn.user,
+		p.props.UserID != "" && ch.conn.srv.Broker.Auth().HasTag(ch.conn.user, "impersonator"),
+		p.props.Expiration, p.hasExpiry || p.props.Expiration != ""); err != nil {
+		ch.fail(err.Code, err.Text)
+		return false
 	}
 	ch.mu.Lock()
 	confirms := ch.confirms

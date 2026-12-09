@@ -39,6 +39,10 @@ func policyKey(key string) string {
 		return "x-consumer-timeout"
 	case "delivery-limit":
 		return "x-delivery-limit"
+	case "max-age":
+		return "x-max-age"
+	case "stream-max-segment-size-bytes":
+		return "x-stream-max-segment-size-bytes"
 	}
 	return ""
 }

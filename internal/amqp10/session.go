@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/rroblf01/bunnymq/internal/broker"
 	"github.com/rroblf01/bunnymq/internal/model"
@@ -388,6 +389,20 @@ func (s *session) attachConsumer(f *frame, l *link) *amqpError {
 	l.consumer = &broker.Consumer{
 		Tag: fmt.Sprintf("ctag-%d-%d-%d", c.connID, s.channel, l.handle), Queue: q,
 		NoAck: l.settled, Priority: priority, Sink: l,
+	}
+	if q.IsStream() {
+		args := streamFilterArgs(describedField(source, 7))
+		spec, err := q.ParseStreamConsumerArgs(args)
+		if err != nil {
+			if _, isStr := args["x-stream-offset"].(string); isStr {
+				// RabbitMQ reads an unknown offset string as an interval.
+				err = &broker.Error{Code: broker.CodePreconditionFail, Text: fmt.Sprintf(
+					"failed consuming from stream queue '%s' in vhost '%s': invalid_max_age", q.Name, c.vhost)}
+			}
+			s.refuseAttach(f, brokerError(err))
+			return nil
+		}
+		l.consumer.Stream = spec
 	}
 	if err := q.AddConsumer(l.consumer); err != nil {
 		s.refuseAttach(f, brokerError(err))
@@ -943,3 +958,73 @@ func (s *session) publish(l *link, id uint32, settled bool, payload []byte) *amq
 }
 
 func (s *Server) maxMessageSize() int { return 128 << 20 }
+
+// streamFilterArgs converts the stream filters of a source filter set to the
+// AMQP 0-9-1 consumer arguments, as RabbitMQ does; a filter of another type
+// is ignored.
+func streamFilterArgs(v any) model.Table {
+	args := model.Table{}
+	filters, _ := v.(map[string]any)
+	for _, f := range filters {
+		d, ok := f.(described)
+		if !ok {
+			continue
+		}
+		desc, _ := d.Desc.(symbol)
+		switch desc {
+		case "rabbitmq:stream-offset-spec":
+			switch x := d.Value.(type) {
+			case timestamp:
+				args["x-stream-offset"] = time.Unix(int64(x)/1000, 0) // 0-9-1 uses seconds
+			case string:
+				args["x-stream-offset"] = x
+			case symbol:
+				args["x-stream-offset"] = string(x)
+			default:
+				if n, ok := nonNegative(x); ok {
+					args["x-stream-offset"] = n
+				}
+			}
+		case "rabbitmq:stream-filter":
+			switch x := d.Value.(type) {
+			case string:
+				args["x-stream-filter"] = x
+			case []any:
+				var vals []any
+				for _, e := range x {
+					if s, ok := e.(string); ok {
+						vals = append(vals, s)
+					}
+				}
+				args["x-stream-filter"] = vals
+			}
+		case "rabbitmq:stream-match-unfiltered":
+			if b, ok := d.Value.(bool); ok {
+				args["x-stream-match-unfiltered"] = b
+			}
+		}
+	}
+	return args
+}
+
+func nonNegative(v any) (int64, bool) {
+	switch x := v.(type) {
+	case uint8:
+		return int64(x), true
+	case uint16:
+		return int64(x), true
+	case uint32:
+		return int64(x), true
+	case uint64:
+		return int64(x), x <= 1<<63-1
+	case int8:
+		return int64(x), x >= 0
+	case int16:
+		return int64(x), x >= 0
+	case int32:
+		return int64(x), x >= 0
+	case int64:
+		return x, x >= 0
+	}
+	return 0, false
+}

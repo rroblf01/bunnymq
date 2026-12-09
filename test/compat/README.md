@@ -35,6 +35,7 @@ docker compose -f test/compat/differential/compose.yaml run --rm paho-diff
 docker compose -f test/compat/differential/compose.yaml run --rm mqtt-diff
 docker compose -f test/compat/differential/compose.yaml run --rm limits-diff
 docker compose -f test/compat/differential/compose.yaml run --rm stomp-diff
+docker compose -f test/compat/differential/compose.yaml run --rm streams-diff
 docker compose -f test/compat/differential/compose.yaml run --rm rhea-diff
 docker compose -f test/compat/differential/compose.yaml run --rm amqp10-diff
 docker compose -f test/compat/differential/compose.yaml run --rm http-diff
@@ -49,11 +50,15 @@ publish/get, users, permissions, health checks, definitions) and compares the
 status code and the normalized body of every response. `amqp10-diff` uses
 RabbitMQ's AMQP 1.0 Python client (`rabbitmq-amqp-python-client`) for the
 `/management` node, v2 addresses, publish and consumer outcomes, large and
-pre-settled messages and AMQP 0-9-1 interoperability. `mqtt-diff` uses paho-mqtt and pika for MQTT 5 property forwarding, MQTT 3.1.1
+pre-settled messages, stream consumers and AMQP 0-9-1 interoperability. `mqtt-diff` uses paho-mqtt and pika for MQTT 5 property forwarding, MQTT 3.1.1
 subscribers, MQTT/AMQP 0-9-1 conversion in both directions and retained
 messages (exact matching, QoS, clearing, expiry). `limits-diff` covers vhost and user limits and topic permissions: the
 management endpoints and their validation errors, the refusals over AMQP 0-9-1
-and MQTT, and definitions export and import. `delayed-diff` compares
+and MQTT, and definitions export and import. `streams-diff` covers stream
+queues with pika and raw STOMP frames: declaration errors, unsupported
+operations, offsets, credit, filtering, retention and management.
+`stomp-diff` sends raw frames and compares MESSAGE headers, SEND conversion
+to AMQP 0-9-1 properties, refused SENDs and destinations. `delayed-diff` compares
 the delayed message exchange against `rabbitmq-delayed`: RabbitMQ 4.2 with the
 `rabbitmq_delayed_message_exchange` 4.2.0 plugin, which does not load on 4.3.
 

@@ -269,7 +269,9 @@ func (v *VHost) DeclareQueue(name string, passive, durable, exclusive, autoDelet
 		return nil, err
 	}
 	if strArg(args["x-queue-type"]) == "stream" {
-		return nil, errf(CodeNotImplemented, "stream queues are not supported")
+		if err := validateStream(v.Name, name, durable, exclusive, autoDelete, args); err != nil {
+			return nil, err
+		}
 	}
 	v.mu.Lock()
 	if limit, ok := v.limitLocked(LimitMaxQueues); ok && int64(len(v.queues)+v.creating) >= limit {
@@ -336,7 +338,9 @@ func (v *VHost) deleteQueue(name string, ifUnused, ifEmpty bool) *Error {
 			v.maybeAutoDeleteExchange(e)
 		}
 	}
-	if q.Durable {
+	if q.stream != nil {
+		_ = v.broker.store.DeleteStream(v.Name, name)
+	} else if q.Durable {
 		_ = v.broker.store.DeleteQueue(v.Name, name)
 	}
 	v.broker.save()

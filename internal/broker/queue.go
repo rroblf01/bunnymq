@@ -31,7 +31,9 @@ type Consumer struct {
 	InFlight  int
 	Sink      DeliverySink
 	Closed    bool
-	Ready     atomic.Bool
+	// Stream is the x-stream-offset and filter of a stream queue consumer.
+	Stream *StreamSpec
+	Ready  atomic.Bool
 	// Timeout is the consumer's x-consumer-timeout argument, if HasTimeout.
 	Timeout    time.Duration
 	HasTimeout bool
@@ -73,6 +75,11 @@ type QueueOptions struct {
 	// returns a message survives before it is dead-lettered or dropped
 	// (-1: unlimited).
 	DeliveryLimit int
+	// Stream retention and layout: x-max-age, x-stream-max-segment-size-bytes
+	// and x-stream-filter-size-bytes (MaxLengthBytes also applies).
+	MaxAge             time.Duration
+	StreamSegmentBytes int64
+	StreamFilterBytes  int
 }
 
 // Queue stores ready and unacknowledged entries.
@@ -90,8 +97,10 @@ type Queue struct {
 	cond *sync.Cond
 	// levels holds the ready entries, one FIFO per priority (a single one
 	// for a queue without x-max-priority), like rabbit_priority_queue.
-	levels    []fifo
-	readyN    int
+	levels []fifo
+	readyN int
+	// stream is set for a stream queue: messages go to its log instead.
+	stream    *streamQueue
 	unacked   map[uint64]model.Entry
 	consumers []*Consumer
 	rr        int
@@ -158,6 +167,17 @@ func newQueue(v *VHost, name string, durable, exclusive, autoDelete bool, args m
 	}
 	q.cond = sync.NewCond(&q.mu)
 	q.levels = make([]fifo, max(q.Opts.MaxPriority, 0)+1)
+	if q.Opts.QueueType == "stream" {
+		st, err := openStream(q)
+		if err != nil {
+			return nil, errf(CodeInternalError, "cannot open stream: %v", err)
+		}
+		q.stream = st
+		q.mu.Lock()
+		q.lastUsed = time.Now()
+		q.mu.Unlock()
+		return q, nil
+	}
 	if durable {
 		log, entries, err := v.broker.store.OpenQueue(v.Name, name, v.broker.SyncWrites(), pageWindow)
 		if err != nil {
@@ -215,6 +235,11 @@ func parseQueueOptions(args model.Table) QueueOptions {
 	if o.QueueType == "" {
 		o.QueueType = "classic"
 	}
+	if s, ok := args["x-max-age"].(string); ok {
+		o.MaxAge, _ = parseMaxAge(s)
+	}
+	o.StreamSegmentBytes = intArg(args["x-stream-max-segment-size-bytes"])
+	o.StreamFilterBytes = int(intArg(args["x-stream-filter-size-bytes"]))
 	o.DeliveryLimit = -1
 	if o.QueueType == "quorum" {
 		// RabbitMQ 4 defaults to 20; a negative limit means unlimited and a
@@ -316,6 +341,9 @@ func (q *Queue) Offer(e model.Entry) (bool, *Error) { return q.offer(e, nil) }
 // offer is Offer for a publish that tracks durability: a persisted copy adds
 // itself to d and releases it once it is on disk.
 func (q *Queue) offer(e model.Entry, d *durability) (bool, *Error) {
+	if q.stream != nil {
+		return q.stream.append(e, d)
+	}
 	now := time.Now()
 	if e.Enqueued.IsZero() {
 		e.Enqueued = now
@@ -592,6 +620,9 @@ func (q *Queue) applyPolicyArgs(policy string, def model.Table) {
 	defer q.mu.Unlock()
 	q.policy = policy
 	q.Opts = parseQueueOptions(mergePolicyArgs(q.Args, def))
+	if q.stream != nil {
+		q.stream.log.SetRetention(streamRetention(q.Opts))
+	}
 	q.armIdleLocked()
 	q.scheduleExpiryLocked()
 	q.cond.Broadcast()
@@ -788,6 +819,10 @@ func (q *Queue) pickConsumerLocked() *Consumer {
 
 // Notify wakes the dispatcher, for example after prefetch or readiness changes.
 func (q *Queue) Notify() {
+	if q.stream != nil {
+		q.stream.kickAll()
+		return
+	}
 	q.mu.Lock()
 	q.cond.Broadcast()
 	q.mu.Unlock()
@@ -818,6 +853,9 @@ func (q *Queue) AddConsumer(c *Consumer) *Error {
 	q.hadConsumers = true
 	q.touchLocked()
 	q.cond.Broadcast()
+	if q.stream != nil {
+		q.stream.start(c)
+	}
 	return nil
 }
 
@@ -836,6 +874,9 @@ func (q *Queue) RemoveConsumer(c *Consumer) {
 	q.cond.Broadcast()
 	deleteNow := q.AutoDelete && q.hadConsumers && len(q.consumers) == 0 && !q.closed
 	q.mu.Unlock()
+	if q.stream != nil {
+		q.stream.stopConsumer(c)
+	}
 	if deleteNow {
 		q.VHost.deleteQueue(q.Name, false, false)
 	}
@@ -843,6 +884,10 @@ func (q *Queue) RemoveConsumer(c *Consumer) {
 
 // Ack acknowledges a delivery. c may be nil for basic.get.
 func (q *Queue) Ack(c *Consumer, id uint64) bool {
+	if q.stream != nil {
+		q.stream.settle(c)
+		return true
+	}
 	q.mu.Lock()
 	e, ok := q.unacked[id]
 	if !ok {
@@ -875,6 +920,10 @@ func (q *Queue) Requeue(c *Consumer, id uint64) bool { return q.giveBack(c, id, 
 func (q *Queue) Release(c *Consumer, id uint64) bool { return q.giveBack(c, id, false) }
 
 func (q *Queue) giveBack(c *Consumer, id uint64, failed bool) bool {
+	if q.stream != nil {
+		q.stream.settle(c)
+		return true
+	}
 	q.mu.Lock()
 	e, ok := q.unacked[id]
 	if !ok {
@@ -933,7 +982,7 @@ func deliveryView(e model.Entry) model.Entry {
 
 // Reject settles a delivery, either requeueing it or dead-lettering/dropping it.
 func (q *Queue) Reject(c *Consumer, id uint64, requeue bool) bool {
-	if requeue {
+	if requeue || q.stream != nil {
 		return q.giveBack(c, id, true)
 	}
 	q.mu.Lock()
@@ -960,6 +1009,9 @@ func (q *Queue) Reject(c *Consumer, id uint64, requeue bool) bool {
 
 // Get pops one ready message. When noAck is false the caller must settle it.
 func (q *Queue) Get(noAck bool) (model.Entry, int, bool) {
+	if q.stream != nil {
+		return model.Entry{}, 0, false
+	}
 	var gone []model.Entry
 	now := time.Now()
 	q.mu.Lock()
@@ -1054,6 +1106,10 @@ type QueueInfo struct {
 
 // Info returns a snapshot of the queue's counters.
 func (q *Queue) Info() QueueInfo {
+	streamCount := -1
+	if q.stream != nil {
+		streamCount = q.stream.count()
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	info := QueueInfo{
@@ -1064,6 +1120,9 @@ func (q *Queue) Info() QueueInfo {
 	for _, e := range q.unacked {
 		info.UnackedBytes += int64(e.Size)
 	}
+	if streamCount >= 0 {
+		info.Ready = streamCount
+	}
 	if len(q.consumers) == 0 {
 		info.IdleSince = q.lastUsed
 	}
@@ -1072,6 +1131,9 @@ func (q *Queue) Info() QueueInfo {
 
 // Purge removes ready messages, keeping unacknowledged ones recoverable.
 func (q *Queue) Purge() int {
+	if q.stream != nil {
+		return 0
+	}
 	q.mu.Lock()
 	n := q.readyLenLocked()
 	var locs []uint64
@@ -1125,10 +1187,17 @@ func (q *Queue) Close() error {
 	log, temp := q.log, q.tempLog
 	q.log = nil
 	q.mu.Unlock()
+	var streamErr error
+	if q.stream != nil {
+		streamErr = q.stream.close()
+	}
 	for _, c := range consumers {
 		if n, ok := c.Sink.(interface{ ConsumerCancelled(*Consumer, string) }); ok {
 			n.ConsumerCancelled(c, c.Tag)
 		}
+	}
+	if q.stream != nil {
+		return streamErr
 	}
 	switch {
 	case log == nil:
@@ -1285,6 +1354,9 @@ func (q *Queue) Stats() QueueStats {
 
 // Depth returns ready and unacknowledged message counts.
 func (q *Queue) Depth() (ready, unacked int) {
+	if q.stream != nil {
+		return q.stream.count(), 0
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	return q.readyLenLocked(), len(q.unacked)

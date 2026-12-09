@@ -158,3 +158,16 @@ services:
     environment:
       BROKER_A: bunnymq
       BROKER_B: rabbitmq
+
+  streams-diff:
+    build:
+      context: .
+      dockerfile: streams.Dockerfile
+    depends_on:
+      bunnymq:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    environment:
+      BROKER_A: bunnymq
+      BROKER_B: rabbitmq

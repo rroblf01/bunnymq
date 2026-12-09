@@ -215,6 +215,11 @@ func parseMessage(payload []byte) (*model.Message, msgAddress, error) {
 			if deaths := deathsFrom10(e.Value); deaths != nil {
 				headers["x-death"] = deaths
 			}
+		case k == "x-stream-filter-value":
+			a.StreamFilter, _ = e.Value.(string)
+			if cv, ok := to091(e.Value); ok {
+				headers[k] = cv
+			}
 		case strings.HasPrefix(k, "x-") && len(k) <= 255 && !internalHeader(k):
 			if cv, ok := to091(e.Value); ok {
 				headers[k] = cv
@@ -459,8 +464,9 @@ func encodeDelivery(e model.Entry) []byte {
 	}
 	// Broker annotations: routing, dead-lettering and quorum queue counts.
 	for _, k := range []string{"x-first-death-reason", "x-first-death-queue", "x-first-death-exchange",
-		"x-last-death-reason", "x-last-death-queue", "x-last-death-exchange", "x-acquired-count", "x-delivery-count"} {
-		if v, ok := h[k]; ok && (msg.AMQP10 != nil || strings.HasPrefix(k, "x-acquired") || strings.HasPrefix(k, "x-delivery")) {
+		"x-last-death-reason", "x-last-death-queue", "x-last-death-exchange", "x-acquired-count", "x-delivery-count",
+		"x-stream-offset"} {
+		if v, ok := h[k]; ok && (msg.AMQP10 != nil || strings.HasPrefix(k, "x-acquired") || strings.HasPrefix(k, "x-delivery") || k == "x-stream-offset") {
 			annotations = append(annotations, entry{symbol(k), from091(v)})
 		}
 	}
@@ -529,7 +535,7 @@ func brokerAnnotation(k string) bool {
 	switch k {
 	case "x-death", "x-first-death-reason", "x-first-death-queue", "x-first-death-exchange",
 		"x-last-death-reason", "x-last-death-queue", "x-last-death-exchange",
-		"x-acquired-count", "x-delivery-count":
+		"x-acquired-count", "x-delivery-count", "x-stream-offset":
 		return true
 	}
 	return false

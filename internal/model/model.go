@@ -77,6 +77,9 @@ type AMQP10 struct {
 	// length: a single data section shares its bytes.
 	BodyInBare bool
 	BodyOffset int
+	// StreamFilter is the x-stream-filter-value message annotation, read when
+	// the message is appended to a stream (not stored).
+	StreamFilter string
 }
 
 // Decimal is the AMQP decimal field type.

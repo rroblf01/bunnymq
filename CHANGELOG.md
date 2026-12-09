@@ -3,14 +3,24 @@
 ## Unreleased
 
 Correctness and drop-in release. Every change below was checked against
-RabbitMQ 4.3.8: AMQP 0-9-1 behaviour with the differential suite (27
-scenarios), AMQP 1.0 with RabbitMQ's own AMQP 1.0 client (18 scenarios), MQTT
+RabbitMQ 4.3.8: AMQP 0-9-1 behaviour with the differential suite (28
+scenarios), AMQP 1.0 with RabbitMQ's own AMQP 1.0 client (19 scenarios), MQTT
 with paho-mqtt and pika (8 scenarios), limits and topic permissions (11
-scenarios), the management API with the HTTP differential (92 requests), and
+scenarios), streams (10 scenarios), STOMP (5 scenarios), the management API with the HTTP differential (92 requests), and
 the image itself with the drop-in test.
 
 ### Fixed
 
+- `user_id` and `expiration` are validated on publish (AMQP 0-9-1 and STOMP)
+  with RabbitMQ's 406 errors; BunnyMQ accepted any user id, which let a client
+  impersonate another user, and any expiration.
+- STOMP frames are converted like RabbitMQ: SEND headers such as `priority`,
+  `correlation-id`, `reply-to`, `expiration`, `amqp-message-id`, `timestamp`,
+  `type`, `user-id` and `app-id` become AMQP properties instead of headers, a
+  repeated header keeps its first value and `message-id` is refused. MESSAGE
+  frames carry the message's properties and string and integer headers,
+  `redelivered`, and a destination built from the exchange and routing key;
+  BunnyMQ sent only `content-type` and the destination of the SEND.
 - AMQP 1.0: a queue deleted while a receiving link attaches no longer leaves
   the link in the management registry (a data race between the attach and
   the queue's cancellation).
@@ -200,6 +210,15 @@ the image itself with the drop-in test.
 
 ### Added
 
+- Stream queues (`x-queue-type: stream`) over AMQP 0-9-1, AMQP 1.0 and STOMP,
+  stored in BunnyMQ's own segment files with chunk-level Bloom filters:
+  offsets (`first`, `last`, `next`, numbers, timestamps, intervals), retention
+  by `x-max-length-bytes` and `x-max-age` (also as policies), segment size,
+  `x-stream-filter`/`x-stream-match-unfiltered`, and RabbitMQ 4.3's errors for
+  refused arguments, `basic.get`, `queue.purge`, automatic acknowledgement and
+  consumers without a prefetch. AMQP 1.0 receivers take the
+  `rabbitmq:stream-*` source filters; STOMP subscriptions the
+  `x-stream-offset`, `x-stream-filter` and `x-stream-match-unfiltered` headers.
 - Topic permissions as in RabbitMQ: the `write` pattern is checked against
   the routing key of publishes and the `read` pattern against binding keys on
   topic exchanges, with `{username}`, `{vhost}` and (MQTT) `{client_id}`

@@ -58,6 +58,8 @@ type conn struct {
 	srv *Server
 	nc  net.Conn
 	br  *bufio.Reader
+	// closing makes the read loop close the connection after the frame.
+	closing bool
 
 	// Outgoing frames are appended to pending and written by writer, so a
 	// client that reads slowly never blocks the queue dispatcher. queued
@@ -224,6 +226,10 @@ func (c *conn) readLoop() {
 			}
 		case "SUBSCRIBE":
 			c.handleSubscribe(f)
+			if c.closing {
+				c.cleanup()
+				return
+			}
 		case "UNSUBSCRIBE":
 			c.handleUnsubscribe(f)
 		case "ACK":
@@ -259,19 +265,11 @@ func (c *conn) handleSend(f *frame) {
 		c.sendError(err.Text)
 		return
 	}
-	props := model.Properties{Headers: model.Table{}, ContentType: f.headers["content-type"]}
-	if strings.EqualFold(f.headers["persistent"], "true") || f.headers["delivery-mode"] == "2" {
-		props.DeliveryMode = 2
+	msg, ferr := c.sendMessage(f, exchange, key)
+	if ferr != nil {
+		c.sendNamedError(ferr.message, ferr.body)
+		return
 	}
-	for k, v := range f.headers {
-		switch k {
-		case "destination", "content-type", "content-length", "receipt", "transaction", "persistent", "delivery-mode":
-			continue
-		}
-		props.Headers[k] = v
-	}
-	props.Headers["x-stomp-destination"] = f.headers["destination"]
-	msg := &model.Message{Exchange: exchange, RoutingKey: key, Properties: props, Body: f.body}
 	if tx := f.headers["transaction"]; tx != "" {
 		c.tx[tx] = append(c.tx[tx], txOp{kind: "send", frame: *f})
 		return
@@ -315,6 +313,9 @@ func (c *conn) handleSubscribe(f *frame) {
 	}
 	if p, err := strconv.Atoi(f.headers["prefetch-count"]); err == nil && p > 0 {
 		consumer.Prefetch = p
+	}
+	if q.IsStream() && !c.streamConsumer(f, q, consumer) {
+		return
 	}
 	if err := q.AddConsumer(consumer); err != nil {
 		c.sendError(err.Text)
@@ -517,12 +518,11 @@ func (c *conn) handleCommit(f *frame) {
 		case "send":
 			bf := op.frame
 			exchange, key := mapDestination(bf.headers["destination"])
-			props := model.Properties{Headers: model.Table{}, ContentType: bf.headers["content-type"]}
-			if bf.headers["persistent"] == "true" || bf.headers["delivery-mode"] == "2" {
-				props.DeliveryMode = 2
+			msg, ferr := c.sendMessage(&bf, exchange, key)
+			if ferr != nil {
+				c.sendNamedError(ferr.message, ferr.body)
+				return
 			}
-			props.Headers["x-stomp-destination"] = bf.headers["destination"]
-			msg := &model.Message{Exchange: exchange, RoutingKey: key, Properties: props, Body: bf.body}
 			if _, err := c.v.Publish(exchange, key, msg); err != nil {
 				c.sendError(err.Text)
 				return
@@ -641,14 +641,11 @@ func (c *conn) Deliver(consumer *broker.Consumer, e model.Entry) error {
 		return errors.New("stomp: unknown subscription")
 	}
 	msgID := fmt.Sprintf("%s-%d", sub.id, e.ID)
-	dest := sub.dest
-	if d, ok := e.Message.Properties.Headers["x-stomp-destination"].(string); ok && d != "" {
-		dest = d
-	}
-	headers := map[string]string{
-		"subscription": sub.id, "message-id": msgID,
-		"destination": dest, "content-type": e.Message.Properties.ContentType,
-	}
+	headers := messageHeaders(e.Message)
+	headers["subscription"] = sub.id
+	headers["message-id"] = msgID
+	headers["destination"] = formatDestination(e.Message.Exchange, e.Message.RoutingKey)
+	headers["redelivered"] = strconv.FormatBool(e.Redelivered)
 	if sub.ackMode != "auto" {
 		headers["ack"] = msgID
 	}
@@ -794,7 +791,10 @@ func readFrame(br *bufio.Reader) (*frame, error) {
 		if !ok {
 			return nil, fmt.Errorf("stomp: malformed header %q", l)
 		}
-		f.headers[unescapeHeader(k)] = unescapeHeader(v)
+		k = unescapeHeader(k)
+		if _, dup := f.headers[k]; !dup {
+			f.headers[k] = unescapeHeader(v) // a repeated header keeps its first value
+		}
 	}
 	if cl, ok := f.headers["content-length"]; ok {
 		n, err := strconv.Atoi(cl)
@@ -849,4 +849,191 @@ func (c *conn) cleanup() {
 	_ = c.nc.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	<-c.writerDone
 	_ = c.nc.Close()
+}
+
+// streamConsumer checks a subscription to a stream queue and reads its
+// x-stream-offset, x-stream-filter, x-stream-match-unfiltered and x-priority
+// headers, as RabbitMQ does. It reports whether the subscription may go on.
+func (c *conn) streamConsumer(f *frame, q *broker.Queue, consumer *broker.Consumer) bool {
+	where := fmt.Sprintf("stream queue '%s' in vhost '%s'", q.Name, c.v.Name)
+	if consumer.Prefetch == 0 {
+		c.sendNamedError("precondition_failed", "PRECONDITION_FAILED - consumer prefetch count is not set for "+where)
+		return false
+	}
+	if consumer.NoAck {
+		// RabbitMQ's AMQP channel closes the connection with 540.
+		c.sendNamedError("Processing error", "Processing error")
+		c.sendNamedError("AMQP channel died", "Reason: {shutdown,\n            {connection_closing,\n"+
+			"                {server_initiated_close,540,\n"+
+			"                    \"automatic acknowledgement not supported by "+where+"\"}}}")
+		c.closing = true
+		return false
+	}
+	args := model.Table{}
+	if v, ok := f.headers["x-stream-offset"]; ok {
+		switch {
+		case v == "first" || v == "last" || v == "next":
+			args["x-stream-offset"] = v
+		case strings.HasPrefix(v, "offset="):
+			if n, err := strconv.ParseInt(v[len("offset="):], 10, 64); err == nil {
+				args["x-stream-offset"] = n
+			}
+		case strings.HasPrefix(v, "timestamp="):
+			if n, err := strconv.ParseInt(v[len("timestamp="):], 10, 64); err == nil {
+				args["x-stream-offset"] = time.Unix(n, 0)
+			}
+		}
+	}
+	if v, ok := f.headers["x-stream-filter"]; ok {
+		var vals []any
+		for _, s := range strings.Split(v, ",") {
+			vals = append(vals, s)
+		}
+		args["x-stream-filter"] = vals
+	}
+	if v, ok := f.headers["x-stream-match-unfiltered"]; ok {
+		args["x-stream-match-unfiltered"] = strings.EqualFold(v, "true")
+	}
+	if v, ok := f.headers["x-priority"]; ok {
+		args["x-priority"] = v
+	}
+	spec, err := q.ParseStreamConsumerArgs(args)
+	if err != nil {
+		c.sendNamedError("precondition_failed", "PRECONDITION_FAILED - "+err.Text)
+		return false
+	}
+	consumer.Stream = spec
+	return true
+}
+
+func (c *conn) sendNamedError(message, body string) {
+	c.writeFrame("ERROR", map[string]string{"message": message, "content-type": "text/plain",
+		"version": "1.0,1.1,1.2"}, []byte(body))
+}
+
+// errorFrame is the message header and body of an ERROR frame.
+type errorFrame struct{ message, body string }
+
+// propertyHeaders are the SEND headers RabbitMQ turns into message
+// properties; the other headers become message headers, except the frame
+// headers below.
+var propertyHeaders = map[string]bool{
+	"content-type": true, "content-encoding": true, "persistent": true, "priority": true,
+	"correlation-id": true, "reply-to": true, "expiration": true, "amqp-message-id": true,
+	"timestamp": true, "type": true, "user-id": true, "app-id": true,
+}
+
+var frameHeaders = map[string]bool{
+	"destination": true, "content-length": true, "transaction": true,
+	"redelivered": true, "subscription": true, "ack": true,
+}
+
+// sendMessage converts a SEND frame to a message as RabbitMQ does.
+func (c *conn) sendMessage(f *frame, exchange, key string) (*model.Message, *errorFrame) {
+	h := f.headers
+	if _, ok := h["message-id"]; ok {
+		return nil, &errorFrame{"Invalid header", "'message-id' is not allowed on 'SEND'.\n"}
+	}
+	processing := &errorFrame{"Processing error", "Processing error"}
+	p := model.Properties{
+		ContentType: h["content-type"], ContentEncoding: h["content-encoding"],
+		CorrelationID: h["correlation-id"], ReplyTo: h["reply-to"], Expiration: h["expiration"],
+		MessageID: h["amqp-message-id"], Type: h["type"], UserID: h["user-id"], AppID: h["app-id"],
+		Headers: model.Table{},
+	}
+	if h["persistent"] == "true" {
+		p.DeliveryMode = 2
+	}
+	if v, ok := h["priority"]; ok {
+		n, err := strconv.ParseUint(strings.TrimPrefix(v, "+"), 10, 8)
+		if err != nil {
+			return nil, processing
+		}
+		p.Priority = uint8(n)
+	}
+	if v, ok := h["timestamp"]; ok {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			return nil, processing
+		}
+		p.Timestamp = n
+	}
+	_, hasExpiry := h["expiration"]
+	if err := broker.CheckPublishProperties(p.UserID, c.user,
+		p.UserID != "" && c.srv.Broker.Auth().HasTag(c.user, "impersonator"), p.Expiration, hasExpiry); err != nil {
+		return nil, &errorFrame{"precondition_failed", "PRECONDITION_FAILED - " + err.Text}
+	}
+	for k, v := range h {
+		if !propertyHeaders[k] && !frameHeaders[k] {
+			p.Headers[k] = v
+		}
+	}
+	return &model.Message{Exchange: exchange, RoutingKey: key, Properties: p, Body: f.body}, nil
+}
+
+// messageHeaders are the MESSAGE headers of a message's properties and of
+// its string and integer headers, as RabbitMQ sends them.
+func messageHeaders(m *model.Message) map[string]string {
+	out := map[string]string{}
+	p := &m.Properties
+	for k, v := range p.Headers {
+		switch x := v.(type) {
+		case string:
+			out[k] = x
+		case int32:
+			out[k] = strconv.FormatInt(int64(x), 10)
+		case int64:
+			out[k] = strconv.FormatInt(x, 10)
+		}
+	}
+	delete(out, "x-stomp-destination") // set by older versions
+	set := func(k, v string) {
+		if v != "" {
+			out[k] = v
+		}
+	}
+	set("content-type", p.ContentType)
+	set("content-encoding", p.ContentEncoding)
+	switch p.DeliveryMode {
+	case 0:
+	case 2:
+		out["persistent"] = "true"
+	default:
+		out["persistent"] = strconv.Itoa(int(p.DeliveryMode))
+	}
+	if p.Priority != 0 {
+		out["priority"] = strconv.Itoa(int(p.Priority))
+	}
+	set("correlation-id", p.CorrelationID)
+	if p.ReplyTo != "" {
+		if strings.HasPrefix(p.ReplyTo, "/") {
+			out["reply-to"] = p.ReplyTo
+		} else {
+			out["reply-to"] = "/reply-queue/" + p.ReplyTo
+		}
+	}
+	set("expiration", p.Expiration)
+	set("amqp-message-id", p.MessageID)
+	if p.Timestamp != 0 {
+		out["timestamp"] = strconv.FormatInt(p.Timestamp, 10)
+	}
+	set("type", p.Type)
+	set("user-id", p.UserID)
+	set("app-id", p.AppID)
+	return out
+}
+
+// formatDestination is the destination of a delivered message, built from
+// its exchange and routing key like RabbitMQ's rabbit_routing_parser.
+func formatDestination(exchange, key string) string {
+	esc := strings.NewReplacer("%", "%25", "/", "%2F")
+	switch {
+	case exchange == "":
+		return "/queue/" + esc.Replace(key)
+	case exchange == "amq.topic":
+		return "/topic/" + esc.Replace(key)
+	case key == "":
+		return "/exchange/" + esc.Replace(exchange)
+	}
+	return "/exchange/" + esc.Replace(exchange) + "/" + esc.Replace(key)
 }

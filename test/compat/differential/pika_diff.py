@@ -630,6 +630,38 @@ def scenario_quorum_delivery_limit(host):
     return out
 
 
+def scenario_publish_property_checks(host):
+    """user_id must be the authenticated user and expiration a valid TTL."""
+    out = {}
+    for label, props in [
+        ("expiration_ok", {"expiration": "60000"}),
+        ("expiration_plus", {"expiration": "+5"}),
+        ("expiration_text", {"expiration": "abc"}),
+        ("expiration_negative", {"expiration": "-1"}),
+        ("expiration_decimal", {"expiration": "1.5"}),
+        ("expiration_space", {"expiration": " 10"}),
+        ("expiration_too_large", {"expiration": "99999999999999999999"}),
+        ("expiration_empty", {"expiration": ""}),
+        ("user_id_other", {"user_id": "bob"}),
+        ("user_id_same", {"user_id": "guest"}),
+    ]:
+        conn = connect(host)
+        ch = conn.channel()
+        ch.confirm_delivery()
+        q = name("props")
+        ch.queue_declare(queue=q, exclusive=True)
+        try:
+            ch.basic_publish("", q, b"x", pika.BasicProperties(**props))
+            out[label] = "ok"
+        except pika.exceptions.ChannelClosedByBroker as e:
+            out[label] = [e.reply_code, e.reply_text.replace(q, "<q>")]
+        try:
+            conn.close()
+        except Exception:
+            pass
+    return out
+
+
 SCENARIOS = [v for k, v in sorted(globals().items()) if k.startswith("scenario_")]
 
 hosts = (os.environ["BROKER_A"], os.environ["BROKER_B"])

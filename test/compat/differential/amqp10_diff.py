@@ -465,6 +465,97 @@ def scenario_anonymous(host):
     return out
 
 
+def scenario_stream(host):
+    """Consuming a stream: rabbitmq:stream-* filters, settlement and the
+    x-stream-offset annotation."""
+    from rabbitmq_amqp_python_client.qpid.proton import Described
+    from rabbitmq_amqp_python_client.qpid.proton._data import timestamp, ulong
+    from rabbitmq_amqp_python_client.qpid.proton.reactor import AtMostOnce, Filter
+
+    def filters(**kv):
+        d = {}
+        for k, v in kv.items():
+            sym = symbol("rabbitmq:" + k.replace("_", "-"))
+            d[sym] = Described(sym, v)
+        return d
+
+    class Opts(Filter):
+        def __init__(self, settled=False, **kv):
+            super().__init__(filters(**kv))
+            self.settled = settled
+
+        def apply(self, link):
+            if self.settled:
+                AtMostOnce().apply(link)
+            super().apply(link)
+
+    def take(q, n, accept=True, settled=False, **kv):
+        c = blocking(host)
+        try:
+            r = c.create_receiver("/queues/" + q, credit=10, options=Opts(settled, **kv))
+        except Exception as e:
+            c.close()
+            return ["refused", norm(str(e.args[0]).split("closed due to: ")[-1])]
+        got = []
+        try:
+            for _ in range(n):
+                msg = r.receive(timeout=1.5)
+                ann = {str(k): v for k, v in (msg.annotations or {}).items()}
+                got.append([norm(msg.body), ann.get("x-stream-offset"), msg.delivery_count, msg.first_acquirer])
+                if accept:
+                    r.accept()
+        except Exception as e:
+            got.append(type(e).__name__)
+        r.close()
+        c.close()
+        return got
+
+    m = Mgmt(host)
+    q = name("s")
+    out = {"declare": m.req("PUT", "/queues/" + q, {"arguments": {"x-queue-type": "stream"}})}
+    out["declare"][1].pop("message_count", None)  # RabbitMQ counts asynchronously
+    c = blocking(host)
+    s = c.create_sender("/queues/" + q)
+    for i in range(5):
+        send(s, Message(body=f"m{i}".encode(), annotations={symbol("x-stream-filter-value"): "red" if i % 2 else "blue"},
+                        application_properties={"x-stream-filter-value": "green"}))
+    c.close()
+    time.sleep(0.5)
+    out.update({
+        "default": take(q, 1),
+        "first": take(q, 5, stream_offset_spec="first"),
+        "ulong_3": take(q, 5, stream_offset_spec=ulong(3)),
+        "last": take(q, 5, stream_offset_spec="last"),
+        "interval": take(q, 5, stream_offset_spec="1h"),
+        "timestamp": take(q, 5, stream_offset_spec=timestamp(int(time.time() * 1000) - 3600000)),
+        "bad_string": take(q, 5, stream_offset_spec="nope"),
+        "bad_type": take(q, 1, stream_offset_spec=True),
+        "negative": take(q, 1, stream_offset_spec=-1),
+        "settled": take(q, 5, accept=False, settled=True, stream_offset_spec="first"),
+        "filter_annotation": take(q, 5, stream_offset_spec="first", stream_filter="red"),
+        "filter_app_property": take(q, 5, stream_offset_spec="first", stream_filter="green"),
+        "filter_list": take(q, 5, stream_offset_spec="first", stream_filter=["red", "blue"]),
+    })
+    # Released and rejected messages are not delivered again.
+    c = blocking(host)
+    r = c.create_receiver("/queues/" + q, credit=2, options=Opts(stream_offset_spec="first"))
+    r.receive(timeout=2)
+    r.release()
+    r.receive(timeout=2)
+    r.reject()
+    try:
+        msg = r.receive(timeout=1.5)
+        out["after_release"] = {str(k): v for k, v in (msg.annotations or {}).items()}.get("x-stream-offset")
+        r.accept()
+    except Exception as e:
+        out["after_release"] = type(e).__name__
+    r.close()
+    c.close()
+    m.req("DELETE", "/queues/" + q)
+    m.close()
+    return out
+
+
 SCENARIOS = [v for k, v in sorted(globals().items()) if k.startswith("scenario_")]
 if len(sys.argv) > 1:
     SCENARIOS = [v for v in SCENARIOS if any(a in v.__name__ for a in sys.argv[1:])]
