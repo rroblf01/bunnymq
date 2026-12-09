@@ -37,6 +37,8 @@ func policyKey(key string) string {
 		return "alternate-exchange"
 	case "consumer-timeout":
 		return "x-consumer-timeout"
+	case "delivery-limit":
+		return "x-delivery-limit"
 	}
 	return ""
 }

@@ -69,6 +69,10 @@ type QueueOptions struct {
 	// ConsumerTimeout is x-consumer-timeout (argument or policy).
 	ConsumerTimeout    time.Duration
 	HasConsumerTimeout bool
+	// DeliveryLimit is a quorum queue's delivery limit: how many failed
+	// returns a message survives before it is dead-lettered or dropped
+	// (-1: unlimited).
+	DeliveryLimit int
 }
 
 // Queue stores ready and unacknowledged entries.
@@ -211,6 +215,15 @@ func parseQueueOptions(args model.Table) QueueOptions {
 	}
 	if o.QueueType == "" {
 		o.QueueType = "classic"
+	}
+	o.DeliveryLimit = -1
+	if o.QueueType == "quorum" {
+		// RabbitMQ 4 defaults to 20; a negative limit means unlimited and a
+		// value that is not an integer is ignored.
+		o.DeliveryLimit = defaultDeliveryLimit
+		if n, ok := wholeNumber(args["x-delivery-limit"]); ok {
+			o.DeliveryLimit = int(max(n, -1))
+		}
 	}
 	switch o.Overflow {
 	case "reject-publish", "reject-publish-dlx":
@@ -611,7 +624,32 @@ func mergePolicyArgs(args, def model.Table) model.Table {
 		}
 		merged[k] = v
 	}
+	if limit, ok := deliveryLimit(args["x-delivery-limit"], def["x-delivery-limit"]); ok {
+		merged["x-delivery-limit"] = limit
+	}
 	return merged
+}
+
+// defaultDeliveryLimit is RabbitMQ 4's quorum queue delivery limit.
+const defaultDeliveryLimit = 20
+
+// deliveryLimit resolves the queue argument and the policy value like
+// RabbitMQ 4.3: the lower non-negative one wins, negative values mean
+// unlimited, and values that are not integers are ignored.
+func deliveryLimit(arg, policy any) (int64, bool) {
+	a, aok := wholeNumber(arg)
+	p, pok := wholeNumber(policy)
+	switch {
+	case aok && pok && a >= 0 && p >= 0:
+		return min(a, p), true
+	case aok && a >= 0:
+		return a, true
+	case pok && p >= 0:
+		return p, true
+	case aok || pok:
+		return -1, true
+	}
+	return 0, false
 }
 
 func (q *Queue) readyLenLocked() int { return len(q.entries) - q.head }
@@ -704,7 +742,7 @@ func (q *Queue) dispatchLoop() {
 		}
 		q.mu.Unlock()
 
-		if err := c.Sink.Deliver(c, e); err != nil {
+		if err := c.Sink.Deliver(c, deliveryView(e)); err != nil {
 			q.mu.Lock()
 			if !c.NoAck {
 				delete(q.unacked, e.ID)
@@ -848,8 +886,17 @@ func (q *Queue) Ack(c *Consumer, id uint64) bool {
 	return true
 }
 
-// Requeue returns an unacknowledged delivery to the head of the queue.
-func (q *Queue) Requeue(c *Consumer, id uint64) bool {
+// Requeue returns an unacknowledged delivery to the head of the queue
+// because its consumer failed to process it (the channel or connection
+// closed): for a quorum queue the return counts against the delivery limit.
+func (q *Queue) Requeue(c *Consumer, id uint64) bool { return q.giveBack(c, id, true) }
+
+// Release returns an unacknowledged delivery to the head of the queue
+// without counting it as failed (basic.nack, basic.recover), as RabbitMQ 4.3
+// quorum queues do.
+func (q *Queue) Release(c *Consumer, id uint64) bool { return q.giveBack(c, id, false) }
+
+func (q *Queue) giveBack(c *Consumer, id uint64, failed bool) bool {
 	q.mu.Lock()
 	e, ok := q.unacked[id]
 	if !ok {
@@ -861,6 +908,23 @@ func (q *Queue) Requeue(c *Consumer, id uint64) bool {
 	if c != nil && c.InFlight > 0 {
 		c.InFlight--
 	}
+	if q.Opts.QueueType == "quorum" {
+		e.Acquired++
+		if failed {
+			e.Failed++
+		}
+		if limit := q.Opts.DeliveryLimit; failed && limit >= 0 && int(e.Failed) > limit {
+			q.stats.Ack++
+			q.cond.Broadcast()
+			log := q.log
+			q.mu.Unlock()
+			if log != nil {
+				log.Ack(e.Loc)
+			}
+			q.deadLetter(e, "delivery_limit")
+			return true
+		}
+	}
 	e.Redelivered = true
 	q.prependLocked(e)
 	q.scheduleExpiryLocked()
@@ -870,10 +934,29 @@ func (q *Queue) Requeue(c *Consumer, id uint64) bool {
 	return true
 }
 
+// deliveryView returns the entry as it is delivered: a quorum queue message
+// that came back carries x-acquired-count and, after failed returns,
+// x-delivery-count, as in RabbitMQ 4. The stored message is not modified.
+func deliveryView(e model.Entry) model.Entry {
+	if e.Acquired == 0 || e.Message == nil {
+		return e
+	}
+	m := e.Message.Clone()
+	if m.Properties.Headers == nil {
+		m.Properties.Headers = model.Table{}
+	}
+	m.Properties.Headers["x-acquired-count"] = int64(e.Acquired)
+	if e.Failed > 0 {
+		m.Properties.Headers["x-delivery-count"] = int64(e.Failed)
+	}
+	e.Message = m
+	return e
+}
+
 // Reject settles a delivery, either requeueing it or dead-lettering/dropping it.
 func (q *Queue) Reject(c *Consumer, id uint64, requeue bool) bool {
 	if requeue {
-		return q.Requeue(c, id)
+		return q.giveBack(c, id, true)
 	}
 	q.mu.Lock()
 	e, ok := q.unacked[id]
@@ -925,7 +1008,7 @@ func (q *Queue) Get(noAck bool) (model.Entry, int, bool) {
 		if noAck && log != nil {
 			log.Ack(e.Loc)
 		}
-		return e, n, true
+		return deliveryView(e), n, true
 	}
 	q.mu.Unlock()
 	q.discard(gone, "expired")
@@ -1158,7 +1241,9 @@ func (q *Queue) deadLetter(e model.Entry, reason string) {
 
 	msg.Exchange = dlx
 	msg.RoutingKey = key
-	q.VHost.publishDeadLetter(dlx, key, msg)
+	// A message dead-lettered after it was delivered arrives redelivered,
+	// as in RabbitMQ.
+	q.VHost.publishDeadLetter(dlx, key, msg, reason == "rejected" || reason == "delivery_limit")
 	st := &q.VHost.broker.stats
 	switch reason {
 	case "expired":
@@ -1167,6 +1252,8 @@ func (q *Queue) deadLetter(e model.Entry, reason string) {
 		st.DeadLetteredMaxlen.Add(1)
 	case "rejected":
 		st.DeadLetteredRejected.Add(1)
+	case "delivery_limit":
+		st.DeadLetteredDeliveryLimit.Add(1)
 	}
 }
 

@@ -9,6 +9,10 @@ image itself with the drop-in test.
 
 ### Fixed
 
+- Messages dead-lettered after a delivery (rejected) arrive in the
+  dead-letter queue marked redelivered, as in RabbitMQ.
+- `x-delivery-limit` is refused for classic queues and accepted with any value
+  for quorum queues, as in RabbitMQ 4.3; BunnyMQ refused negative limits.
 - Delivery tags now start at 1. Tag 0 made `basic.ack(0, multiple=true)`
   acknowledge every outstanding delivery.
 - A channel error no longer closes the whole connection: frames already in
@@ -168,6 +172,13 @@ image itself with the drop-in test.
 
 ### Added
 
+- Quorum queue delivery limits, following RabbitMQ 4.3.8: returned messages
+  carry `x-acquired-count` and, after failed returns (reject with requeue or a
+  closed channel, not nack or recover), `x-delivery-count`. Past
+  `x-delivery-limit` (default 20, `-1` for unlimited, also as the
+  `delivery-limit` policy) the message is dead-lettered with reason
+  `delivery_limit` or dropped, and
+  `rabbitmq_global_messages_dead_lettered_delivery_limit_total` counts it.
 - Consumer timeouts, following RabbitMQ 4.3.8: `consumer_timeout`,
   `consumer_timeout_response`, the `x-consumer-timeout` queue and consumer
   arguments and the `consumer-timeout` policy apply to quorum queues. A

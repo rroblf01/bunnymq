@@ -124,6 +124,7 @@ func (q *Queue) checkTimeouts() {
 		delete(q.unacked, id)
 		e.ID = q.VHost.broker.NextID()
 		e.Redelivered = true
+		e.Acquired++ // a timeout is not a failed delivery
 		q.prependLocked(e)
 		q.stats.Redeliver++
 	}

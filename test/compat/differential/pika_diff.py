@@ -586,6 +586,50 @@ def scenario_consumer_timeout(host):
     return out
 
 
+def scenario_quorum_delivery_limit(host):
+    """Quorum queue delivery counts, delivery limit and its dead-lettering."""
+    conn = connect(host)
+    ch = conn.channel()
+    out = {}
+
+    def quorum(args=None):
+        q = ch.queue_declare(name("dlimit"), durable=True, arguments={"x-queue-type": "quorum", **(args or {})})
+        return q.method.queue
+
+    def counts(p):
+        h = p.headers or {}
+        return [h.get("x-delivery-count"), h.get("x-acquired-count")]
+
+    def trace(q, settle, n=6):
+        ch.basic_publish("", q, b"x")
+        time.sleep(0.2)
+        seen = []
+        for _ in range(n):
+            m, p, _ = ch.basic_get(q)
+            if m is None:
+                break
+            seen.append([m.redelivered] + counts(p))
+            settle(m.delivery_tag)
+        return seen
+
+    out["nack"] = trace(quorum({"x-delivery-limit": 1}), lambda t: ch.basic_nack(t, requeue=True), 4)
+    out["reject"] = trace(quorum({"x-delivery-limit": 2}), lambda t: ch.basic_reject(t, requeue=True))
+    out["recover"] = trace(quorum(), lambda t: ch.basic_recover(requeue=True), 3)
+    dlq = ch.queue_declare("", exclusive=True).method.queue
+    q = quorum({"x-delivery-limit": 0, "x-dead-letter-exchange": "", "x-dead-letter-routing-key": dlq})
+    out["dead_lettered_after"] = len(trace(q, lambda t: ch.basic_reject(t, requeue=True)))
+    time.sleep(0.3)
+    m, p, _ = ch.basic_get(dlq, auto_ack=True)
+    h = p.headers or {}
+    out["dead"] = [m.redelivered, h.get("x-first-death-reason"), "x-delivery-count" in h]
+    out["classic_limit_arg"] = closed_code(lambda: conn.channel().queue_declare(
+        name("dl"), durable=True, arguments={"x-delivery-limit": 3}))
+    out["quorum_negative_limit"] = closed_code(lambda: conn.channel().queue_declare(
+        name("dl"), durable=True, arguments={"x-queue-type": "quorum", "x-delivery-limit": -2}))
+    conn.close()
+    return out
+
+
 SCENARIOS = [v for k, v in sorted(globals().items()) if k.startswith("scenario_")]
 
 hosts = (os.environ["BROKER_A"], os.environ["BROKER_B"])

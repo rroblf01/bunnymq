@@ -54,6 +54,12 @@ type Entry struct {
 	// Size is the body size. A queue can page a message out to disk, keeping
 	// the entry with Message set to nil; Size still accounts for it.
 	Size int
+	// Acquired counts the times a quorum queue got the delivery back, and
+	// Failed the returns that count against the delivery limit (reject with
+	// requeue, channel closed); they become the x-acquired-count and
+	// x-delivery-count headers.
+	Acquired uint32
+	Failed   uint32
 }
 
 // Clone returns a shallow copy whose headers map is copied.

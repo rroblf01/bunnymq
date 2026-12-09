@@ -36,6 +36,7 @@ type txSettle struct {
 	deliveries []*channelDelivery
 	requeue    bool
 	reject     bool
+	nack       bool
 }
 
 type channel struct {
@@ -868,7 +869,7 @@ func (ch *channel) handleBasic(methodID uint16, r *Reader) bool {
 			ch.fail(ReplySyntaxError, r.Err().Error())
 			return false
 		}
-		if !ch.settle(tag, multiple, false, false) {
+		if !ch.settle(tag, multiple, false, false, false) {
 			ch.fail(ReplyPreconditionFail, fmt.Sprintf("unknown delivery tag %d", tag))
 			return false
 		}
@@ -881,7 +882,7 @@ func (ch *channel) handleBasic(methodID uint16, r *Reader) bool {
 			ch.fail(ReplySyntaxError, r.Err().Error())
 			return false
 		}
-		if !ch.settle(tag, false, requeue, true) {
+		if !ch.settle(tag, false, requeue, true, false) {
 			ch.fail(ReplyPreconditionFail, fmt.Sprintf("unknown delivery tag %d", tag))
 			return false
 		}
@@ -896,7 +897,7 @@ func (ch *channel) handleBasic(methodID uint16, r *Reader) bool {
 			ch.fail(ReplySyntaxError, r.Err().Error())
 			return false
 		}
-		if !ch.settle(tag, multiple, requeue, true) {
+		if !ch.settle(tag, multiple, requeue, true, true) {
 			ch.fail(ReplyPreconditionFail, fmt.Sprintf("unknown delivery tag %d", tag))
 			return false
 		}
@@ -971,7 +972,7 @@ func (ch *channel) handleTx(methodID uint16, r *Reader) bool {
 			}
 		}
 		for _, st := range settles {
-			ch.applySettle(st.deliveries, st.requeue, st.reject)
+			ch.applySettle(st.deliveries, st.requeue, st.reject, st.nack)
 		}
 		durable.Wait()
 		_ = ch.sendMethod(ClassTx, TxCommitOk, nil)
@@ -1149,7 +1150,8 @@ func (ch *channel) confirmed(t *confirmTracker, seq uint64, pc *publishConfirm) 
 	}
 }
 
-func (ch *channel) settle(tag uint64, multiple, requeue, reject bool) bool {
+// settle acknowledges (reject false), rejects or nacks deliveries.
+func (ch *channel) settle(tag uint64, multiple, requeue, reject, nack bool) bool {
 	ch.mu.Lock()
 	var tags []uint64
 	if multiple {
@@ -1174,24 +1176,29 @@ func (ch *channel) settle(tag uint64, multiple, requeue, reject bool) bool {
 	}
 	if ch.tx {
 		// Acknowledgements on a transactional channel take effect on commit.
-		ch.txSettles = append(ch.txSettles, txSettle{deliveries: deliveries, requeue: requeue, reject: reject})
+		ch.txSettles = append(ch.txSettles, txSettle{deliveries: deliveries, requeue: requeue, reject: reject, nack: nack})
 		ch.mu.Unlock()
 		return true
 	}
 	ch.mu.Unlock()
-	ch.applySettle(deliveries, requeue, reject)
+	ch.applySettle(deliveries, requeue, reject, nack)
 	return true
 }
 
-func (ch *channel) applySettle(deliveries []*channelDelivery, requeue, reject bool) {
+// applySettle settles deliveries. A requeued nack is not a failed delivery
+// for quorum queues, while a requeued reject is, as in RabbitMQ 4.3.
+func (ch *channel) applySettle(deliveries []*channelDelivery, requeue, reject, nack bool) {
 	for _, d := range deliveries {
 		if d.stale {
 			continue
 		}
 		ch.unackedN.Add(-1)
-		if reject {
+		switch {
+		case nack && requeue:
+			d.queue.Release(d.consumer, d.entry.ID)
+		case reject:
 			d.queue.Reject(d.consumer, d.entry.ID, requeue)
-		} else {
+		default:
 			d.queue.Ack(d.consumer, d.entry.ID)
 			ch.conn.srv.Broker.Stats().Acked.Add(1)
 		}
@@ -1209,7 +1216,7 @@ func (ch *channel) requeueAll() {
 	ch.mu.Unlock()
 	for _, d := range deliveries {
 		if !d.stale {
-			d.queue.Requeue(d.consumer, d.entry.ID)
+			d.queue.Release(d.consumer, d.entry.ID)
 		}
 	}
 }

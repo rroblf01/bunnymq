@@ -50,9 +50,10 @@ type Stats struct {
 	QueuesCreated     atomic.Uint64
 	QueuesDeleted     atomic.Uint64
 
-	DeadLetteredExpired  atomic.Uint64
-	DeadLetteredMaxlen   atomic.Uint64
-	DeadLetteredRejected atomic.Uint64
+	DeadLetteredExpired       atomic.Uint64
+	DeadLetteredMaxlen        atomic.Uint64
+	DeadLetteredRejected      atomic.Uint64
+	DeadLetteredDeliveryLimit atomic.Uint64
 }
 
 // ConnectionInfo is a management-facing view of a client connection.

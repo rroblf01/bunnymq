@@ -464,7 +464,7 @@ func (v *VHost) Publish(exchangeName, routingKey string, msg *model.Message) (in
 // acknowledge the message to its publisher.
 func (v *VHost) PublishMessage(exchangeName, routingKey string, msg *model.Message) (PublishResult, *Error) {
 	if !msg.Persistent() {
-		return v.publish(exchangeName, routingKey, msg, nil, nil)
+		return v.publish(exchangeName, routingKey, msg, nil, nil, false)
 	}
 	done := make(chan struct{})
 	res, err := v.PublishAsync(exchangeName, routingKey, msg, func() { close(done) })
@@ -481,10 +481,10 @@ func (v *VHost) PublishMessage(exchangeName, routingKey string, msg *model.Messa
 // must not block. durable is not called when an error is returned.
 func (v *VHost) PublishAsync(exchangeName, routingKey string, msg *model.Message, durable func()) (PublishResult, *Error) {
 	if durable == nil {
-		return v.publish(exchangeName, routingKey, msg, nil, nil)
+		return v.publish(exchangeName, routingKey, msg, nil, nil, false)
 	}
 	d := newDurability(durable)
-	res, err := v.publish(exchangeName, routingKey, msg, d, nil)
+	res, err := v.publish(exchangeName, routingKey, msg, d, nil, false)
 	if err != nil {
 		return res, err
 	}
@@ -494,14 +494,14 @@ func (v *VHost) PublishAsync(exchangeName, routingKey string, msg *model.Message
 
 // publishDeadLetter routes a dead-lettered message, dropping it for queues
 // that would form a dead-letter cycle without a rejection.
-func (v *VHost) publishDeadLetter(exchangeName, routingKey string, msg *model.Message) {
+func (v *VHost) publishDeadLetter(exchangeName, routingKey string, msg *model.Message, redelivered bool) {
 	deaths, _ := msg.Properties.Headers["x-death"].([]any)
 	_, _ = v.publish(exchangeName, routingKey, msg, nil, func(q *Queue) bool {
 		return !deadLetterCycle(deaths, q.Name)
-	})
+	}, redelivered)
 }
 
-func (v *VHost) publish(exchangeName, routingKey string, msg *model.Message, d *durability, accept func(*Queue) bool) (PublishResult, *Error) {
+func (v *VHost) publish(exchangeName, routingKey string, msg *model.Message, d *durability, accept func(*Queue) bool, redelivered bool) (PublishResult, *Error) {
 	var res PublishResult
 	var queues []*Queue
 	if exchangeName == "" && strings.HasPrefix(routingKey, replyToPrefix) {
@@ -561,7 +561,7 @@ func (v *VHost) publish(exchangeName, routingKey string, msg *model.Message, d *
 			continue
 		}
 		res.Routed++
-		ok, err := q.offer(model.Entry{ID: v.broker.NextID(), Message: msg}, d)
+		ok, err := q.offer(model.Entry{ID: v.broker.NextID(), Message: msg, Redelivered: redelivered}, d)
 		if err != nil {
 			return res, err
 		}

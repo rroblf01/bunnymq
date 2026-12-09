@@ -82,6 +82,14 @@ Implemented:
   purge needs read, publishing to the default exchange needs write on
   `amq.default`) and loopback-restricted accounts.
 - TLS 1.2/1.3, heartbeats and graceful shutdown.
+- Quorum queue delivery limits as in RabbitMQ 4.3: every return adds to
+  `x-acquired-count` and failed returns (`basic.reject` with requeue, a closed
+  channel) to `x-delivery-count`; `basic.nack` and `basic.recover` do not
+  count as failures. Past `x-delivery-limit` (default 20, negative for
+  unlimited, the lower of argument and `delivery-limit` policy) the message
+  is dead-lettered with reason `delivery_limit` or dropped. Returned messages
+  go back to the head of the queue. The counts are kept in memory and start
+  again after a restart. `x-delivery-limit` on a classic queue is refused.
 - Consumer timeouts as in RabbitMQ 4.3: only quorum queues enforce them, from
   the consumer's `x-consumer-timeout` argument, the queue's (argument or
   `consumer-timeout` policy, the lower wins) or `consumer_timeout`. With the
@@ -100,9 +108,9 @@ Known limitations:
   `NOT_IMPLEMENTED`, matching RabbitMQ.
 - `immediate` publishes are rejected with `NOT_IMPLEMENTED`, matching modern
   RabbitMQ.
-- Quorum and stream queue types are accepted only where they can be represented
-  as classic single-node queues. There is no Raft replication or stream offset
-  support.
+- Quorum queues run on a single node: they follow RabbitMQ's quorum queue
+  semantics (delivery limits, consumer timeouts) but there is no Raft
+  replication. Stream queues are not supported.
 - `channel.flow` pauses/resumes delivery but is otherwise a compatibility shim.
 - `x-queue-mode=lazy` is accepted and has no extra effect: as with RabbitMQ's
   classic queues v2, every queue keeps at most 2048 messages (8 MiB) in memory

@@ -42,7 +42,6 @@ func validateQueueArgs(vhost, queue string, args model.Table) *Error {
 		{"x-max-length", false, 0},
 		{"x-max-length-bytes", false, 0},
 		{"x-max-priority", false, 255},
-		{"x-delivery-limit", false, 0},
 	} {
 		if err := integer(check.key, check.positive, check.max); err != nil {
 			return err
@@ -89,14 +88,19 @@ func validateQueueArgs(vhost, queue string, args model.Table) *Error {
 	if err := oneOf("x-queue-type", "classic", "quorum", "stream"); err != nil {
 		return err
 	}
+	queueType, _ := args["x-queue-type"].(string)
+	if queueType == "" {
+		queueType = "classic"
+	}
 	if v, ok := args["x-consumer-timeout"]; ok {
-		queueType, _ := args["x-queue-type"].(string)
-		if queueType == "" {
-			queueType = "classic"
-		}
 		if err := checkConsumerTimeout(vhost, queue, queueType, v); err != nil {
 			return err
 		}
+	}
+	// RabbitMQ 4.3 accepts any x-delivery-limit for quorum queues (a value
+	// that is not an integer is ignored) and refuses it for other types.
+	if _, ok := args["x-delivery-limit"]; ok && queueType != "quorum" {
+		return errf(CodePreconditionFail, "invalid arg 'x-delivery-limit' for queue '%s' in vhost '%s' of queue type rabbit_%s_queue", queue, vhost, queueType)
 	}
 	if v, ok := args["x-single-active-consumer"]; ok {
 		if _, isBool := v.(bool); !isBool {

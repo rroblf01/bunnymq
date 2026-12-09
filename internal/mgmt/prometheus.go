@@ -225,6 +225,7 @@ func (s *Server) writeMetrics(w http.ResponseWriter, perObject bool, endpoint st
 		{"expired", "Total number of messages dead-lettered due to message TTL exceeded", st.DeadLetteredExpired.Load()},
 		{"maxlen", "Total number of messages dead-lettered due to overflow drop-head or reject-publish-dlx", st.DeadLetteredMaxlen.Load()},
 		{"rejected", "Total number of messages dead-lettered due to basic.reject or basic.nack", st.DeadLetteredRejected.Load()},
+		{"delivery_limit", "Total number of messages dead-lettered due to delivery-limit exceeded", st.DeadLetteredDeliveryLimit.Load()},
 	} {
 		name := "rabbitmq_global_messages_dead_lettered_" + d.name + "_total"
 		m.family(name, "counter", d.help)

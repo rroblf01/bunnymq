@@ -483,7 +483,8 @@ func (c *conn) applyAck(f *frame, ack bool) {
 	if ack {
 		d.sub.queue.Ack(d.sub.cons, d.entry.ID)
 	} else {
-		d.sub.queue.Requeue(d.sub.cons, d.entry.ID)
+		// STOMP NACK is basic.nack with requeue in RabbitMQ.
+		d.sub.queue.Release(d.sub.cons, d.entry.ID)
 	}
 	c.receipt(f)
 }
