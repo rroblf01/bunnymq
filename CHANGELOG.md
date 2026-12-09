@@ -4,9 +4,9 @@
 
 Correctness and drop-in release. Every change below was checked against
 RabbitMQ 4.3.8: AMQP 0-9-1 behaviour with the differential suite (27
-scenarios), AMQP 1.0 with RabbitMQ's own AMQP 1.0 client (18 scenarios), the
-management API with the HTTP differential (92 requests), and the image itself
-with the drop-in test.
+scenarios), AMQP 1.0 with RabbitMQ's own AMQP 1.0 client (18 scenarios), MQTT
+with paho-mqtt and pika (7 scenarios), the management API with the HTTP
+differential (92 requests), and the image itself with the drop-in test.
 
 ### Fixed
 
@@ -123,7 +123,22 @@ with the drop-in test.
   Transient messages and non-durable queues page to a temporary store that is
   not recovered. Recovering a durable queue no longer loads every message. With
   a 300,000-message backlog of 1 KB messages the broker uses 118 MiB instead of
-  564 MiB (RabbitMQ 4.3.8: 202 MiB). Priority queues are not paged yet.
+  564 MiB (RabbitMQ 4.3.8: 202 MiB). Priority queues keep one FIFO per
+  priority, like RabbitMQ's `rabbit_priority_queue`, and page each one, so a
+  large priority backlog no longer stays in memory; publishing to them is no
+  longer O(n) in the queue length.
+- MQTT follows RabbitMQ 4.3's message conversion (`mc_mqtt`): `/` and `.` are
+  swapped between MQTT topics and routing keys; QoS 1 and 2 publishes are
+  persistent and QoS 0 ones transient, and non-persistent messages reach MQTT
+  subscribers at QoS 0; the MQTT 5 content type, correlation data, response
+  topic, message expiry and user properties map to AMQP 0-9-1 properties and
+  headers and back. The `x-mqtt-topic` header is no longer added.
+- Retained MQTT messages follow RabbitMQ 4.3: they are kept per vhost on disk
+  and survive restarts, are delivered only to subscriptions whose filter is
+  exactly their topic, at the lower of the message and subscription QoS, with
+  their MQTT 5 properties and the remaining message expiry interval, and
+  expire. They were held in memory, global to the broker, and matched against
+  wildcard filters.
 - The Go garbage collector's soft memory limit is set to RabbitMQ's memory
   alarm threshold (60% of the available memory) unless `GOMEMLIMIT` is set.
 - Routing no longer scans every binding: direct exchanges look the routing key

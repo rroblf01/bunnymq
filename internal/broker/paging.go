@@ -12,10 +12,9 @@ import (
 // only its in-memory copy is released; any other message is written to the
 // store first, flagged so it is not recovered after a restart (non-durable
 // queues get a temporary store for this). Entries stay in the queue with a
-// nil Message and are read back in batches as they reach the head.
-//
-// Priority queues are not paged: inserting a message needs the priority of
-// the ones already queued.
+// nil Message and are read back in batches as they reach the head. A
+// priority queue keeps one FIFO per priority, each paged the same way; an
+// entry remembers its priority while its message is out.
 const (
 	pageWindow      = 2048    // ready messages kept in memory per queue
 	pageWindowBytes = 8 << 20 // and at most this many bytes of their bodies
@@ -24,9 +23,6 @@ const (
 )
 
 func (q *Queue) shouldPageLocked(size int64) bool {
-	if q.Opts.MaxPriority > 0 {
-		return false
-	}
 	return q.resident >= pageWindow || q.residentBytes+size > pageWindowBytes
 }
 
@@ -60,16 +56,16 @@ func (q *Queue) pageOutLocked(e *model.Entry) {
 // headReadyLocked reports whether the queue has a ready message, reading the
 // head back from disk when it is paged out.
 func (q *Queue) headReadyLocked() bool {
-	for q.readyLenLocked() > 0 {
-		if q.entries[q.head].Message != nil || q.pageInLocked() {
+	for q.readyN > 0 {
+		f := q.headLevelLocked()
+		if f.front().Message != nil || q.pageInLocked(f) {
 			return true
 		}
 		// The stored record cannot be read (disk corruption): drop it rather
 		// than block the queue.
-		e := q.entries[q.head]
+		e := f.pop()
+		q.readyN--
 		slog.Error("dropping a message that cannot be read from disk", "queue", q.Name, "vhost", q.VHost.Name, "id", e.ID)
-		q.entries[q.head] = model.Entry{}
-		q.head++
 		q.bytes -= int64(e.Size)
 		q.paged--
 		q.pagedBytes -= int64(e.Size)
@@ -80,18 +76,19 @@ func (q *Queue) headReadyLocked() bool {
 	return false
 }
 
-// pageInLocked reads back the paged-out entries at the head of the queue, up
-// to pageInCount messages or pageInBytes. It reports whether the head entry
-// is now in memory.
-func (q *Queue) pageInLocked() bool {
+// pageInLocked reads back the paged-out entries at the head of f, up to
+// pageInCount messages or pageInBytes. It reports whether the head entry is
+// now in memory.
+func (q *Queue) pageInLocked(f *fifo) bool {
 	if q.log == nil {
 		return false
 	}
+	r := f.ready()
 	var locs []uint64
 	var bytes int64
-	end := q.head
-	for end < len(q.entries) && len(locs) < pageInCount && (bytes < pageInBytes || len(locs) == 0) {
-		e := &q.entries[end]
+	end := 0
+	for end < len(r) && len(locs) < pageInCount && (bytes < pageInBytes || len(locs) == 0) {
+		e := &r[end]
 		if e.Message != nil {
 			break
 		}
@@ -105,14 +102,14 @@ func (q *Queue) pageInLocked() bool {
 			return false
 		}
 		// Retry the head alone so one bad record does not take the batch.
-		end = q.head + 1
+		end = 1
 		if msgs, err = q.log.Read(locs[:1]); err != nil {
 			return false
 		}
 	}
-	for i := q.head; i < end; i++ {
-		e := &q.entries[i]
-		e.Message = msgs[i-q.head]
+	for i := 0; i < end; i++ {
+		e := &r[i]
+		e.Message = msgs[i]
 		q.paged--
 		q.pagedBytes -= int64(e.Size)
 		q.resident++

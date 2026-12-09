@@ -132,3 +132,16 @@ services:
     environment:
       BROKER_A: bunnymq
       BROKER_B: rabbitmq
+
+  mqtt-diff:
+    build:
+      context: .
+      dockerfile: mqtt.Dockerfile
+    depends_on:
+      bunnymq:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    environment:
+      BROKER_A: bunnymq
+      BROKER_B: rabbitmq

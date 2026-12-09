@@ -88,7 +88,8 @@ being recovered after a restart (non-durable queues get a temporary store under
 `paging/`, emptied on start). The queue keeps a small entry for each paged
 message and reads them back in batches, with one read per run of adjacent
 records, as they reach the head. Recovery loads only the first window of a
-durable queue. Priority queues are not paged. The management API and Prometheus
+durable queue. A priority queue keeps one FIFO per priority, each paged the
+same way; a paged entry remembers its priority. The management API and Prometheus
 report `messages_ram` and `messages_paged_out` per queue.
 
 The Go garbage collector is given the memory alarm threshold

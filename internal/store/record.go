@@ -162,6 +162,7 @@ func unixTime(n int64) time.Time {
 const (
 	extDeliveryCount = 1
 	extAMQP10        = 2
+	extMQTT          = 4
 )
 
 func appendExtension(b []byte, m *model.Message) []byte {
@@ -171,6 +172,9 @@ func appendExtension(b []byte, m *model.Message) []byte {
 	}
 	if m.AMQP10 != nil {
 		flags |= extAMQP10
+	}
+	if m.MQTT != nil {
+		flags |= extMQTT
 	}
 	if flags == 0 {
 		return b
@@ -200,6 +204,11 @@ func appendExtension(b []byte, m *model.Message) []byte {
 			b = binary.AppendUvarint(b, uint64(len(m.Body)))
 		}
 	}
+	if q := m.MQTT; q != nil {
+		b = appendBytes(b, q.Props)
+		b = binary.AppendVarint(b, q.Expiry)
+		b = binary.AppendVarint(b, q.Published)
+	}
 	return b
 }
 
@@ -215,9 +224,18 @@ func (d *decoder) extension(m *model.Message) {
 	if flags&extDeliveryCount != 0 {
 		m.DeliveryCount = uint32(d.uvarint())
 	}
-	if flags&extAMQP10 == 0 {
-		return
+	if flags&extAMQP10 != 0 {
+		d.amqp10(m)
 	}
+	if flags&extMQTT != 0 && d.err == nil {
+		q := &model.MQTT{Props: d.bytes()}
+		q.Expiry = d.varint()
+		q.Published = d.varint()
+		m.MQTT = q
+	}
+}
+
+func (d *decoder) amqp10(m *model.Message) {
 	hf := d.u8()
 	a := &model.AMQP10{
 		HasHeader: hf&1 != 0, Durable: hf&2 != 0, BodyInBare: hf&4 != 0,

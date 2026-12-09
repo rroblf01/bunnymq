@@ -25,6 +25,8 @@ type VHost struct {
 	replies sync.Map
 	// delayed holds the messages of delayed message exchanges.
 	delayed *delayedMessages
+	// retained holds the vhost's MQTT retained messages.
+	retained *retainedStore
 }
 
 func newVHost(b *Broker, name string) *VHost {
@@ -36,6 +38,7 @@ func newVHost(b *Broker, name string) *VHost {
 		policies:  make(map[string]*Policy),
 	}
 	v.delayed = newDelayedMessages(v)
+	v.retained = newRetainedStore(v)
 	v.ensureBuiltins()
 	return v
 }
@@ -683,6 +686,7 @@ func (v *VHost) Close() {
 	}
 	v.closed = true
 	v.delayed.close(false)
+	v.retained.close(false)
 	queues := make([]*Queue, 0, len(v.queues))
 	for _, q := range v.queues {
 		queues = append(queues, q)

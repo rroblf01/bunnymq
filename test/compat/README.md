@@ -32,6 +32,7 @@ brokers and compare normalized results.
 docker compose -f test/compat/differential/compose.yaml up -d --build bunnymq rabbitmq
 docker compose -f test/compat/differential/compose.yaml run --rm pika-diff
 docker compose -f test/compat/differential/compose.yaml run --rm paho-diff
+docker compose -f test/compat/differential/compose.yaml run --rm mqtt-diff
 docker compose -f test/compat/differential/compose.yaml run --rm stomp-diff
 docker compose -f test/compat/differential/compose.yaml run --rm rhea-diff
 docker compose -f test/compat/differential/compose.yaml run --rm amqp10-diff
@@ -47,7 +48,9 @@ publish/get, users, permissions, health checks, definitions) and compares the
 status code and the normalized body of every response. `amqp10-diff` uses
 RabbitMQ's AMQP 1.0 Python client (`rabbitmq-amqp-python-client`) for the
 `/management` node, v2 addresses, publish and consumer outcomes, large and
-pre-settled messages and AMQP 0-9-1 interoperability. `delayed-diff` compares
+pre-settled messages and AMQP 0-9-1 interoperability. `mqtt-diff` uses paho-mqtt and pika for MQTT 5 property forwarding, MQTT 3.1.1
+subscribers, MQTT/AMQP 0-9-1 conversion in both directions and retained
+messages (exact matching, QoS, clearing, expiry). `delayed-diff` compares
 the delayed message exchange against `rabbitmq-delayed`: RabbitMQ 4.2 with the
 `rabbitmq_delayed_message_exchange` 4.2.0 plugin, which does not load on 4.3.
 

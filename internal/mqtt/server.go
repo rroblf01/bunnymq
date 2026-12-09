@@ -25,13 +25,6 @@ type Server struct {
 	Version     string
 	Log         *slog.Logger
 	MaxInflight int
-	mu          sync.Mutex
-	retained    map[string]retainedMessage
-}
-
-type retainedMessage struct {
-	msg *model.Message
-	qos byte
 }
 
 // Serve handles one MQTT connection.
@@ -138,16 +131,12 @@ func (c *conn) connect() bool {
 		c.clean = true
 	}
 	if willFlag {
-		_ = parseProperties(r, level)
+		willProps := parseProperties(r, level)
 		c.willTopic = r.utf8()
 		willPayload := r.binaryData()
 		c.willQoS = willQoS
 		c.willRetain = willRetain
-		c.will = &model.Message{
-			Exchange: "amq.topic", RoutingKey: c.willTopic,
-			Properties: model.Properties{DeliveryMode: 1},
-			Body:       willPayload,
-		}
+		c.will = newMessage(c.willTopic, willPayload, willQoS, willProps, time.Now())
 	}
 	username := ""
 	password := ""
@@ -327,12 +316,6 @@ func (c *conn) handlePublish(h byte, payload []byte) {
 		c.cleanup(false)
 		return
 	}
-	headers := model.Table{}
-	if up, ok := props[propUserProperty].([][2]string); ok {
-		for _, kv := range up {
-			headers[kv[0]] = kv[1]
-		}
-	}
 	if qos == 2 {
 		c.stateMu.Lock()
 		dup := c.inboundQoS2[packetID]
@@ -345,17 +328,9 @@ func (c *conn) handlePublish(h byte, payload []byte) {
 			return
 		}
 	}
-	headers["x-mqtt-topic"] = topic
-	msg := &model.Message{
-		Exchange: "amq.topic", RoutingKey: topic,
-		Properties: model.Properties{
-			DeliveryMode: 1, ContentType: propString(props, propContentType),
-			Headers: headers,
-		},
-		Body: body,
-	}
-	if retain {
-		c.srv.setRetained(topic, msg, qos)
+	msg := newMessage(topic, body, qos, props, time.Now())
+	if retain && c.v != nil {
+		c.retain(topic, msg, qos)
 	}
 	if c.v != nil {
 		_, _ = c.v.Publish("amq.topic", amqpTopic(topic), msg)
@@ -576,16 +551,6 @@ func (c *conn) handleUnsubscribe(payload []byte) {
 	_ = c.writePacket(UNSUBACK<<4, w.b)
 }
 
-func amqpTopic(topic string) string {
-	return strings.ReplaceAll(topic, "/", ".")
-}
-
-func amqpTopicFilter(filter string) string {
-	filter = strings.ReplaceAll(filter, "/", ".")
-	filter = strings.ReplaceAll(filter, "+", "*")
-	return filter
-}
-
 func sanitize(s string) string {
 	var b strings.Builder
 	for _, r := range s {
@@ -606,40 +571,35 @@ func sanitize(s string) string {
 	return out
 }
 
+// sendRetained sends the message retained for a subscription's topic. As
+// in RabbitMQ, retained messages are looked up by exact topic: a filter
+// with wildcards gets none.
 func (c *conn) sendRetained(filter string, qos byte) {
-	c.srv.mu.Lock()
-	var items []retainedMessage
-	var topics []string
-	for topic, rm := range c.srv.retained {
-		if topicMatch(filter, topic) {
-			items = append(items, rm)
-			topics = append(topics, topic)
-		}
-	}
-	c.srv.mu.Unlock()
-	for i, rm := range items {
+	for _, rm := range c.v.RetainedMessages(func(topic string) bool { return topic == filter }) {
 		q := qos
-		if rm.qos < q {
-			q = rm.qos
+		if rm.QoS < q {
+			q = rm.QoS
 		}
-		c.sendPublish(topics[i], rm.msg.Body, q, true)
+		_ = c.sendPublish(rm.Topic, rm.Message, q, true)
 	}
 }
 
-func (s *Server) setRetained(topic string, msg *model.Message, qos byte) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if len(msg.Body) == 0 {
-		delete(s.retained, topic)
-		return
+// retain keeps msg as the topic's retained message, in the vhost's
+// persistent retained message store.
+func (c *conn) retain(topic string, msg *model.Message, qos byte) {
+	var expires time.Time
+	if msg.MQTT != nil && msg.MQTT.Expiry >= 0 {
+		expires = time.UnixMilli(msg.MQTT.Published).Add(time.Duration(msg.MQTT.Expiry) * time.Second)
 	}
-	if s.retained == nil {
-		s.retained = make(map[string]retainedMessage)
+	if qos > 1 {
+		qos = 1
 	}
-	s.retained[topic] = retainedMessage{msg: msg, qos: qos}
+	if err := c.v.SetRetained(topic, msg, qos, expires); err != nil && c.srv.Log != nil {
+		c.srv.Log.Warn("cannot retain MQTT message", "topic", topic, "error", err)
+	}
 }
 
-func (c *conn) sendPublish(topic string, body []byte, qos byte, retain bool) error {
+func (c *conn) sendPublish(topic string, msg *model.Message, qos byte, retain bool) error {
 	var packetID uint16
 	if qos > 0 {
 		c.stateMu.Lock()
@@ -655,8 +615,8 @@ func (c *conn) sendPublish(topic string, body []byte, qos byte, retain bool) err
 	if qos > 0 {
 		w.u16(packetID)
 	}
-	writeEmptyProperties(w, c.level)
-	w.raw(body)
+	writeProperties(w, c.level, deliveryProperties(msg, time.Now()))
+	w.raw(msg.Body)
 	header := byte(PUBLISH<<4) | (qos << 1)
 	if retain {
 		header |= 1
@@ -689,6 +649,9 @@ func (c *conn) Deliver(consumer *broker.Consumer, e model.Entry) error {
 		return errors.New("mqtt: closed")
 	}
 	qos := consumerQoS(consumer.Tag)
+	if !e.Message.Persistent() {
+		qos = 0 // the effective QoS is at most the message's
+	}
 	packetID := uint16(0)
 	if qos > 0 {
 		c.nextPacket++
@@ -697,18 +660,13 @@ func (c *conn) Deliver(consumer *broker.Consumer, e model.Entry) error {
 		}
 		packetID = c.nextPacket
 	}
-	topic := e.Message.RoutingKey
-	if t, ok := e.Message.Properties.Headers["x-mqtt-topic"].(string); ok && t != "" {
-		topic = t
-	} else {
-		topic = strings.ReplaceAll(topic, ".", "/")
-	}
+	topic := swapTopic(e.Message.RoutingKey)
 	w := &writer{}
 	w.utf8(topic)
 	if qos > 0 {
 		w.u16(packetID)
 	}
-	writeEmptyProperties(w, c.level)
+	writeProperties(w, c.level, deliveryProperties(e.Message, time.Now()))
 	w.raw(e.Message.Body)
 	header := byte(PUBLISH<<4) | (qos << 1)
 	if err := c.writePacket(header, w.b); err != nil {
@@ -786,7 +744,7 @@ func (c *conn) cleanup(graceful bool) {
 	}
 	if !graceful && c.will != nil && c.v != nil {
 		if c.willRetain {
-			c.srv.setRetained(c.willTopic, c.will, c.willQoS)
+			c.retain(c.willTopic, c.will, c.willQoS)
 		}
 		_, _ = c.v.Publish("amq.topic", amqpTopic(c.willTopic), c.will)
 	}

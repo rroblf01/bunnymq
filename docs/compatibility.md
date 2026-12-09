@@ -129,7 +129,8 @@ Known limitations:
 - `channel.flow` pauses/resumes delivery but is otherwise a compatibility shim.
 - `x-queue-mode=lazy` is accepted and has no extra effect: as with RabbitMQ's
   classic queues v2, every queue keeps at most 2048 messages (8 MiB) in memory
-  and pages the rest of its backlog to disk. Priority queues are not paged yet.
+  and pages the rest of its backlog to disk. Priority queues keep one FIFO
+  per priority, like `rabbit_priority_queue`, and page the same way.
 - Non-durable, non-exclusive queues are accepted. RabbitMQ 4.x refuses them by
   default (`transient_nonexcl_queues` deprecated feature); BunnyMQ keeps the
   permissive RabbitMQ 3.x behaviour so applications from either version work.
@@ -198,14 +199,24 @@ Implemented:
   PUBREC/PUBREL/PUBCOMP flow).
 - SUBSCRIBE/UNSUBSCRIBE, shared subscriptions (`$share/group/filter`), topic
   wildcards `+` and `#`.
-- Retained messages, will messages and keep-alive.
+- Retained messages, will messages and keep-alive. As in RabbitMQ 4.3,
+  retained messages are kept per vhost on disk and survive a restart, are
+  delivered only to subscriptions whose filter is exactly their topic (not to
+  wildcard filters), at the lower of their QoS and the subscription's, and
+  honour the MQTT 5 message expiry interval.
 - Clean and persistent sessions, session expiry, topic aliases and user
   properties for MQTT 5.
 - MQTT-over-WebSocket on port 15675.
 
-MQTT topics are mapped to AMQP topic-exchange routing keys by replacing `/`
-with `.` and `+` with `*`. The original MQTT topic is preserved in the
-`x-mqtt-topic` header so consumers see the original spelling.
+MQTT topics are mapped to AMQP topic-exchange routing keys as RabbitMQ does:
+`/` and `.` are swapped and `+` becomes `*`, so `a.b/c` is routed as `a/b.c`.
+Messages convert between MQTT and AMQP 0-9-1 like RabbitMQ's `mc_mqtt`: QoS 1
+and 2 publishes are persistent (delivery mode 2) and QoS 0 ones transient; the
+MQTT 5 content type, correlation data, response topic (`x-reply-to-topic`),
+message expiry (`expiration`) and user properties (headers) become AMQP
+properties and back. MQTT-to-MQTT deliveries forward the publisher's
+properties unchanged, with the remaining message expiry interval. A message
+that is not persistent is delivered to MQTT subscribers at QoS 0.
 
 Known limitations:
 
@@ -215,7 +226,7 @@ Known limitations:
   codes, assigned client identifier and empty property blocks); exhaustive
   optional server capability advertisement is an explicit v1.0 non-goal. See
   [`v1-scope.md`](v1-scope.md).
-- Retained messages are stored in memory and are not replicated.
+- Retained messages are not replicated (there is no clustering).
 
 ## STOMP
 

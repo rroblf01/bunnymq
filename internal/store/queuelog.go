@@ -233,6 +233,7 @@ func readSegment(seg *segment, resident *int) ([]model.Entry, error) {
 			if e, ok := decodeMessage(payload); ok {
 				e.Loc = makeLoc(seg.num, off)
 				e.Size = len(e.Message.Body)
+				e.Priority = e.Message.Properties.Priority
 				if *resident == 0 {
 					e.Message = nil
 				} else if *resident > 0 {

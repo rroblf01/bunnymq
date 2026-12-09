@@ -288,6 +288,7 @@ func (b *Broker) DeleteVHost(name string) error {
 		_ = v.deleteQueue(q.Name, false, false)
 	}
 	v.delayed.close(true)
+	v.retained.close(true)
 	v.Close()
 	if b.auth != nil {
 		b.auth.DeleteVHostPermissions(name)
@@ -617,11 +618,11 @@ func (b *Broker) restore(snap Snapshot) error {
 			v.queues[qs.Name] = q
 			v.applyQueuePolicy(q)
 			q.mu.Lock()
-			for _, e := range q.entries[q.head:] {
+			q.eachReadyLocked(func(e *model.Entry) {
 				if e.ID > maxID {
 					maxID = e.ID
 				}
-			}
+			})
 			for _, e := range q.unacked {
 				if e.ID > maxID {
 					maxID = e.ID
@@ -648,6 +649,9 @@ func (b *Broker) restore(snap Snapshot) error {
 			}
 		}
 		if err := v.delayed.recover(); err != nil {
+			return err
+		}
+		if err := v.retained.recover(); err != nil {
 			return err
 		}
 	}

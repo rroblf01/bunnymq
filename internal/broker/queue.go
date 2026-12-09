@@ -86,10 +86,12 @@ type Queue struct {
 	Owner      string
 	Opts       QueueOptions
 
-	mu        sync.Mutex
-	cond      *sync.Cond
-	entries   []model.Entry
-	head      int
+	mu   sync.Mutex
+	cond *sync.Cond
+	// levels holds the ready entries, one FIFO per priority (a single one
+	// for a queue without x-max-priority), like rabbit_priority_queue.
+	levels    []fifo
+	readyN    int
 	unacked   map[uint64]model.Entry
 	consumers []*Consumer
 	rr        int
@@ -155,18 +157,15 @@ func newQueue(v *VHost, name string, durable, exclusive, autoDelete bool, args m
 		unacked: make(map[uint64]model.Entry),
 	}
 	q.cond = sync.NewCond(&q.mu)
+	q.levels = make([]fifo, max(q.Opts.MaxPriority, 0)+1)
 	if durable {
-		resident := pageWindow
-		if q.Opts.MaxPriority > 0 {
-			resident = -1 // priority queues keep every message in memory
-		}
-		log, entries, err := v.broker.store.OpenQueue(v.Name, name, v.broker.SyncWrites(), resident)
+		log, entries, err := v.broker.store.OpenQueue(v.Name, name, v.broker.SyncWrites(), pageWindow)
 		if err != nil {
 			return nil, errf(CodeInternalError, "cannot open queue log: %v", err)
 		}
 		q.log = log
-		q.entries = entries
 		for _, e := range entries {
+			q.insertLocked(e)
 			q.bytes += int64(e.Size)
 			if e.Message != nil {
 				q.resident++
@@ -340,6 +339,7 @@ func (q *Queue) offer(e model.Entry, d *durability) (bool, *Error) {
 	}
 	size := int64(len(e.Message.Body))
 	e.Size = int(size)
+	e.Priority = e.Message.Properties.Priority
 	if q.Opts.Overflow != "drop-head" && q.fullLocked(size) {
 		dlx := q.Opts.Overflow == "reject-publish-dlx"
 		q.mu.Unlock()
@@ -438,7 +438,7 @@ func (q *Queue) scheduleExpiryLocked() {
 	if q.closed || q.readyLenLocked() == 0 {
 		return
 	}
-	at := q.entries[q.head].Expires
+	at := q.headLevelLocked().front().Expires
 	if at.IsZero() || at.Equal(q.expAt) {
 		return
 	}
@@ -470,7 +470,7 @@ func (q *Queue) expireHead() {
 	consumerReady := q.hasReadyConsumerLocked()
 	retry := false
 	for q.headReadyLocked() {
-		h := q.entries[q.head]
+		h := *q.headLevelLocked().front()
 		if !expired(h, now) {
 			break
 		}
@@ -546,47 +546,42 @@ func (q *Queue) checkIdle() {
 	_ = q.VHost.deleteQueue(q.Name, false, false)
 }
 
+// insertLocked appends an entry to the FIFO of its priority.
 func (q *Queue) insertLocked(e model.Entry) {
-	if q.Opts.MaxPriority > 0 {
-		// Insert before the first entry with lower priority, preserving FIFO
-		// order inside each priority class.
-		p := q.priorityOf(e)
-		pos := q.readyLenLocked()
-		for i := q.head; i < len(q.entries); i++ {
-			if q.priorityOf(q.entries[i]) < p {
-				pos = i - q.head
-				break
-			}
-		}
-		if pos == 0 {
-			if q.head > 0 {
-				q.head--
-				q.entries[q.head] = e
-			} else {
-				q.entries = append([]model.Entry{e}, q.entries...)
-			}
-			return
-		}
-		abs := q.head + pos
-		q.entries = append(q.entries, model.Entry{})
-		copy(q.entries[abs+1:], q.entries[abs:])
-		q.entries[abs] = e
-		return
-	}
-	q.entries = append(q.entries, e)
+	q.levels[q.levelOf(e)].push(e)
+	q.readyN++
 }
 
-// priorityOf returns the effective priority of an entry: priorities above
-// x-max-priority are treated as the maximum.
-func (q *Queue) priorityOf(e model.Entry) int {
-	if e.Message == nil {
-		return 0 // paged out; only queues without priorities page
+// levelOf returns the effective priority of an entry: priorities above
+// x-max-priority are treated as the maximum. A paged-out entry keeps its
+// priority in the entry itself.
+func (q *Queue) levelOf(e model.Entry) int {
+	p := int(e.Priority)
+	if e.Message != nil {
+		p = int(e.Message.Properties.Priority)
 	}
-	p := int(e.Message.Properties.Priority)
-	if p > q.Opts.MaxPriority {
-		return q.Opts.MaxPriority
+	return min(p, len(q.levels)-1)
+}
+
+// headLevelLocked returns the FIFO of the highest priority holding a ready
+// entry, or nil when the queue is empty.
+func (q *Queue) headLevelLocked() *fifo {
+	for i := len(q.levels) - 1; i >= 0; i-- {
+		if q.levels[i].len() > 0 {
+			return &q.levels[i]
+		}
 	}
-	return p
+	return nil
+}
+
+// eachReadyLocked calls fn for every ready entry.
+func (q *Queue) eachReadyLocked(fn func(e *model.Entry)) {
+	for i := len(q.levels) - 1; i >= 0; i-- {
+		r := q.levels[i].ready()
+		for k := range r {
+			fn(&r[k])
+		}
+	}
 }
 
 // applyPolicyArgs merges policy-provided queue arguments into the effective
@@ -652,44 +647,27 @@ func deliveryLimit(arg, policy any) (int64, bool) {
 	return 0, false
 }
 
-func (q *Queue) readyLenLocked() int { return len(q.entries) - q.head }
+func (q *Queue) readyLenLocked() int { return q.readyN }
 
 // popLocked removes the head entry. The caller must have checked
 // headReadyLocked, so the head is in memory.
 func (q *Queue) popLocked() model.Entry {
-	e := q.entries[q.head]
-	q.entries[q.head] = model.Entry{} // drop the reference for the GC
-	q.head++
+	e := q.headLevelLocked().pop()
+	q.readyN--
 	q.bytes -= int64(e.Size)
 	q.resident--
 	q.residentBytes -= int64(e.Size)
-	if q.head > 64 && q.head*2 >= len(q.entries) {
-		q.entries = append([]model.Entry(nil), q.entries[q.head:]...)
-		q.head = 0
-	}
 	return e
 }
 
 // prependLocked puts an entry (always in memory: it was delivered) back at
-// the head.
+// the head of its priority.
 func (q *Queue) prependLocked(e model.Entry) {
 	q.bytes += int64(e.Size)
 	q.resident++
 	q.residentBytes += int64(e.Size)
-	if q.head > 0 {
-		q.head--
-		q.entries[q.head] = e
-		return
-	}
-	q.entries = append([]model.Entry{e}, q.entries...)
-}
-
-func (q *Queue) refreshLocked() {
-	n := q.readyLenLocked()
-	o := make([]model.Entry, n)
-	copy(o, q.entries[q.head:])
-	q.entries = o
-	q.head = 0
+	q.levels[q.levelOf(e)].pushFront(e)
+	q.readyN++
 }
 
 // ready returns the number of messages available for delivery.
@@ -1099,14 +1077,16 @@ func (q *Queue) Purge() int {
 	var locs []uint64
 	if q.log != nil {
 		locs = make([]uint64, 0, n)
-		for _, e := range q.entries[q.head:] {
+		q.eachReadyLocked(func(e *model.Entry) {
 			if e.Loc != 0 {
 				locs = append(locs, e.Loc)
 			}
-		}
+		})
 	}
-	q.entries = nil
-	q.head = 0
+	for i := range q.levels {
+		q.levels[i].reset()
+	}
+	q.readyN = 0
 	q.bytes = 0
 	q.resident, q.residentBytes, q.paged, q.pagedBytes = 0, 0, 0, 0
 	q.expAt = time.Time{}

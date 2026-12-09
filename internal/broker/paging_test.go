@@ -171,3 +171,65 @@ func TestPurgePagedQueue(t *testing.T) {
 		t.Fatalf("purged messages recovered: %s", fmt.Sprint(info.Ready))
 	}
 }
+
+// priorityOrder returns the indexes of messages published with priority
+// i%(max+1) (capped at max) in the order a priority queue delivers them.
+func priorityOrder(idx []int, levels int) []int {
+	var want []int
+	for p := levels - 1; p >= 0; p-- {
+		for _, i := range idx {
+			if i%levels == p {
+				want = append(want, i)
+			}
+		}
+	}
+	return want
+}
+
+func TestPriorityBacklogIsPaged(t *testing.T) {
+	dir := t.TempDir()
+	b := openTestBroker(t, dir)
+	v, _ := b.VHost("/")
+	q, err := v.DeclareQueue("q", false, true, false, false, model.Table{"x-max-priority": int32(3)}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const n = 8000
+	var all, persistent []int
+	for i := 0; i < n; i++ {
+		p := i%3 != 0
+		m := pagingMessage(i, p)
+		m.Properties.Priority = uint8(i % 4)
+		if _, err := q.Offer(model.Entry{ID: b.NextID(), Message: m}); err != nil {
+			t.Fatal(err)
+		}
+		all = append(all, i)
+		if p {
+			persistent = append(persistent, i)
+		}
+	}
+	info := q.Info()
+	if info.Paged == 0 || info.ReadyRAMBytes > pageWindowBytes || info.ReadyRAM+info.Paged != n {
+		t.Fatalf("info = %+v, want most messages paged out", info)
+	}
+	// Peek at the first messages without draining: the highest priority wins
+	// even though its messages were paged out.
+	for k, i := range priorityOrder(all, 4)[:10] {
+		e, _, ok := q.Get(false)
+		if !ok || e.Message.Properties.Headers["i"] != int32(i) {
+			t.Fatalf("delivery %d: got %+v, want message %d", k, e.Message, i)
+		}
+	}
+	b.Close()
+
+	// Persistent messages come back in priority order after a restart, with
+	// only the window in memory.
+	b2 := openTestBroker(t, dir)
+	defer b2.Close()
+	v2, _ := b2.VHost("/")
+	q2, _ := v2.Queue("q")
+	if info := q2.Info(); info.Ready != len(persistent) || info.ReadyRAM != pageWindow {
+		t.Fatalf("recovered %+v", info)
+	}
+	drain(t, q2, priorityOrder(persistent, 4))
+}

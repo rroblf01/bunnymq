@@ -39,6 +39,23 @@ type Message struct {
 	// across dead-lettering: a message dead-lettered after a delivery
 	// (rejected) counts that delivery, as in RabbitMQ.
 	DeliveryCount uint32
+	// MQTT holds the MQTT 5 properties of a message an MQTT client
+	// published, or nil. Properties is then its AMQP 0-9-1 view.
+	MQTT *MQTT
+}
+
+// MQTT keeps the MQTT 5 PUBLISH properties forwarded to MQTT subscribers,
+// as RabbitMQ's mc_mqtt does.
+type MQTT struct {
+	// Props is the encoded property list forwarded unaltered (content
+	// type, payload format, response topic, correlation data, user
+	// properties), without its length.
+	Props []byte
+	// Expiry is the Message Expiry Interval in seconds, or -1, and
+	// Published when the broker received the message (Unix milliseconds):
+	// subscribers get the remaining interval.
+	Expiry    int64
+	Published int64
 }
 
 // AMQP10 keeps an AMQP 1.0 message as published, so AMQP 1.0 consumers get
@@ -88,6 +105,8 @@ type Entry struct {
 	// x-delivery-count headers.
 	Acquired uint32
 	Failed   uint32
+	// Priority is the message priority, kept while the message is paged out.
+	Priority uint8
 }
 
 // Clone returns a shallow copy whose headers map is copied.
