@@ -75,6 +75,9 @@ type ConnectionInfo struct {
 	Close func(reason string) `json:"-"`
 	// ChannelInfo, when set, reports the connection's open channels.
 	ChannelInfo func() []ChannelInfo `json:"-"`
+	// Blocked, when set, reports whether a resource alarm stopped reading
+	// from the connection.
+	Blocked func() bool `json:"-"`
 }
 
 // Name returns the RabbitMQ-style connection name.
@@ -138,6 +141,9 @@ type Broker struct {
 
 	stats Stats
 
+	alarms    *Alarms
+	alarmStop chan struct{}
+
 	clusterName string
 }
 
@@ -174,6 +180,9 @@ func New(cfg Config, st *store.Store, au *auth.Store) (*Broker, error) {
 		vhosts: make(map[string]*VHost),
 		conns:  make(map[uint64]*ConnectionInfo),
 		subs:   make(map[string]SubscriptionInfo),
+
+		alarms:    newAlarms(),
+		alarmStop: make(chan struct{}),
 	}
 	b.stats.Started = time.Now()
 	b.nextID.Store(1)
@@ -372,8 +381,19 @@ func (b *Broker) Connections() []ConnectionInfo {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	out := make([]ConnectionInfo, 0, len(b.conns))
+	alarm := b.alarms.Active()
 	for _, c := range b.conns {
-		out = append(out, *c)
+		info := *c
+		// As in RabbitMQ: "blocked" once a publish stopped the connection,
+		// "blocking" while an alarm waits for it to publish.
+		if info.State == "running" {
+			if info.Blocked != nil && info.Blocked() {
+				info.State = "blocked"
+			} else if alarm {
+				info.State = "blocking"
+			}
+		}
+		out = append(out, info)
 	}
 	return out
 }
@@ -386,6 +406,7 @@ func (b *Broker) Close() {
 		return
 	}
 	b.closed = true
+	close(b.alarmStop)
 	vhosts := make([]*VHost, 0, len(b.vhosts))
 	for _, v := range b.vhosts {
 		vhosts = append(vhosts, v)

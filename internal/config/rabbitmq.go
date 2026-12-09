@@ -294,8 +294,35 @@ func applyRabbitKey(cfg *Config, key, value string, seen map[string]bool) error 
 		cfg.LogLevel = rabbitLogLevel(value)
 	case strings.HasPrefix(key, "log."):
 		// Logs always go to the console.
-	case strings.HasPrefix(key, "vm_memory_high_watermark"), strings.HasPrefix(key, "disk_free_limit"),
-		key == "consumer_timeout":
+	case key == "vm_memory_high_watermark.relative":
+		f, err := strconv.ParseFloat(value, 64)
+		if err != nil || f < 0 {
+			return fmt.Errorf("invalid relative watermark %q", value)
+		}
+		cfg.MemoryHighWatermark, cfg.MemoryHighWatermarkAbsolute = f, 0
+	case key == "vm_memory_high_watermark.absolute":
+		n, err := ParseByteSize(value)
+		if err != nil {
+			return err
+		}
+		cfg.MemoryHighWatermarkAbsolute = n
+	case key == "disk_free_limit.absolute":
+		n, err := ParseByteSize(value)
+		if err != nil {
+			return err
+		}
+		cfg.DiskFreeLimit, cfg.DiskFreeLimitRelative = n, 0
+	case key == "disk_free_limit.relative":
+		f, err := strconv.ParseFloat(value, 64)
+		if err != nil || f < 0 {
+			return fmt.Errorf("invalid relative disk free limit %q", value)
+		}
+		cfg.DiskFreeLimitRelative = f
+	case strings.HasPrefix(key, "vm_memory_high_watermark_paging_ratio"), key == "vm_memory_calculation_strategy",
+		key == "memory_monitor_interval":
+		// Memory is always measured as resident set size, as RabbitMQ's
+		// default "rss" strategy, and there is no paging ratio.
+	case key == "consumer_timeout":
 		cfg.Pending[key] = value
 	case strings.HasPrefix(key, "deprecated_features."), strings.HasPrefix(key, "cluster_formation."),
 		strings.HasPrefix(key, "cluster_partition_handling"), strings.HasPrefix(key, "collect_statistics"):
@@ -445,4 +472,29 @@ func removeString(list []string, v string) []string {
 		}
 	}
 	return out
+}
+
+// ParseByteSize parses an information unit as rabbitmq.conf writes it: a
+// number of bytes optionally followed by k/kiB/K/KiB, M/MiB, G/GiB, T/TiB
+// (powers of 1024) or kB/KB, MB, GB, TB (powers of 1000).
+func ParseByteSize(value string) (uint64, error) {
+	v := strings.TrimSpace(value)
+	i := 0
+	for i < len(v) && v[i] >= '0' && v[i] <= '9' {
+		i++
+	}
+	n, err := strconv.ParseUint(v[:i], 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("invalid size %q", value)
+	}
+	mult := map[string]uint64{
+		"":  1,
+		"k": 1 << 10, "K": 1 << 10, "kiB": 1 << 10, "KiB": 1 << 10,
+		"M": 1 << 20, "MiB": 1 << 20, "G": 1 << 30, "GiB": 1 << 30, "T": 1 << 40, "TiB": 1 << 40,
+		"kB": 1e3, "KB": 1e3, "MB": 1e6, "GB": 1e9, "TB": 1e12,
+	}[strings.TrimSpace(v[i:])]
+	if mult == 0 {
+		return 0, fmt.Errorf("invalid size unit in %q", value)
+	}
+	return n * mult, nil
 }

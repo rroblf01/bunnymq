@@ -91,8 +91,10 @@ records, as they reach the head. Recovery loads only the first window of a
 durable queue. Priority queues are not paged. The management API and Prometheus
 report `messages_ram` and `messages_paged_out` per queue.
 
-The Go garbage collector is given RabbitMQ's memory alarm threshold (60% of the
-container's memory) as its soft limit, unless `GOMEMLIMIT` is set. Every queue
+The Go garbage collector is given the memory alarm threshold
+(`vm_memory_high_watermark`, 60% of the container's memory by default) as its
+soft limit, unless `GOMEMLIMIT` is set, so the heap is collected harder before
+the alarm would block publishers. Every queue
 has a byte counter and optional max-length limits.
 
 ## Connections and writers

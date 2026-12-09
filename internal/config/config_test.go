@@ -98,7 +98,8 @@ load_definitions = /etc/rabbitmq/definitions.json
 mqtt.vhost = iot
 stomp.default_vhost = web
 log.console.level = debug
-vm_memory_high_watermark.relative = 0.6
+vm_memory_high_watermark.relative = 0.4
+disk_free_limit.absolute = 2GB
 deprecated_features.permit.transient_nonexcl_queues = true
 federation.something = 1
 `)
@@ -127,7 +128,8 @@ federation.something = 1
 		"cert":        {cfg.TLSCert, "/certs/server.pem"},
 		"verify":      {cfg.TLSVerifyPeer, true},
 		"fail":        {cfg.TLSFailIfNoPeerCert, true},
-		"watermark":   {cfg.Pending["vm_memory_high_watermark.relative"], "0.6"},
+		"watermark":   {cfg.MemoryHighWatermark, 0.4},
+		"disk limit":  {cfg.DiskFreeLimit, uint64(2_000_000_000)},
 	}
 	for name, c := range checks {
 		if c[0] != c[1] {
@@ -199,5 +201,21 @@ func TestParseEnabledPlugins(t *testing.T) {
 	}
 	if FormatEnabledPlugins(got) != "[rabbitmq_management,rabbitmq_mqtt,rabbitmq_stomp].\n" {
 		t.Fatal("unexpected format")
+	}
+}
+
+func TestParseByteSize(t *testing.T) {
+	for in, want := range map[string]uint64{
+		"1024": 1024, "10MB": 10_000_000, "2GB": 2_000_000_000, "512MiB": 512 << 20,
+		"1G": 1 << 30, "3k": 3 << 10, "4kB": 4000, "1TB": 1e12,
+	} {
+		if got, err := ParseByteSize(in); err != nil || got != want {
+			t.Errorf("ParseByteSize(%q) = %d, %v; want %d", in, got, err, want)
+		}
+	}
+	for _, in := range []string{"", "MB", "10XB", "-1"} {
+		if _, err := ParseByteSize(in); err == nil {
+			t.Errorf("ParseByteSize(%q) succeeded", in)
+		}
 	}
 }

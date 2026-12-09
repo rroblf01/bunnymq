@@ -42,6 +42,7 @@ func (s *Server) Serve(nc net.Conn, br *bufio.Reader) {
 	c := &conn{
 		srv: s, nc: nc, br: br,
 		bw:          bufio.NewWriterSize(nc, 16<<10),
+		throttle:    broker.NewConnThrottle(),
 		queues:      make(map[byte]*broker.Queue),
 		consumers:   make(map[string]*broker.Consumer),
 		filters:     make(map[string]string),
@@ -73,11 +74,12 @@ type conn struct {
 	br  *bufio.Reader
 	bw  *bufio.Writer
 
-	writeMu sync.Mutex
-	stateMu sync.Mutex
-	closed  atomic.Bool
-	done    chan struct{}
-	connID  uint64
+	writeMu  sync.Mutex
+	stateMu  sync.Mutex
+	closed   atomic.Bool
+	done     chan struct{}
+	connID   uint64
+	throttle *broker.ConnThrottle
 
 	v             *broker.VHost
 	user          string
@@ -194,8 +196,8 @@ func (c *conn) connect() bool {
 	c.sendConnack(boolByte(sessionPresent), 0)
 	c.connID = c.srv.Broker.RegisterConnection(broker.ConnectionInfo{
 		Protocol: "MQTT " + versionString(level), Remote: c.nc.RemoteAddr().String(),
-		User: username, VHost: vhost, State: "running",
-		Local: c.nc.LocalAddr().String(), Close: func(string) { _ = c.nc.Close() },
+		User: username, VHost: vhost, State: "running", Blocked: c.throttle.Blocked,
+		Local: c.nc.LocalAddr().String(), Close: func(string) { c.throttle.Kill(); _ = c.nc.Close() },
 		Details: map[string]any{
 			"client_id": c.clientID, "clean_session": c.clean,
 			"session_expiry": c.sessionExpiry, "keep_alive": c.keepAlive,
@@ -270,6 +272,10 @@ func (c *conn) readLoop() {
 		switch h >> 4 {
 		case PUBLISH:
 			c.handlePublish(h, payload)
+			if !c.throttle.Wait(c.srv.Broker.Alarms()) {
+				c.cleanup(false)
+				return
+			}
 		case PUBACK:
 			c.handlePuback(payload)
 		case PUBREC:

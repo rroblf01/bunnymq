@@ -87,6 +87,7 @@ type conn struct {
 	heartbeatIn  time.Duration
 	heartbeatOut time.Duration
 	done         chan struct{}
+	throttle     *broker.ConnThrottle
 }
 
 // Serve handles one STOMP connection.
@@ -95,7 +96,7 @@ func (s *Server) Serve(nc net.Conn, br *bufio.Reader) {
 		srv: s, nc: nc, br: br,
 		id: randomSession(), subs: make(map[string]*subscription),
 		unacked: make(map[string]*delivery), tx: make(map[string][]txOp),
-		done: make(chan struct{}), wake: make(chan struct{}, 1),
+		done: make(chan struct{}), wake: make(chan struct{}, 1), throttle: broker.NewConnThrottle(),
 		writerDone: make(chan struct{}),
 	}
 	_ = nc.SetDeadline(time.Now().Add(15 * time.Second))
@@ -112,6 +113,12 @@ func (s *Server) Serve(nc net.Conn, br *bufio.Reader) {
 	_ = nc.SetDeadline(time.Time{})
 	go c.writer()
 	c.readLoop()
+}
+
+// forceClose closes the connection from the management API.
+func (c *conn) forceClose(string) {
+	c.throttle.Kill()
+	_ = c.nc.Close()
 }
 
 func randomSession() string {
@@ -165,7 +172,7 @@ func (c *conn) connect(f *frame) bool {
 	c.connID = c.srv.Broker.RegisterConnection(broker.ConnectionInfo{
 		Protocol: "STOMP", Remote: c.nc.RemoteAddr().String(),
 		User: login, VHost: vhost, State: "running",
-		Local: c.nc.LocalAddr().String(), Close: func(string) { _ = c.nc.Close() },
+		Local: c.nc.LocalAddr().String(), Close: c.forceClose, Blocked: c.throttle.Blocked,
 		Details: map[string]any{"session_id": c.id, "accept_version": f.headers["accept-version"]},
 	})
 	if c.heartbeatOut > 0 {
@@ -206,6 +213,10 @@ func (c *conn) readLoop() {
 		switch f.command {
 		case "SEND":
 			c.handleSend(f)
+			if !c.throttle.Wait(c.srv.Broker.Alarms()) {
+				c.cleanup()
+				return
+			}
 		case "SUBSCRIBE":
 			c.handleSubscribe(f)
 		case "UNSUBSCRIBE":

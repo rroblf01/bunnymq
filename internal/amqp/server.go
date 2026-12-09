@@ -103,6 +103,7 @@ func (s *Server) Serve(nc net.Conn, br *bufio.Reader) {
 		TLS:              isTLS,
 		Close:            c.forceClose,
 		ChannelInfo:      c.channelInfo,
+		Blocked:          c.blocked.Load,
 	})
 	c.baseCtx = fmt.Sprintf("%d", c.id)
 	go c.writer()
@@ -140,6 +141,11 @@ type amqpConn struct {
 	// writer drains below writeLowWater their queues are woken.
 	queued    atomic.Int64
 	congested atomic.Bool
+
+	// published is set by the reader when a message was published; the
+	// reader then stops while a resource alarm is in effect (blocked).
+	published bool
+	blocked   atomic.Bool
 
 	id          uint64
 	lastRead    atomic.Int64
@@ -561,7 +567,29 @@ func (c *amqpConn) readLoop() {
 			// channel error already sent
 			continue
 		}
+		if c.published {
+			c.published = false
+			if !c.srv.Broker.Alarms().Throttle(c.done, &c.blocked, c.notifyBlocked) {
+				return
+			}
+		}
 	}
+}
+
+// notifyBlocked sends connection.blocked (with the alarm reason) or, for an
+// empty reason, connection.unblocked to clients that support them.
+func (c *amqpConn) notifyBlocked(reason string) {
+	caps, _ := c.clientProps["capabilities"].(model.Table)
+	if on, _ := caps["connection.blocked"].(bool); !on {
+		return
+	}
+	if reason == "" {
+		_ = c.send([][]byte{EncodeFrame(FrameMethod, 0, EncodeMethod(ClassConnection, ConnectionUnblocked, nil))})
+		return
+	}
+	w := NewWriter()
+	w.ShortStr(reason)
+	_ = c.send([][]byte{EncodeFrame(FrameMethod, 0, EncodeMethod(ClassConnection, ConnectionBlocked, w.Bytes()))})
 }
 
 func (c *amqpConn) handleConnectionFrame(f *Frame) bool {

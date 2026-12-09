@@ -323,3 +323,50 @@ func TestManagementUsersSeeOnlyTheirVHosts(t *testing.T) {
 		t.Fatalf("nodes by management user status = %d", res.StatusCode)
 	}
 }
+
+func TestAlarmsAreReported(t *testing.T) {
+	s, b := setup(t)
+	ts := httptest.NewServer(s.Handler())
+	defer ts.Close()
+	b.Alarms().Set(broker.AlarmMemory, true)
+
+	var body map[string]any
+	expectStatus(t, call(t, ts, "GET", "/api/health/checks/alarms", "", &body), 503)
+	alarms, _ := body["alarms"].([]any)
+	if body["status"] != "failed" || body["reason"] != "There are alarms in effect in the cluster" || len(alarms) != 1 {
+		t.Fatalf("alarms check = %v", body)
+	}
+	if a, _ := alarms[0].(map[string]any); a["resource"] != "memory" || a["node"] != s.node() {
+		t.Fatalf("alarm = %v", alarms[0])
+	}
+	expectStatus(t, call(t, ts, "GET", "/api/health/checks/local-alarms", "", &body), 503)
+	if body["reason"] != "There are alarms in effect on the node" {
+		t.Fatalf("local alarms check = %v", body)
+	}
+	var nodes []map[string]any
+	expectStatus(t, call(t, ts, "GET", "/api/nodes", "", &nodes), 200)
+	if nodes[0]["mem_alarm"] != true || nodes[0]["disk_free_alarm"] != false {
+		t.Fatalf("node alarms = %v %v", nodes[0]["mem_alarm"], nodes[0]["disk_free_alarm"])
+	}
+	expectLines(t, scrape(t, httptest.NewServer(s.PrometheusHandler()), "/metrics"),
+		"rabbitmq_alarms_memory_used_watermark 1", "rabbitmq_alarms_free_disk_space_watermark 0")
+
+	b.Alarms().Set(broker.AlarmMemory, false)
+	expectStatus(t, call(t, ts, "GET", "/api/health/checks/alarms", "", nil), 200)
+}
+
+func TestCLIChangesAlarmLimits(t *testing.T) {
+	s, b := setup(t)
+	ts := httptest.NewServer(s.TrustedHandler())
+	defer ts.Close()
+	expectStatus(t, call(t, ts, "PUT", "/api/cli/alarm-limits", `{"memory_absolute": 1000, "disk_absolute": 2000}`, nil), 204)
+	if mem, disk := b.Alarms().Limits(); mem != 1000 || disk != 2000 {
+		t.Fatalf("limits = %d, %d", mem, disk)
+	}
+	// Not on the public listener.
+	pub := httptest.NewServer(s.Handler())
+	defer pub.Close()
+	if res := call(t, pub, "PUT", "/api/cli/alarm-limits", `{"memory_absolute": 1}`, nil); res.StatusCode == 204 {
+		t.Fatal("the public management API changed the alarm limits")
+	}
+}

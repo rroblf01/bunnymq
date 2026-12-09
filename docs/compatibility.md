@@ -82,6 +82,8 @@ Implemented:
   purge needs read, publishing to the default exchange needs write on
   `amq.default`) and loopback-restricted accounts.
 - TLS 1.2/1.3, heartbeats and graceful shutdown.
+- Memory and disk alarms: publishing connections are blocked with
+  `connection.blocked`/`connection.unblocked` (see Operations).
 
 Known limitations:
 

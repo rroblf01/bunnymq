@@ -34,10 +34,11 @@ RabbitMQ's. Supported keys:
 | `heartbeat`, `frame_max`, `channel_max`, `max_message_size` | Connection tuning |
 | `password_hashing_module` | `rabbit_password_hashing_sha256`, `_sha512` or `_md5` |
 | `cluster_name`, `load_definitions`, `log.console.level`, `log.default.level` | Node settings |
+| `vm_memory_high_watermark.relative`/`.absolute`, `disk_free_limit.absolute`/`.relative` | Resource alarm thresholds (default 0.6 of the memory and 50 MB, as RabbitMQ; sizes accept `MB`, `GiB`, ... units) |
 
 Keys that only make sense for a RabbitMQ cluster or the Erlang VM
-(`cluster_formation.*`, `vm_memory_high_watermark*`, `disk_free_limit*`, other
-`log.*`, ...) are accepted and logged as ignored, so an existing file never
+(`cluster_formation.*`, `vm_memory_high_watermark_paging_ratio`,
+`vm_memory_calculation_strategy`, other `log.*`, ...) are accepted and logged as ignored, so an existing file never
 stops the broker from starting.
 
 ### Plugins

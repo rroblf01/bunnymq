@@ -43,6 +43,7 @@ func (s *Server) Serve(nc net.Conn, br *bufio.Reader) {
 		bw:       bufio.NewWriterSize(nc, 32<<10),
 		sessions: make(map[uint16]*session),
 		maxFrame: s.maxFrame(),
+		throttle: broker.NewConnThrottle(),
 	}
 	_ = nc.SetDeadline(time.Now().Add(15 * time.Second))
 	header := make([]byte, 8)
@@ -84,8 +85,8 @@ func (s *Server) Serve(nc net.Conn, br *bufio.Reader) {
 	_ = nc.SetDeadline(time.Time{})
 	c.connID = s.Broker.RegisterConnection(broker.ConnectionInfo{
 		Protocol: "AMQP 1.0", Remote: nc.RemoteAddr().String(),
-		User: c.user, VHost: vhost, State: "running",
-		Local: nc.LocalAddr().String(), Close: func(string) { _ = nc.Close() },
+		User: c.user, VHost: vhost, State: "running", Blocked: c.throttle.Blocked,
+		Local: nc.LocalAddr().String(), Close: func(string) { c.throttle.Kill(); _ = nc.Close() },
 	})
 	c.readLoop()
 }
@@ -107,6 +108,7 @@ type conn struct {
 	maxFrame  uint32
 
 	sessions map[uint16]*session
+	throttle *broker.ConnThrottle
 }
 
 func (c *conn) writeRaw(b []byte) error {
@@ -194,6 +196,9 @@ func (c *conn) readLoop() {
 			c.handleFlow(f)
 		case perfTransfer:
 			c.handleTransfer(f)
+			if !c.throttle.Wait(c.srv.Broker.Alarms()) {
+				return
+			}
 		case perfDisposition:
 			c.handleDisposition(f)
 		case perfDetach:

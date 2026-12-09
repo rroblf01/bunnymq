@@ -168,11 +168,24 @@ image itself with the drop-in test.
 
 ### Added
 
+- Memory and disk resource alarms, as in RabbitMQ: `vm_memory_high_watermark`
+  and `disk_free_limit` (relative or absolute, with RabbitMQ's size units) are
+  enforced instead of ignored. While an alarm is in effect, connections that
+  publish are blocked after their next publish, AMQP 0-9-1 clients receive
+  `connection.blocked`/`connection.unblocked`, and consumers keep draining
+  queues. STOMP, MQTT and AMQP 1.0 publishers are blocked too. Alarms are
+  reported by the alarm health checks (503), `/api/nodes`, the
+  `rabbitmq_alarms_*` metrics, connection states `blocking`/`blocked`,
+  `rabbitmq-diagnostics alarms`/`check_alarms`/`status` and
+  `rabbitmqctl cluster_status`; `rabbitmqctl set_vm_memory_high_watermark`
+  and `set_disk_free_limit` change the thresholds at runtime. Outputs were
+  checked against RabbitMQ 4.3.8.
 - Direct reply-to (`amq.rabbitmq.reply-to`) for AMQP 0-9-1 RPC clients:
   replies go straight to the requesting channel's no-ack consumer without a
   queue. Address lifetime, `basic.return` of replies to closed channels,
   `queue.declare` answers and the precondition errors follow RabbitMQ 4.3.8
-  (new differential scenario).
+  (new differential scenario). The `direct_reply_to` capability is now
+  advertised.
 - `GET /api/users/{name}` and `GET|PUT|DELETE /api/permissions/{vhost}/{user}`.
 - Definitions import of RabbitMQ users (`rabbit_password_hashing_sha256`,
   `_sha512`, `_md5`) and permissions.

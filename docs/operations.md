@@ -83,7 +83,9 @@ A metadata-only export is available through `GET /api/definitions` or
 - `GET /metrics` exposes Prometheus text metrics: connections, publish/deliver/
   ack counters and per-queue ready depth.
 - `GET /healthz` and `/readyz` return `ok` for liveness and readiness probes.
-- `GET /api/health/checks/alarms` returns the management alarm status.
+- `GET /api/health/checks/alarms` (and `local-alarms`) answers 503 with the
+  alarms in effect, like RabbitMQ; `rabbitmq-diagnostics check_alarms` exits
+  with code 69 meanwhile.
 - `GET /api/overview` returns queue totals, message stats and listeners.
 
 - `GET :15692/metrics` exposes RabbitMQ's `rabbitmq_*` Prometheus metrics, with
@@ -91,6 +93,25 @@ A metadata-only export is available through `GET /api/definitions` or
   so existing RabbitMQ dashboards and alerts work unchanged.
 
 The Docker image includes `HEALTHCHECK` using `rabbitmq-diagnostics -q ping`.
+
+### Resource alarms
+
+As in RabbitMQ, BunnyMQ checks its resident memory and the free space of the
+data directory's disk every second. The memory alarm goes off above
+`vm_memory_high_watermark` (0.6 of the container's memory by default), the disk
+alarm below `disk_free_limit` (50 MB by default). While an alarm is in effect,
+every connection that publishes is blocked after its next publish: the broker
+stops reading from it, and AMQP 0-9-1 clients that support it receive
+`connection.blocked` ("low on memory", "low on disk") and later
+`connection.unblocked`. Consumers keep receiving messages, so queues drain.
+The management API shows such connections as `blocked` (`blocking` before
+they publish), and alarms appear in `/api/nodes`, the `rabbitmq_alarms_*`
+metrics, `rabbitmq-diagnostics alarms` and `status`.
+
+The thresholds can be changed at runtime with
+`rabbitmqctl set_vm_memory_high_watermark <fraction> | absolute <size>` and
+`rabbitmqctl set_disk_free_limit <size> | mem_relative <fraction>`; a
+watermark of 0 blocks every publisher, as in RabbitMQ.
 
 ## Upgrades
 

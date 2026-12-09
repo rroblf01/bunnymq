@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -156,13 +157,18 @@ func runServe(cfgPath string) {
 	logger := newLogger(cfg.LogLevel)
 	// Packages without a logger of their own (the broker core) use the default.
 	slog.SetDefault(logger)
-	// Give the garbage collector the memory alarm threshold RabbitMQ would use,
-	// so the heap is collected harder before it reaches it instead of growing
-	// to twice the live data. GOMEMLIMIT still wins when set.
-	if os.Getenv("GOMEMLIMIT") == "" {
-		if limit := sysinfo.MemoryLimit(); limit > 0 {
-			debug.SetMemoryLimit(int64(limit))
-		}
+	// The memory alarm threshold, as RabbitMQ computes it. When the available
+	// memory is unknown and no absolute watermark is set, there is no alarm.
+	total := sysinfo.TotalMemory()
+	memLimit := cfg.MemoryLimit(total)
+	if total == 0 && cfg.MemoryHighWatermarkAbsolute == 0 {
+		memLimit = math.MaxUint64
+	}
+	// Give the garbage collector the same threshold, so the heap is collected
+	// harder before it reaches it instead of growing to twice the live data.
+	// GOMEMLIMIT still wins when set.
+	if os.Getenv("GOMEMLIMIT") == "" && memLimit > 0 && memLimit < math.MaxInt64 {
+		debug.SetMemoryLimit(int64(memLimit))
 	}
 	logger.Info("starting BunnyMQ", "version", version, "node", cfg.NodeName)
 	for _, w := range cfg.Warnings {
@@ -176,6 +182,7 @@ func runServe(cfgPath string) {
 		logger.Error("cannot start", "error", err)
 		os.Exit(1)
 	}
+	b.StartAlarms(memLimit, cfg.DiskFreeLimitBytes(total), cfg.DataDir)
 	if cfg.ClusterName != "" {
 		_ = b.SetClusterName(cfg.ClusterName)
 	}

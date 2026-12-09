@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -499,6 +500,10 @@ func runRabbitmqctl(argv []string) {
 		}
 	case "stop", "shutdown":
 		x.stop(cmd)
+	case "set_vm_memory_high_watermark":
+		x.setMemoryWatermark()
+	case "set_disk_free_limit":
+		x.setDiskFreeLimit()
 	default:
 		x.unsupported(cmd)
 	}
@@ -622,8 +627,9 @@ func (x *cli) status() {
 			"enabled_plugins": sd.node["enabled_plugins"], "listeners": sd.overview["listeners"],
 			"memory":                         map[string]any{"total": map[string]any{"rss": sd.node["mem_used"]}},
 			"vm_memory_high_watermark_limit": sd.node["mem_limit"], "disk_free": sd.node["disk_free"],
-			"disk_free_limit": sd.node["disk_free_limit"], "alarms": []any{},
-			"data_directory": sd.node["db_dir"], "config_files": []any{}, "log_files": []any{"<stdout>"},
+			"disk_free_limit": sd.node["disk_free_limit"], "alarms": alarmObjects(sd.node),
+			"vm_memory_high_watermark_setting": x.watermarkSetting(),
+			"data_directory":                   sd.node["db_dir"], "config_files": []any{}, "log_files": []any{"<stdout>"},
 		})
 		return
 	}
@@ -645,8 +651,8 @@ func (x *cli) status() {
 			fmt.Printf(" * %s\n", f)
 		}
 	}
-	fmt.Printf("\nLog file(s)\n\n * <stdout>\n\nAlarms\n\n(none)\n\nMemory\n\nTotal memory used: %s gb\nCalculation strategy: rss\nMemory high watermark setting: 0.6 of available memory, computed to: %s gb\n\n",
-		gb(sd.node["mem_used"]), gb(sd.node["mem_limit"]))
+	fmt.Printf("\nLog file(s)\n\n * <stdout>\n\nAlarms\n\n%s\n\nMemory\n\nTotal memory used: %s gb\nCalculation strategy: rss\nMemory high watermark setting: %s, computed to: %s gb\n\n",
+		alarmSection(sd.node), gb(sd.node["mem_used"]), x.watermarkText(), gb(sd.node["mem_limit"]))
 	fmt.Printf("Free Disk Space\n\nLow free disk space watermark: %s gb\nFree disk space: %s gb\n\n", gb(sd.node["disk_free_limit"]), gb(sd.node["disk_free"]))
 	fmt.Printf("Totals\n\nConnection count: %s\nQueue count: %s\nVirtual host count: %d\n\nListeners\n\n",
 		formatValue(lookupPath(sd.overview, "object_totals", "connections")), formatValue(lookupPath(sd.overview, "object_totals", "queues")),
@@ -689,9 +695,10 @@ func listenerPurpose(proto string) string {
 	return proto
 }
 
+// gb formats bytes as RabbitMQ's tools do: gigabytes, up to 4 decimals.
 func gb(v any) string {
 	f, _ := strconv.ParseFloat(formatValue(v), 64)
-	return strconv.FormatFloat(f/1e9, 'f', 4, 64)
+	return strconv.FormatFloat(math.Round(f/1e5)/1e4, 'f', -1, 64)
 }
 
 func anyList(v any) []any {
@@ -712,21 +719,21 @@ func lookupPath(m map[string]any, keys ...string) any {
 }
 
 func (x *cli) clusterStatus() {
-	var ov map[string]any
-	x.do(http.MethodGet, "/api/overview", nil, &ov)
+	sd := x.fetchStatus()
+	ov := sd.overview
 	node := formatValue(ov["node"])
 	if x.o.json() {
 		writeJSONOut(map[string]any{
 			"cluster_name": ov["cluster_name"], "disk_nodes": []string{node}, "ram_nodes": []string{},
-			"running_nodes": []string{node}, "alarms": []any{}, "network_partitions": map[string]any{},
+			"running_nodes": []string{node}, "alarms": alarmObjects(sd.node), "network_partitions": map[string]any{},
 			"listeners": map[string]any{node: ov["listeners"]}, "versions": map[string]any{node: map[string]any{"rabbitmq_version": ov["rabbitmq_version"]}},
 		})
 		return
 	}
 	x.o.info("Cluster status of node %s ...", x.node)
 	fmt.Printf("Basics\n\nCluster name: %s\nTotal CPU cores available cluster-wide: %d\n\nDisk Nodes\n\n%s\n\nRunning Nodes\n\n%s\n\n"+
-		"Versions\n\n%s: RabbitMQ %s (BunnyMQ)\n\nAlarms\n\n(none)\n\nNetwork Partitions\n\n(none)\n\nListeners\n\n",
-		formatValue(ov["cluster_name"]), runtime.NumCPU(), node, node, node, formatValue(ov["rabbitmq_version"]))
+		"Versions\n\n%s: RabbitMQ %s (BunnyMQ)\n\nAlarms\n\n%s\n\nNetwork Partitions\n\n(none)\n\nListeners\n\n",
+		formatValue(ov["cluster_name"]), runtime.NumCPU(), node, node, node, formatValue(ov["rabbitmq_version"]), alarmSection(sd.node))
 	for _, l := range anyList(ov["listeners"]) {
 		m, _ := l.(map[string]any)
 		fmt.Printf("Node: %s, interface: [%s], port: %s, protocol: %s, purpose: %s\n", node,
@@ -753,11 +760,18 @@ func runDiagnostics(argv []string) {
 		x.do(http.MethodGet, "/api/overview", nil, nil)
 		fmt.Println("false")
 	case "check_local_alarms":
-		x.o.info("Asking node %s to report any local resource alarms ...", x.node)
-		x.check("/api/health/checks/local-alarms", "Node %s reported no local alarms")
-	case "check_alarms", "alarms":
-		x.o.info("Asking node %s to report any known resource alarms ...", x.node)
-		x.check("/api/health/checks/alarms", "Node %s reported no alarms, local or clusterwide")
+		// A no-op in RabbitMQ 4.
+		x.o.info("This command is DEPRECATED and is a no-op. It will be removed in a future version.")
+		x.do(http.MethodGet, "/api/overview", nil, nil)
+		if x.o.json() {
+			writeJSONOut(map[string]any{"result": "ok"})
+		} else if !x.o.silent {
+			fmt.Printf("Node %s reported no local alarms\n", x.node)
+		}
+	case "alarms":
+		x.alarms(false)
+	case "check_alarms":
+		x.alarms(true)
 	case "check_virtual_hosts":
 		x.o.info("Checking if all vhosts are running on node %s ...", x.node)
 		x.check("/api/health/checks/virtual-hosts", "Node %s reported all vhosts as running")
@@ -893,4 +907,158 @@ func runUpgradeTool(argv []string) {
 	default:
 		x.unsupported(cmd)
 	}
+}
+
+// alarmLines formats the alarms in effect on a node as RabbitMQ does.
+func alarmLines(node map[string]any) []string {
+	name := formatValue(node["name"])
+	var out []string
+	if on, _ := node["mem_alarm"].(bool); on {
+		out = append(out, "Memory alarm on node "+name)
+	}
+	if on, _ := node["disk_free_alarm"].(bool); on {
+		out = append(out, "Free disk space alarm on node "+name)
+	}
+	return out
+}
+
+func alarmSection(node map[string]any) string {
+	if lines := alarmLines(node); len(lines) > 0 {
+		return strings.Join(lines, "\n")
+	}
+	return "(none)"
+}
+
+// alarmObjects lists the alarms in effect as status --formatter json does.
+func alarmObjects(node map[string]any) []any {
+	out := []any{}
+	for _, a := range [][2]string{{"mem_alarm", "memory"}, {"disk_free_alarm", "disk"}} {
+		if on, _ := node[a[0]].(bool); on {
+			out = append(out, map[string]any{"node": node["name"], "type": "resource_limit", "resource": a[1]})
+		}
+	}
+	return out
+}
+
+// watermarkSetting returns the node's memory high watermark setting, as
+// {"relative": f} or {"absolute": n}.
+func (x *cli) watermarkSetting() map[string]any {
+	var res struct {
+		Setting map[string]any `json:"vm_memory_high_watermark"`
+	}
+	x.do(http.MethodGet, "/api/cli/alarm-limits", nil, &res)
+	return res.Setting
+}
+
+func (x *cli) watermarkText() string {
+	setting := x.watermarkSetting()
+	if abs, ok := setting["absolute"]; ok {
+		return gb(abs) + " gb"
+	}
+	return formatValue(setting["relative"]) + " of available memory"
+}
+
+// alarms implements rabbitmq-diagnostics alarms and check_alarms; the check
+// fails with exit code 69 while an alarm is in effect.
+func (x *cli) alarms(check bool) {
+	if check {
+		x.o.info("Asking node %s to report any local resource alarms ...", x.node)
+	} else {
+		x.o.info("Asking node %s to report any known resource alarms ...", x.node)
+	}
+	sd := x.fetchStatus()
+	lines := alarmLines(sd.node)
+	if len(lines) == 0 {
+		switch {
+		case x.o.json() && check:
+			writeJSONOut(map[string]any{"result": "ok"})
+		case x.o.json():
+			writeJSONOut(map[string]any{"node": x.node, "result": "ok", "alarms": []any{}})
+		case !x.o.silent:
+			fmt.Printf("Node %s reported no alarms, local or clusterwide\n", x.node)
+		}
+		return
+	}
+	if x.o.json() {
+		result := "ok"
+		if check {
+			result = "error"
+		}
+		writeJSONOut(map[string]any{"global": []any{}, "local": lines, "message": "Node " + x.node + " reported alarms", "result": result})
+	} else {
+		out := os.Stdout
+		if check {
+			out = os.Stderr
+		}
+		for _, l := range lines {
+			fmt.Fprintln(out, l)
+		}
+	}
+	if check {
+		os.Exit(exitUnavailable)
+	}
+}
+
+// badArgument fails like RabbitMQ's argument validation.
+func (x *cli) badArgument(detail, usage string) {
+	msg := "Bad argument."
+	if detail != "" {
+		msg = "Bad argument: " + detail
+	}
+	fmt.Fprintf(os.Stderr, "Error (argument validation): %s\nArguments given:\n\t%s\n\nUsage\n\n%s [--node <node>] [--longnames] [--quiet] %s\n",
+		msg, strings.Join(x.o.args, " "), x.o.tool, usage)
+	os.Exit(exitDataErr)
+}
+
+func (x *cli) setMemoryWatermark() {
+	const usage = "set_vm_memory_high_watermark <fraction> | absolute <value>"
+	args := x.o.args[1:]
+	body := map[string]any{}
+	switch {
+	case len(args) == 2 && args[0] == "absolute":
+		n, err := config.ParseByteSize(args[1])
+		if err != nil {
+			x.badArgument("", usage)
+		}
+		body["memory_absolute"] = n
+		x.o.info("Setting memory threshold on %s to %s bytes ...", x.node, args[1])
+	case len(args) == 1:
+		f, err := strconv.ParseFloat(args[0], 64)
+		if err != nil {
+			x.badArgument("", usage)
+		}
+		if f < 0 || f > 1 {
+			x.badArgument("The threshold should be a fraction between 0.0 and 1.0", usage)
+		}
+		body["memory_relative"] = f
+		x.o.info("Setting memory threshold on %s to %s ...", x.node, args[0])
+	default:
+		x.badArgument("", usage)
+	}
+	x.do(http.MethodPut, "/api/cli/alarm-limits", body, nil)
+}
+
+func (x *cli) setDiskFreeLimit() {
+	const usage = "set_disk_free_limit <disk_limit> | mem_relative <fraction>"
+	args := x.o.args[1:]
+	body := map[string]any{}
+	switch {
+	case len(args) == 2 && args[0] == "mem_relative":
+		f, err := strconv.ParseFloat(args[1], 64)
+		if err != nil || f < 0 {
+			x.badArgument("", usage)
+		}
+		body["disk_relative"] = f
+		x.o.info("Setting disk free limit on %s to %s times the total RAM ...", x.node, args[1])
+	case len(args) == 1:
+		n, err := config.ParseByteSize(args[0])
+		if err != nil {
+			x.badArgument("", usage)
+		}
+		body["disk_absolute"] = n
+		x.o.info("Setting disk free limit on %s to %s bytes ...", x.node, args[0])
+	default:
+		x.badArgument("", usage)
+	}
+	x.do(http.MethodPut, "/api/cli/alarm-limits", body, nil)
 }

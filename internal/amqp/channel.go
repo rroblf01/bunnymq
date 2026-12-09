@@ -1053,6 +1053,7 @@ func (ch *channel) finishPublish() bool {
 		ch.mu.Unlock()
 		return true
 	}
+	ch.conn.published = true
 	if ch.tx {
 		copyP := *p
 		copyP.body = append([]byte(nil), p.body...)

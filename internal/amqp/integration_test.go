@@ -127,7 +127,7 @@ func (c *testClient) handshake() {
 		c.t.Fatal(r.Err())
 	}
 	c.sendMethod(0, amqp.ClassConnection, amqp.ConnectionStartOk, func(w *amqp.Writer) {
-		w.Table(model.Table{"product": "test"})
+		w.Table(model.Table{"product": "test", "capabilities": model.Table{"connection.blocked": true}})
 		w.ShortStr("PLAIN")
 		w.LongStr([]byte("\x00" + c.user + "\x00" + c.pass))
 		w.ShortStr("en_US")

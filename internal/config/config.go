@@ -70,6 +70,16 @@ type Config struct {
 	TLSVerifyPeer       bool   `json:"tls_verify_peer"`
 	TLSFailIfNoPeerCert bool   `json:"tls_fail_if_no_peer_cert"`
 
+	// Resource alarm thresholds, as in rabbitmq.conf. The memory alarm goes
+	// off when resident memory exceeds MemoryHighWatermarkAbsolute bytes, or
+	// MemoryHighWatermark of the available memory when that is 0. The disk
+	// alarm goes off when free disk space falls below DiskFreeLimit bytes, or
+	// DiskFreeLimitRelative times the available memory when that is set.
+	MemoryHighWatermark         float64 `json:"vm_memory_high_watermark"`
+	MemoryHighWatermarkAbsolute uint64  `json:"vm_memory_high_watermark_absolute"`
+	DiskFreeLimit               uint64  `json:"disk_free_limit"`
+	DiskFreeLimitRelative       float64 `json:"disk_free_limit_relative"`
+
 	// EnabledPlugins is the effective plugin list (rabbitmq_* names).
 	EnabledPlugins []string `json:"-"`
 	// Pending holds recognised RabbitMQ settings that are not enforced yet,
@@ -130,7 +140,27 @@ func Default() *Config {
 		ChannelMax:         2047,
 		MaxMessageSize:     128 << 20,
 		SyncWrites:         true,
+
+		MemoryHighWatermark: 0.6,
+		DiskFreeLimit:       50_000_000,
 	}
+}
+
+// MemoryLimit returns the memory alarm threshold in bytes for a process with
+// total bytes of memory available, or 0 when it cannot be computed.
+func (c *Config) MemoryLimit(total uint64) uint64 {
+	if c.MemoryHighWatermarkAbsolute > 0 {
+		return c.MemoryHighWatermarkAbsolute
+	}
+	return uint64(float64(total) * c.MemoryHighWatermark)
+}
+
+// DiskFreeLimitBytes returns the free disk space alarm threshold in bytes.
+func (c *Config) DiskFreeLimitBytes(total uint64) uint64 {
+	if c.DiskFreeLimitRelative > 0 {
+		return uint64(float64(total) * c.DiskFreeLimitRelative)
+	}
+	return c.DiskFreeLimit
 }
 
 // Load builds the configuration. Sources are applied in this order, later

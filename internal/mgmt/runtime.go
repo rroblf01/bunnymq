@@ -346,11 +346,14 @@ func (s *Server) handleConsumers(w http.ResponseWriter, r *http.Request) {
 func (s *Server) nodeJSON() map[string]any {
 	var m runtime.MemStats
 	runtime.ReadMemStats(&m)
+	alarms := s.Broker.Alarms()
+	memLimit, diskLimit := s.alarmLimits()
 	return map[string]any{
 		"name": s.node(), "type": "disc", "running": true, "being_drained": false,
-		"mem_used": rss(&m), "mem_limit": sysinfo.MemoryLimit(), "mem_alarm": false,
-		"disk_free_alarm": false, "disk_free": sysinfo.DiskFree(s.Config.DataDir), "disk_free_limit": 50_000_000,
-		"fd_used": 0, "fd_total": 1048576, "sockets_used": len(s.Broker.Connections()), "sockets_total": 943629,
+		"mem_used": rss(&m), "mem_limit": memLimit, "mem_alarm": alarms.Has(broker.AlarmMemory),
+		"disk_free_alarm": alarms.Has(broker.AlarmDisk), "disk_free": sysinfo.DiskFree(s.Config.DataDir),
+		"disk_free_limit": diskLimit,
+		"fd_used":         0, "fd_total": 1048576, "sockets_used": len(s.Broker.Connections()), "sockets_total": 943629,
 		"proc_used": runtime.NumGoroutine(), "proc_total": 1048576,
 		"processors": runtime.NumCPU(), "run_queue": 0,
 		"uptime":          time.Since(s.Broker.Stats().Started).Milliseconds(),
@@ -443,6 +446,91 @@ func healthFailed(w http.ResponseWriter, reason string, extra map[string]any) {
 }
 
 func (s *Server) handleHealthOK(w http.ResponseWriter, r *http.Request) { healthOK(w) }
+
+// handleAlarmsCheck answers the alarm health checks: 503 with the alarms in
+// effect, as RabbitMQ.
+func (s *Server) handleAlarmsCheck(reason string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		resources := s.Broker.Alarms().Resources()
+		if len(resources) == 0 {
+			healthOK(w)
+			return
+		}
+		alarms := make([]map[string]any, 0, len(resources))
+		for _, res := range resources {
+			alarms = append(alarms, map[string]any{"node": s.node(), "resource": res})
+		}
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "failed", "reason": reason, "alarms": alarms})
+	}
+}
+
+// alarmLimits returns the memory and free disk thresholds the alarm monitor
+// uses, or RabbitMQ's defaults when it is not running.
+func (s *Server) alarmLimits() (memory, disk uint64) {
+	alarms := s.Broker.Alarms()
+	if !alarms.Monitored() {
+		return sysinfo.MemoryLimit(), 50_000_000
+	}
+	return alarms.Limits()
+}
+
+// handleCLIAlarmLimits changes the alarm thresholds for
+// rabbitmqctl set_vm_memory_high_watermark and set_disk_free_limit.
+func (s *Server) handleCLIAlarmLimits(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		MemoryRelative *float64 `json:"memory_relative"`
+		MemoryAbsolute *uint64  `json:"memory_absolute"`
+		DiskRelative   *float64 `json:"disk_relative"`
+		DiskAbsolute   *uint64  `json:"disk_absolute"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		badRequest(w, err.Error())
+		return
+	}
+	alarms := s.Broker.Alarms()
+	memory, disk := alarms.Limits()
+	total := sysinfo.TotalMemory()
+	s.watermarkMu.Lock()
+	switch {
+	case body.MemoryAbsolute != nil:
+		memory = *body.MemoryAbsolute
+		s.watermark = map[string]any{"absolute": *body.MemoryAbsolute}
+	case body.MemoryRelative != nil:
+		memory = uint64(float64(total) * *body.MemoryRelative)
+		s.watermark = map[string]any{"relative": *body.MemoryRelative}
+	}
+	s.watermarkMu.Unlock()
+	switch {
+	case body.DiskAbsolute != nil:
+		disk = *body.DiskAbsolute
+	case body.DiskRelative != nil:
+		disk = uint64(float64(total) * *body.DiskRelative)
+	}
+	alarms.SetLimits(memory, disk)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// handleCLIWatermark reports the memory high watermark setting for
+// rabbitmqctl status.
+func (s *Server) handleCLIWatermark(w http.ResponseWriter, r *http.Request) {
+	s.watermarkMu.Lock()
+	setting := s.watermark
+	s.watermarkMu.Unlock()
+	if setting == nil {
+		setting = map[string]any{"relative": s.Config.MemoryHighWatermark}
+		if s.Config.MemoryHighWatermarkAbsolute > 0 {
+			setting = map[string]any{"absolute": s.Config.MemoryHighWatermarkAbsolute}
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"vm_memory_high_watermark": setting})
+}
+
+func boolGauge(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
 
 func (s *Server) handlePortListener(w http.ResponseWriter, r *http.Request) {
 	port, err := strconv.Atoi(r.PathValue("port"))

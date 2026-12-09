@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/rroblf01/bunnymq/internal/auth"
 	"github.com/rroblf01/bunnymq/internal/broker"
@@ -31,6 +32,12 @@ type Server struct {
 	Version string
 
 	rates rates
+
+	// watermark is the memory high watermark setting changed by
+	// rabbitmqctl set_vm_memory_high_watermark, as {"relative": f} or
+	// {"absolute": n}; nil means the configured one.
+	watermarkMu sync.Mutex
+	watermark   map[string]any
 }
 
 type ctxKey string
@@ -164,7 +171,9 @@ func (s *Server) routes(rt *router) {
 	rt.handle(get, "aliveness-test/{vhost}", mgmt, s.handleAliveness)
 	rt.handle(get, "healthchecks/node", mgmt, s.handleHealthOK)
 	rt.handle(get, "healthchecks/node/{node}", mgmt, s.handleHealthOK)
-	for _, check := range []string{"alarms", "local-alarms", "virtual-hosts", "node-is-quorum-critical",
+	rt.handle(get, "health/checks/alarms", mgmt, s.handleAlarmsCheck("There are alarms in effect in the cluster"))
+	rt.handle(get, "health/checks/local-alarms", mgmt, s.handleAlarmsCheck("There are alarms in effect on the node"))
+	for _, check := range []string{"virtual-hosts", "node-is-quorum-critical",
 		"node-is-mirror-sync-critical", "is-in-service", "ready-to-serve-clients", "metadata-store/initialized",
 		"metadata-store/initialized/with-data", "below-node-connection-limit"} {
 		rt.handle(get, "health/checks/"+check, mgmt, s.handleHealthOK)
@@ -251,6 +260,8 @@ func (s *Server) TrustedHandler() http.Handler {
 	s.routes(rt)
 	// rabbitmqctl authenticate_user checks a password without logging in.
 	rt.handle(http.MethodPost, "cli/authenticate", accessAdmin, s.handleCLIAuthenticate)
+	rt.handle(http.MethodPut, "cli/alarm-limits", accessAdmin, s.handleCLIAlarmLimits)
+	rt.handle(http.MethodGet, "cli/alarm-limits", accessAdmin, s.handleCLIWatermark)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r = r.WithContext(context.WithValue(r.Context(), userKey, CLIUser))
 		if strings.HasPrefix(r.URL.Path, "/api/") {
