@@ -482,6 +482,68 @@ def scenario_topic_matching(host):
     return result
 
 
+def scenario_direct_reply_to(host):
+    """Direct reply-to: rewritten reply_to, replies, returns and errors."""
+    rt = "amq.rabbitmq.reply-to"
+    out = {}
+
+    def fresh():
+        return connect(host).channel()
+
+    out["consume_with_ack"] = closed_code(lambda: fresh().basic_consume(rt, lambda *a: None, auto_ack=False))
+    ch = fresh()
+    out["publish_without_consumer"] = closed_code(lambda: (
+        ch.basic_publish("", "nowhere", b"x", pika.BasicProperties(reply_to=rt)),
+        ch.queue_declare("", exclusive=True)))
+    out["get"] = closed_code(lambda: fresh().basic_get(rt))
+    out["declare"] = vars(fresh().queue_declare(rt).method)
+
+    conn = connect(host)
+    client = conn.channel()
+    replies = []
+    tag = client.basic_consume(rt, lambda c, m, p, b: replies.append(
+        {"exchange": m.exchange, "routing_key_ok": m.routing_key == addr[0], "redelivered": m.redelivered,
+         "correlation_id": p.correlation_id, "body": b.decode()}), auto_ack=True)
+    srv = connect(host)
+    s = srv.channel()
+    q = s.queue_declare("", exclusive=True).method.queue
+    client.basic_publish("", q, b"req", pika.BasicProperties(reply_to=rt, correlation_id="c1"))
+    client.basic_publish("", q, b"req", pika.BasicProperties(reply_to=rt + ".custom"))
+    time.sleep(0.3)
+    _, p1, _ = s.basic_get(q, auto_ack=True)
+    _, p2, _ = s.basic_get(q, auto_ack=True)
+    addr = [p1.reply_to]
+    out["rewritten"] = p1.reply_to.startswith(rt + ".") and p1.reply_to != rt
+    out["custom_kept"] = p2.reply_to
+    out["passive_address"] = {k: v for k, v in vars(s.queue_declare(p1.reply_to, passive=True).method).items()
+                              if k != "queue"}
+    r = srv.channel()
+    returns = []
+    r.add_on_return_callback(lambda c, m, p, b: returns.append((m.reply_code, m.reply_text, b.decode())))
+    r.confirm_delivery()
+
+    def reply(key, body):
+        try:
+            r.basic_publish("", key, body, pika.BasicProperties(correlation_id="c1"), mandatory=True)
+            return "ok"
+        except Exception as e:
+            return type(e).__name__
+
+    out["reply"] = reply(p1.reply_to, b"response")
+    out["reply_unknown"] = reply(rt + ".unknown.address", b"unknown")
+    conn.process_data_events(0.5)
+    client.basic_cancel(tag)
+    out["reply_after_cancel"] = reply(p1.reply_to, b"late")
+    out["second_consumer"] = closed_code(lambda: [client.basic_consume(rt, lambda *a: None, auto_ack=True)
+                                                  for _ in range(2)])
+    out["reply_after_close"] = reply(p1.reply_to, b"closed")
+    srv.process_data_events(0.3)
+    out["replies"] = replies
+    out["returns"] = returns
+    srv.close()
+    return out
+
+
 SCENARIOS = [v for k, v in sorted(globals().items()) if k.startswith("scenario_")]
 
 hosts = (os.environ["BROKER_A"], os.environ["BROKER_B"])

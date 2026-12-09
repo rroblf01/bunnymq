@@ -20,6 +20,9 @@ type VHost struct {
 	queues    map[string]*Queue
 	policies  map[string]*Policy
 	closed    bool
+
+	// replies maps direct reply-to address ids to their consumers.
+	replies sync.Map
 }
 
 func newVHost(b *Broker, name string) *VHost {
@@ -501,6 +504,20 @@ func (v *VHost) publishDeadLetter(exchangeName, routingKey string, msg *model.Me
 func (v *VHost) publish(exchangeName, routingKey string, msg *model.Message, d *durability, accept func(*Queue) bool) (PublishResult, *Error) {
 	var res PublishResult
 	var queues []*Queue
+	if exchangeName == "" && strings.HasPrefix(routingKey, replyToPrefix) {
+		// Direct reply-to: the reply goes straight to the consumer and is
+		// neither queued nor persisted.
+		if accept == nil {
+			v.broker.stats.Published.Add(1)
+		}
+		if sink, ok := v.ReplyTo(routingKey); ok && sink.DeliverReply(msg) {
+			res.Routed = 1
+			v.broker.stats.Routed.Add(1)
+		} else {
+			v.broker.stats.Unroutable.Add(1)
+		}
+		return res, nil
+	}
 	if exchangeName == "" {
 		if q, ok := v.Queue(routingKey); ok {
 			queues = append(queues, q)

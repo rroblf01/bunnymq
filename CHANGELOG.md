@@ -168,6 +168,11 @@ image itself with the drop-in test.
 
 ### Added
 
+- Direct reply-to (`amq.rabbitmq.reply-to`) for AMQP 0-9-1 RPC clients:
+  replies go straight to the requesting channel's no-ack consumer without a
+  queue. Address lifetime, `basic.return` of replies to closed channels,
+  `queue.declare` answers and the precondition errors follow RabbitMQ 4.3.8
+  (new differential scenario).
 - `GET /api/users/{name}` and `GET|PUT|DELETE /api/permissions/{vhost}/{user}`.
 - Definitions import of RabbitMQ users (`rabbit_password_hashing_sha256`,
   `_sha512`, `_md5`) and permissions.

@@ -61,6 +61,13 @@ type channel struct {
 	txSettles  []txSettle
 
 	pending *pendingPublish
+
+	// Direct reply-to: replyPrefix is the channel's registered address
+	// prefix, replyAddr the address of its current reply consumer (tagged
+	// replyTag), which replaces reply_to "amq.rabbitmq.reply-to" on publish.
+	replyPrefix string
+	replyAddr   string
+	replyTag    string
 }
 
 func newChannel(c *amqpConn, id uint16) *channel {
@@ -129,6 +136,10 @@ func (ch *channel) cleanup() {
 	ch.mu.Lock()
 	if ch.confirms != nil {
 		ch.confirms.close()
+	}
+	if ch.replyPrefix != "" {
+		ch.conn.vhost.UnregisterReplyTo(ch.replyPrefix)
+		ch.replyPrefix, ch.replyAddr, ch.replyTag = "", "", ""
 	}
 	if ch.closed && len(ch.unacked) == 0 && len(ch.consumers) == 0 {
 		ch.mu.Unlock()
@@ -471,6 +482,17 @@ func (ch *channel) handleQueue(methodID uint16, r *Reader) bool {
 			ch.fail(ReplySyntaxError, r.Err().Error())
 			return false
 		}
+		if name == broker.ReplyToQueue || broker.IsReplyTo(name) && ch.replyToExists(name) {
+			// Like RabbitMQ, whatever the flags: no messages, one consumer.
+			if !noWait {
+				w := NewWriter()
+				w.ShortStr(name)
+				w.U32(0)
+				w.U32(1)
+				return ch.sendMethod(ClassQueue, QueueDeclareOk, w.Bytes()) == nil
+			}
+			return true
+		}
 		resource := name
 		if resource == "" {
 			resource = "amq.gen"
@@ -662,6 +684,9 @@ func (ch *channel) handleBasic(methodID uint16, r *Reader) bool {
 			ch.fail(ReplySyntaxError, r.Err().Error())
 			return false
 		}
+		if queueName == broker.ReplyToQueue {
+			return ch.consumeReplyTo(tag, noAck, noWait)
+		}
 		if !ch.allowed(queueName, "read") {
 			ch.fail(ReplyAccessRefused, "access refused to queue "+queueName)
 			return false
@@ -721,7 +746,19 @@ func (ch *channel) handleBasic(methodID uint16, r *Reader) bool {
 		if ok {
 			delete(ch.consumers, tag)
 		}
+		reply := !ok && tag != "" && tag == ch.replyTag
+		if reply {
+			ch.replyTag, ch.replyAddr = "", ""
+		}
 		ch.mu.Unlock()
+		if reply {
+			if !noWait {
+				w := NewWriter()
+				w.ShortStr(tag)
+				_ = ch.sendMethod(ClassBasic, BasicCancelOk, w.Bytes())
+			}
+			return true
+		}
 		if !ok {
 			ch.fail(ReplyNotFound, "consumer tag not found")
 			return false
@@ -1041,6 +1078,16 @@ func (ch *channel) routePublish(p *pendingPublish, durable *sync.WaitGroup) bool
 		ch.fail(ReplyAccessRefused, "access to exchange '"+name+"' in vhost '"+ch.conn.vhostName+"' refused for user '"+ch.conn.user+"'")
 		return false
 	}
+	if p.props.ReplyTo == broker.ReplyToQueue {
+		ch.mu.Lock()
+		addr := ch.replyAddr
+		ch.mu.Unlock()
+		if addr == "" {
+			ch.fail(ReplyPreconditionFail, "fast reply consumer does not exist")
+			return false
+		}
+		p.props.ReplyTo = addr
+	}
 	ch.mu.Lock()
 	confirms := ch.confirms
 	ch.publishSeq++
@@ -1184,3 +1231,76 @@ func argInt(v any) int64 {
 
 // ChannelRef identifies the channel for the management API.
 func (ch *channel) ChannelRef() (uint64, int) { return ch.conn.id, int(ch.id) }
+
+// consumeReplyTo starts the channel's direct reply-to consumer.
+func (ch *channel) consumeReplyTo(tag string, noAck, noWait bool) bool {
+	if !noAck {
+		ch.fail(ReplyPreconditionFail, "reply consumer cannot acknowledge")
+		return false
+	}
+	ch.mu.Lock()
+	if ch.replyTag != "" {
+		ch.mu.Unlock()
+		ch.fail(ReplyPreconditionFail, "reply consumer already set")
+		return false
+	}
+	if tag == "" {
+		ch.consumerN++
+		tag = fmt.Sprintf("ctag-%s-%d-%d", ch.conn.baseCtx, ch.id, ch.consumerN)
+	}
+	if _, exists := ch.consumers[tag]; exists {
+		ch.mu.Unlock()
+		ch.fail(ReplyPreconditionFail, "consumer tag already in use")
+		return false
+	}
+	if ch.replyPrefix == "" {
+		ch.replyPrefix = ch.conn.vhost.RegisterReplyTo(ch)
+	}
+	ch.replyTag = tag
+	ch.replyAddr = ch.replyPrefix + "." + broker.NewReplyKey()
+	ch.mu.Unlock()
+	if !noWait {
+		w := NewWriter()
+		w.ShortStr(tag)
+		return ch.sendMethod(ClassBasic, BasicConsumeOk, w.Bytes()) == nil
+	}
+	return true
+}
+
+// replyToExists reports whether a direct reply-to address has a consumer.
+func (ch *channel) replyToExists(address string) bool {
+	_, ok := ch.conn.vhost.ReplyTo(address)
+	return ok
+}
+
+// DeliverReply implements broker.ReplySink: replies skip the queues and go
+// straight to the reply consumer, which never acknowledges them. As in
+// RabbitMQ, the address routes for as long as the channel is open: a reply
+// arriving after basic.cancel is dropped, not returned.
+func (ch *channel) DeliverReply(msg *model.Message) bool {
+	ch.mu.Lock()
+	if ch.closed {
+		ch.mu.Unlock()
+		return false
+	}
+	if ch.replyTag == "" {
+		ch.mu.Unlock()
+		return true
+	}
+	ctag := ch.replyTag
+	tag := ch.nextTag
+	ch.nextTag++
+	ch.mu.Unlock()
+	w := NewWriter()
+	w.ShortStr(ctag)
+	w.U64(tag)
+	w.U8(0)
+	w.ShortStr(msg.Exchange)
+	w.ShortStr(msg.RoutingKey)
+	prefix := EncodeFrame(FrameMethod, ch.id, EncodeMethod(ClassBasic, BasicDeliver, w.Bytes()))
+	if ch.sendContent(prefix, msg) != nil {
+		return false
+	}
+	ch.conn.srv.Broker.Stats().Delivered.Add(1)
+	return true
+}

@@ -43,6 +43,13 @@ Implemented:
 - Publisher confirms (`confirm.select` plus `basic.ack`/`basic.nack`).
 - Transactions (`tx.select`, `tx.commit`, `tx.rollback`).
 - Mandatory publishes with `basic.return`.
+- Direct reply-to (`amq.rabbitmq.reply-to`): a no-ack consumer on the pseudo
+  queue, `reply_to` rewritten to a per-channel address, replies delivered
+  straight to the consumer without a queue. As in RabbitMQ, an address routes
+  while its channel is open (replies after `basic.cancel` are dropped, after
+  the channel closes they are returned), and the errors match: `reply consumer
+  cannot acknowledge`, `reply consumer already set`, `fast reply consumer does
+  not exist`.
 - Message and queue TTL (the lower of both applies, `expiration: "0"` is
   honoured), expired at the head of the queue even without consumers.
 - Dead-letter exchanges, including the default exchange (`""`), dead-letter
@@ -86,7 +93,9 @@ Known limitations:
   as classic single-node queues. There is no Raft replication or stream offset
   support.
 - `channel.flow` pauses/resumes delivery but is otherwise a compatibility shim.
-- `x-queue-mode=lazy` is accepted but messages are still kept in memory.
+- `x-queue-mode=lazy` is accepted and has no extra effect: as with RabbitMQ's
+  classic queues v2, every queue keeps at most 2048 messages (8 MiB) in memory
+  and pages the rest of its backlog to disk. Priority queues are not paged yet.
 - Non-durable, non-exclusive queues are accepted. RabbitMQ 4.x refuses them by
   default (`transient_nonexcl_queues` deprecated feature); BunnyMQ keeps the
   permissive RabbitMQ 3.x behaviour so applications from either version work.
