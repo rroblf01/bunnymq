@@ -366,7 +366,7 @@ func (c *amqpConn) sendStart() error {
 		"consumer_priorities":          true,
 		"authentication_failure_close": true,
 		"per_consumer_qos":             true,
-		"direct_reply_to":              false,
+		"direct_reply_to":              true,
 	}
 	props := model.Table{
 		"product":      "BunnyMQ",
