@@ -30,12 +30,45 @@ type Permission struct {
 	Read      string `json:"read"`
 }
 
+// TopicPermission restricts the routing keys a user may publish with
+// (write) and bind with (read) on a topic exchange of a virtual host, as in
+// RabbitMQ.
+type TopicPermission struct {
+	VHost    string `json:"vhost"`
+	Exchange string `json:"exchange"`
+	Write    string `json:"write"`
+	Read     string `json:"read"`
+}
+
+// User limits, as in RabbitMQ.
+const (
+	LimitMaxConnections = "max-connections"
+	LimitMaxChannels    = "max-channels"
+)
+
 // User is a broker account.
 type User struct {
-	Name        string       `json:"name"`
-	Password    string       `json:"password_hash,omitempty"`
-	Tags        []string     `json:"tags,omitempty"`
-	Permissions []Permission `json:"permissions,omitempty"`
+	Name             string            `json:"name"`
+	Password         string            `json:"password_hash,omitempty"`
+	Tags             []string          `json:"tags,omitempty"`
+	Permissions      []Permission      `json:"permissions,omitempty"`
+	TopicPermissions []TopicPermission `json:"topic_permissions,omitempty"`
+	// Limits holds max-connections and max-channels; a negative value means
+	// no limit.
+	Limits map[string]int64 `json:"limits,omitempty"`
+}
+
+func (u User) clone() User {
+	u.Permissions = append([]Permission(nil), u.Permissions...)
+	u.TopicPermissions = append([]TopicPermission(nil), u.TopicPermissions...)
+	if u.Limits != nil {
+		l := make(map[string]int64, len(u.Limits))
+		for k, v := range u.Limits {
+			l[k] = v
+		}
+		u.Limits = l
+	}
+	return u
 }
 
 // SeedUser is used by configuration to create users on first start.
@@ -180,8 +213,7 @@ func (s *Store) Update(name string, fn func(u *User) error) error {
 	u, ok := s.users[name]
 	var copyU User
 	if ok {
-		copyU = *u
-		copyU.Permissions = append([]Permission(nil), u.Permissions...)
+		copyU = u.clone()
 	} else {
 		copyU = User{Name: name}
 	}
@@ -205,31 +237,45 @@ func (s *Store) SetPermission(name string, p Permission) error {
 	if !ok {
 		return fmt.Errorf("auth: user %q not found", name)
 	}
+	c := u.clone()
 	perms := make([]Permission, 0, len(u.Permissions)+1)
 	for _, old := range u.Permissions {
 		if old.VHost != p.VHost {
 			perms = append(perms, old)
 		}
 	}
-	u.Permissions = append(perms, p)
+	c.Permissions = append(perms, p)
+	s.users[name] = &c
 	return s.saveLocked()
 }
 
-// DeleteVHostPermissions revokes every user's permissions on a vhost.
+// DeleteVHostPermissions revokes every user's permissions and topic
+// permissions on a vhost.
 func (s *Store) DeleteVHostPermissions(vhost string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	changed := false
-	for _, u := range s.users {
-		perms := u.Permissions[:0]
-		for _, p := range u.Permissions {
+	for name, u := range s.users {
+		c := u.clone()
+		perms := c.Permissions[:0]
+		for _, p := range c.Permissions {
 			if p.VHost == vhost {
 				changed = true
 				continue
 			}
 			perms = append(perms, p)
 		}
-		u.Permissions = perms
+		c.Permissions = perms
+		tps := c.TopicPermissions[:0]
+		for _, p := range c.TopicPermissions {
+			if p.VHost == vhost {
+				changed = true
+				continue
+			}
+			tps = append(tps, p)
+		}
+		c.TopicPermissions = tps
+		s.users[name] = &c
 	}
 	if changed {
 		_ = s.saveLocked()
@@ -244,9 +290,10 @@ func (s *Store) DeletePermission(name, vhost string) error {
 	if !ok {
 		return fmt.Errorf("auth: user %q not found", name)
 	}
-	perms := u.Permissions[:0]
+	c := u.clone()
+	perms := c.Permissions[:0]
 	found := false
-	for _, old := range u.Permissions {
+	for _, old := range c.Permissions {
 		if old.VHost == vhost {
 			found = true
 			continue
@@ -256,7 +303,8 @@ func (s *Store) DeletePermission(name, vhost string) error {
 	if !found {
 		return fmt.Errorf("auth: no permissions for user %q in vhost %q", name, vhost)
 	}
-	u.Permissions = perms
+	c.Permissions = perms
+	s.users[name] = &c
 	return s.saveLocked()
 }
 
@@ -396,7 +444,165 @@ func (s *Store) Get(name string) (User, bool) {
 	if !ok {
 		return User{}, false
 	}
-	return *u, true
+	return u.clone(), true
+}
+
+// ErrUserNotFound is returned for an operation on a missing user.
+var ErrUserNotFound = errors.New("auth: user not found")
+
+// SetTopicPermission grants or replaces a user's topic permission on an
+// exchange of a virtual host. It reports whether one existed.
+func (s *Store) SetTopicPermission(name string, p TopicPermission) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	u, ok := s.users[name]
+	if !ok {
+		return false, ErrUserNotFound
+	}
+	c := u.clone()
+	existed := false
+	for i, old := range c.TopicPermissions {
+		if old.VHost == p.VHost && old.Exchange == p.Exchange {
+			c.TopicPermissions[i] = p
+			existed = true
+		}
+	}
+	if !existed {
+		c.TopicPermissions = append(c.TopicPermissions, p)
+	}
+	s.users[name] = &c
+	return existed, s.saveLocked()
+}
+
+// DeleteTopicPermissions revokes a user's topic permissions in a virtual
+// host: on one exchange, or on every exchange when exchange is empty. It
+// reports whether any was removed.
+func (s *Store) DeleteTopicPermissions(name, vhost, exchange string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	u, ok := s.users[name]
+	if !ok {
+		return false, ErrUserNotFound
+	}
+	c := u.clone()
+	kept := c.TopicPermissions[:0]
+	for _, p := range c.TopicPermissions {
+		if p.VHost == vhost && (exchange == "" || p.Exchange == exchange) {
+			continue
+		}
+		kept = append(kept, p)
+	}
+	if len(kept) == len(u.TopicPermissions) {
+		return false, nil
+	}
+	c.TopicPermissions = kept
+	s.users[name] = &c
+	return true, s.saveLocked()
+}
+
+// CanTopic checks write or read access to a routing key on a topic exchange
+// like rabbit_auth_backend_internal: without a topic permission for the
+// exchange access is granted; otherwise the routing key must match the
+// pattern after {username}, {vhost} and the other variables are expanded. An
+// empty pattern matches only the empty routing key.
+func (s *Store) CanTopic(username, vhost, exchange, routingKey, action string, vars map[string]string) bool {
+	s.mu.RLock()
+	u := s.users[username]
+	s.mu.RUnlock()
+	if u == nil {
+		return false
+	}
+	for _, p := range u.TopicPermissions {
+		if p.VHost != vhost || p.Exchange != exchange {
+			continue
+		}
+		pattern := p.Read
+		if action == "write" {
+			pattern = p.Write
+		}
+		if pattern == "" {
+			pattern = "^$"
+		}
+		if strings.Contains(pattern, "{") {
+			pattern = expandTopicPattern(pattern, username, vhost, vars)
+		}
+		re := compilePermission(pattern)
+		return re != nil && re.MatchString(routingKey)
+	}
+	return true
+}
+
+func expandTopicPattern(pattern, username, vhost string, vars map[string]string) string {
+	pattern = strings.ReplaceAll(pattern, "{username}", username)
+	pattern = strings.ReplaceAll(pattern, "{vhost}", vhost)
+	for k, v := range vars {
+		pattern = strings.ReplaceAll(pattern, "{"+k+"}", v)
+	}
+	return pattern
+}
+
+// HasTopicPermissions reports whether a user has topic permissions in a
+// virtual host, so callers can skip building the check's arguments.
+func (s *Store) HasTopicPermissions(username, vhost string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if u := s.users[username]; u != nil {
+		for _, p := range u.TopicPermissions {
+			if p.VHost == vhost {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// SetLimit sets a user limit (max-connections or max-channels).
+func (s *Store) SetLimit(name, limit string, value int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	u, ok := s.users[name]
+	if !ok {
+		return ErrUserNotFound
+	}
+	c := u.clone()
+	if c.Limits == nil {
+		c.Limits = map[string]int64{}
+	}
+	c.Limits[limit] = value
+	s.users[name] = &c
+	return s.saveLocked()
+}
+
+// ClearLimit removes a user limit; removing one that is not set succeeds.
+func (s *Store) ClearLimit(name, limit string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	u, ok := s.users[name]
+	if !ok {
+		return ErrUserNotFound
+	}
+	if _, set := u.Limits[limit]; !set {
+		return nil
+	}
+	c := u.clone()
+	delete(c.Limits, limit)
+	if len(c.Limits) == 0 {
+		c.Limits = nil
+	}
+	s.users[name] = &c
+	return s.saveLocked()
+}
+
+// Limit returns a user limit; ok is false when it is not set or negative.
+func (s *Store) Limit(name, limit string) (int64, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	u := s.users[name]
+	if u == nil {
+		return 0, false
+	}
+	v, set := u.Limits[limit]
+	return v, set && v >= 0
 }
 
 // List returns all users.
@@ -405,7 +611,7 @@ func (s *Store) List() []User {
 	defer s.mu.RUnlock()
 	out := make([]User, 0, len(s.users))
 	for _, u := range s.users {
-		out = append(out, *u)
+		out = append(out, u.clone())
 	}
 	return out
 }
@@ -457,9 +663,11 @@ func (s *Store) SetPassword(name, password string) error {
 	if !ok {
 		return fmt.Errorf("auth: user %q not found", name)
 	}
-	if err := SetPassword(u, password); err != nil {
+	c := u.clone()
+	if err := SetPassword(&c, password); err != nil {
 		return err
 	}
+	s.users[name] = &c
 	return s.saveLocked()
 }
 

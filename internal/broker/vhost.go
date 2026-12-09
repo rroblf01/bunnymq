@@ -20,6 +20,10 @@ type VHost struct {
 	queues    map[string]*Queue
 	policies  map[string]*Policy
 	closed    bool
+	// limits holds max-connections and max-queues; creating counts queues
+	// being created, so concurrent declarations cannot pass max-queues.
+	limits   map[string]int64
+	creating int
 
 	// replies maps direct reply-to address ids to their consumers.
 	replies sync.Map
@@ -267,14 +271,26 @@ func (v *VHost) DeclareQueue(name string, passive, durable, exclusive, autoDelet
 	if strArg(args["x-queue-type"]) == "stream" {
 		return nil, errf(CodeNotImplemented, "stream queues are not supported")
 	}
+	v.mu.Lock()
+	if limit, ok := v.limitLocked(LimitMaxQueues); ok && int64(len(v.queues)+v.creating) >= limit {
+		v.mu.Unlock()
+		return nil, queueLimitError(v, name, limit)
+	}
+	v.creating++
+	v.mu.Unlock()
 	q, err := newQueue(v, name, durable, exclusive, autoDelete, args, owner)
+	if err == nil {
+		v.applyQueuePolicy(q)
+	}
+	v.mu.Lock()
+	v.creating--
+	if err == nil {
+		v.queues[name] = q
+	}
+	v.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
-	v.applyQueuePolicy(q)
-	v.mu.Lock()
-	v.queues[name] = q
-	v.mu.Unlock()
 	v.broker.stats.QueuesDeclared.Add(1)
 	v.broker.stats.QueuesCreated.Add(1)
 	v.broker.save()

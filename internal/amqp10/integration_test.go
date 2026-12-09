@@ -205,10 +205,10 @@ func TestAMQP10SendReceive(t *testing.T) {
 	// Receive on a second session.
 	c.begin(2)
 	c.attachReceiver(2, 0, "/queues/q10", 10)
+	f := c.expect(perfTransfer)
 	if subs := b.Subscriptions("AMQP 1.0"); len(subs) == 0 {
 		t.Fatal("AMQP 1.0 link registry is empty")
 	}
-	f := c.expect(perfTransfer)
 	got, _, err := parseMessage(f.Payload)
 	if err != nil || string(got.Body) != "hello amqp10" || got.Properties.MessageID != "mid" || got.Properties.Headers["k"] != int64(1) {
 		t.Fatalf("message %+v %v", got, err)

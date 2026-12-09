@@ -402,10 +402,22 @@ func (s *session) attachConsumer(f *frame, l *link) *amqpError {
 		l.name, l.handle, false, sndSettle, uint8(0), source, field(f.Fields, 6),
 		nil, false, uint32(0), field(f.Fields, 10),
 	}, nil)
-	l.registryID = c.srv.Broker.RegisterSubscription(broker.SubscriptionInfo{
+	reg := c.srv.Broker.RegisterSubscription(broker.SubscriptionInfo{
 		Protocol: "AMQP 1.0", ConnectionID: c.connID, User: c.user, VHost: c.vhost,
 		Queue: queueName, Destination: addr, ConsumerTag: l.consumer.Tag,
 	})
+	// The queue may have been deleted meanwhile (ConsumerCancelled runs on
+	// the queue's goroutine), so the link state is updated under the lock.
+	s.mu.Lock()
+	detached := l.detached
+	if !detached {
+		l.registryID = reg
+	}
+	s.mu.Unlock()
+	if detached {
+		c.srv.Broker.UnregisterSubscription(reg)
+		return nil
+	}
 	l.consumer.Ready.Store(true)
 	return nil
 }

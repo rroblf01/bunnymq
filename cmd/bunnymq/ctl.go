@@ -49,7 +49,7 @@ var valueFlags = map[string]string{
 	"-p": "vhost", "--vhost": "vhost", "--formatter": "formatter",
 	"--erlang-cookie": "erlang-cookie", "--priority": "priority", "--apply-to": "apply-to",
 	"--description": "description", "--tags": "tags", "--default-queue-type": "default-queue-type",
-	"--within": "within", "--unit": "unit",
+	"--within": "within", "--unit": "unit", "--user": "user",
 }
 
 func parseCLI(tool string, argv []string) *cliOpts {
@@ -202,6 +202,46 @@ func (x *cli) table(cols []string, rows []map[string]any) {
 	}
 }
 
+// tableOrBlank prints a table, or an empty line when there are no rows, as
+// rabbitmqctl does for limits and topic permissions.
+func (x *cli) tableOrBlank(cols []string, rows []map[string]any) {
+	if len(rows) == 0 && !x.o.json() {
+		fmt.Println()
+		return
+	}
+	x.table(cols, rows)
+}
+
+// currentLimits returns the limits object of a vhost-limits or user-limits
+// endpoint.
+func (x *cli) currentLimits(path string) map[string]any {
+	rows := x.list(path)
+	if len(rows) == 0 {
+		return nil
+	}
+	m, _ := rows[0]["value"].(map[string]any)
+	return m
+}
+
+// replaceLimits sets the limits given as a JSON object, removing the others,
+// like set_vhost_limits and set_user_limits.
+func (x *cli) replaceLimits(path, definition string) {
+	dec := json.NewDecoder(strings.NewReader(definition))
+	dec.UseNumber()
+	var want map[string]any
+	if err := dec.Decode(&want); err != nil {
+		fail(exitDataErr, "Could not parse JSON document: %v", err)
+	}
+	for name := range x.currentLimits(path) {
+		if _, keep := want[name]; !keep {
+			x.do(http.MethodDelete, path+"/"+esc(name), nil, nil)
+		}
+	}
+	for name, value := range want {
+		x.do(http.MethodPut, path+"/"+esc(name), map[string]any{"value": value}, nil)
+	}
+}
+
 func writeJSONOut(v any) {
 	data, _ := json.Marshal(v)
 	fmt.Println(string(data))
@@ -341,8 +381,91 @@ func runRabbitmqctl(argv []string) {
 		if x.arg(1) != "all" {
 			x.do(http.MethodPut, "/api/feature-flags/"+esc(x.arg(1))+"/enable", map[string]any{}, nil)
 		}
-	case "list_parameters", "list_operator_policies", "list_topic_permissions", "list_vhost_limits", "list_user_limits":
+	case "list_parameters", "list_operator_policies":
 		x.table([]string{"name"}, nil)
+	case "list_vhost_limits":
+		if x.o.flags["global"] == "true" {
+			x.o.info("Listing limits for all vhosts ...")
+			x.tableOrBlank([]string{"vhost", "limits"}, renameKey(x.list("/api/vhost-limits"), "value", "limits"))
+			break
+		}
+		x.o.info("Listing limits for vhost \"%s\" ...", vh)
+		rows := x.list("/api/vhost-limits/" + esc(vh))
+		if len(rows) == 0 {
+			fmt.Println()
+			break
+		}
+		writeJSONOut(rows[0]["value"])
+	case "set_vhost_limits":
+		x.need(1, "set_vhost_limits [-p <vhost>] <definition>")
+		x.o.info("Setting vhost limits to \"%s\" for vhost \"%s\" ...", x.arg(1), vh)
+		x.replaceLimits("/api/vhost-limits/"+esc(vh), x.arg(1))
+	case "clear_vhost_limits":
+		x.o.info("Clearing vhost \"%s\" limits ...", vh)
+		for name := range x.currentLimits("/api/vhost-limits/" + esc(vh)) {
+			x.do(http.MethodDelete, "/api/vhost-limits/"+esc(vh)+"/"+esc(name), nil, nil)
+		}
+	case "list_user_limits":
+		if x.o.flags["global"] == "true" {
+			x.o.info("Listing limits for all users ...")
+			x.tableOrBlank([]string{"user", "limits"}, renameKey(x.list("/api/user-limits"), "value", "limits"))
+			break
+		}
+		user := x.o.flags["user"]
+		if user == "" {
+			user = x.cfg.DefaultUser
+		}
+		if user == "" {
+			user = "guest"
+		}
+		x.o.info("Listing limits for user \"%s\" ...", user)
+		limits := x.currentLimits("/api/user-limits/" + esc(user))
+		if limits == nil {
+			limits = map[string]any{}
+		}
+		writeJSONOut(limits)
+	case "set_user_limits":
+		x.need(2, "set_user_limits <username> <definition>")
+		x.o.info("Setting user limits to \"%s\" for user \"%s\" ...", x.arg(2), x.arg(1))
+		x.replaceLimits("/api/user-limits/"+esc(x.arg(1)), x.arg(2))
+	case "clear_user_limits":
+		x.need(2, "clear_user_limits <username> <limit|all>")
+		if x.arg(2) == "all" {
+			x.o.info("Clearing all limits for user \"%s\" ...", x.arg(1))
+			for name := range x.currentLimits("/api/user-limits/" + esc(x.arg(1))) {
+				x.do(http.MethodDelete, "/api/user-limits/"+esc(x.arg(1))+"/"+esc(name), nil, nil)
+			}
+			break
+		}
+		x.o.info("Clearing \"%s\" limit for user \"%s\" ...", x.arg(2), x.arg(1))
+		x.do(http.MethodDelete, "/api/user-limits/"+esc(x.arg(1))+"/"+esc(x.arg(2)), nil, nil)
+	case "list_topic_permissions":
+		x.o.info("Listing topic permissions for vhost \"%s\" ...", vh)
+		x.tableOrBlank([]string{"user", "exchange", "write", "read"}, x.list("/api/vhosts/"+esc(vh)+"/topic-permissions"))
+	case "list_user_topic_permissions":
+		x.need(1, "list_user_topic_permissions <username>")
+		x.o.info("Listing topic permissions for user \"%s\" ...", x.arg(1))
+		x.o.noHeaders = true
+		x.tableOrBlank([]string{"vhost", "exchange", "write", "read"}, x.list("/api/users/"+esc(x.arg(1))+"/topic-permissions"))
+	case "set_topic_permissions":
+		x.need(4, "set_topic_permissions [-p <vhost>] <username> <exchange> <write> <read>")
+		x.o.info("Setting topic permissions on \"%s\" for user \"%s\" in vhost \"%s\" ...", x.arg(2), x.arg(1), vh)
+		x.do(http.MethodPut, "/api/topic-permissions/"+esc(vh)+"/"+esc(x.arg(1)),
+			map[string]any{"exchange": x.arg(2), "write": x.arg(3), "read": x.arg(4)}, nil)
+	case "clear_topic_permissions":
+		x.need(1, "clear_topic_permissions [-p <vhost>] <username> [<exchange>]")
+		if len(x.o.args) > 2 {
+			x.o.info("Clearing topic permissions on \"%s\" for user \"%s\" in vhost \"%s\" ...", x.arg(2), x.arg(1), vh)
+			x.do(http.MethodDelete, "/api/topic-permissions/"+esc(vh)+"/"+esc(x.arg(1))+"/"+esc(x.arg(2)), nil, nil)
+			break
+		}
+		x.o.info("Clearing topic permissions for user \"%s\" in vhost \"%s\" ...", x.arg(1), vh)
+		if err := x.c.call(http.MethodDelete, "/api/topic-permissions/"+esc(vh)+"/"+esc(x.arg(1)), nil, nil); err != nil {
+			var ae *apiError
+			if !errors.As(err, &ae) || ae.status != http.StatusNotFound {
+				x.exitErr(err)
+			}
+		}
 
 	case "add_user":
 		x.need(2, "add_user <username> <password>")

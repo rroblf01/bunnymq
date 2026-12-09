@@ -298,15 +298,20 @@ func (b *Broker) DeleteVHost(name string) error {
 
 // RegisterConnection adds a client connection to the management registry.
 func (b *Broker) RegisterConnection(info ConnectionInfo) uint64 {
+	b.mu.Lock()
+	id := b.registerLocked(&info)
+	b.mu.Unlock()
+	b.stats.ConnectionsOpened.Add(1)
+	return id
+}
+
+func (b *Broker) registerLocked(info *ConnectionInfo) uint64 {
 	id := b.nextConn.Add(1)
 	info.ID = id
 	if info.Since.IsZero() {
 		info.Since = time.Now()
 	}
-	b.mu.Lock()
-	b.conns[id] = &info
-	b.mu.Unlock()
-	b.stats.ConnectionsOpened.Add(1)
+	b.conns[id] = info
 	return id
 }
 
@@ -509,6 +514,7 @@ type VHostSnapshot struct {
 	Name      string             `json:"name"`
 	Metadata  VHostMetadata      `json:"metadata,omitempty"`
 	Policies  []Policy           `json:"policies,omitempty"`
+	Limits    map[string]int64   `json:"limits,omitempty"`
 	Exchanges []ExchangeSnapshot `json:"exchanges"`
 	Queues    []QueueSnapshot    `json:"queues"`
 }
@@ -545,7 +551,7 @@ func (b *Broker) snapshot() Snapshot {
 	snap := Snapshot{Version: 1, ClusterName: b.clusterName}
 	b.mu.RUnlock()
 	for _, v := range b.VHosts() {
-		vs := VHostSnapshot{Name: v.Name, Metadata: v.Metadata(), Policies: v.Policies()}
+		vs := VHostSnapshot{Name: v.Name, Metadata: v.Metadata(), Policies: v.Policies(), Limits: v.Limits()}
 		for _, q := range v.Queues() {
 			// Like RabbitMQ, only durable, non-exclusive queues survive a
 			// restart.
@@ -592,6 +598,7 @@ func (b *Broker) restore(snap Snapshot) error {
 	for _, vs := range snap.VHosts {
 		v := newVHost(b, vs.Name)
 		v.meta = vs.Metadata
+		v.limits = vs.Limits
 		for _, p := range vs.Policies {
 			p := p
 			v.policies[p.Name] = &p

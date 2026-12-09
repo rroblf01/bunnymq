@@ -164,17 +164,22 @@ func (c *conn) connect(f *frame) bool {
 			}
 		}
 	}
-	headers := map[string]string{
-		"version": "1.2", "session": c.id, "server": "BunnyMQ/" + c.srv.Version,
-		"heart-beat": "0,0",
-	}
-	c.writeFrame("CONNECTED", headers, nil)
-	c.connID = c.srv.Broker.RegisterConnection(broker.ConnectionInfo{
+	id, lerr := c.srv.Broker.AdmitConnection(broker.ConnectionInfo{
 		Protocol: "STOMP", Remote: c.nc.RemoteAddr().String(),
 		User: login, VHost: vhost, State: "running",
 		Local: c.nc.LocalAddr().String(), Close: c.forceClose, Blocked: c.throttle.Blocked,
 		Details: map[string]any{"session_id": c.id, "accept_version": f.headers["accept-version"]},
 	})
+	if lerr != nil {
+		c.sendError(lerr.Error())
+		return false
+	}
+	c.connID = id
+	headers := map[string]string{
+		"version": "1.2", "session": c.id, "server": "BunnyMQ/" + c.srv.Version,
+		"heart-beat": "0,0",
+	}
+	c.writeFrame("CONNECTED", headers, nil)
 	if c.heartbeatOut > 0 {
 		go c.heartbeatLoop()
 	}
@@ -248,6 +253,10 @@ func (c *conn) handleSend(f *frame) {
 	exchange, key := mapDestination(f.headers["destination"])
 	if !c.allowed(exchangeOrKey(exchange, key), "write") {
 		c.sendError("access refused")
+		return
+	}
+	if err := c.topicCheck(exchange, key, "write"); err != nil {
+		c.sendError(err.Text)
 		return
 	}
 	props := model.Properties{Headers: model.Table{}, ContentType: f.headers["content-type"]}
@@ -353,6 +362,11 @@ func (c *conn) ensureQueue(f *frame, dest string) (*broker.Queue, *broker.Error)
 	}
 	if n := f.headers["x-queue-name"]; n != "" {
 		name = n
+	}
+	if exchange != "" {
+		if err := c.topicCheck(exchange, key, "read"); err != nil {
+			return nil, err
+		}
 	}
 	if q, ok := c.v.Queue(name); ok {
 		if exchange != "" {
@@ -661,6 +675,23 @@ func (c *conn) ConsumerCancelled(consumer *broker.Consumer, tag string) {
 	if sub != nil {
 		c.srv.Broker.UnregisterSubscription(sub.registryID)
 	}
+}
+
+// topicCheck applies the user's topic permission to a routing or binding
+// key on a topic exchange, as RabbitMQ's STOMP plugin does through its AMQP
+// channel.
+func (c *conn) topicCheck(exchange, key, action string) *broker.Error {
+	a := c.srv.Broker.Auth()
+	if !a.HasTopicPermissions(c.user, c.v.Name) {
+		return nil
+	}
+	if ex, ok := c.v.Exchange(exchange); !ok || ex.Type != "topic" {
+		return nil
+	}
+	if a.CanTopic(c.user, c.v.Name, exchange, key, action, nil) {
+		return nil
+	}
+	return &broker.Error{Code: broker.CodeAccessRefused, Text: fmt.Sprintf("%s access to topic '%s' in exchange '%s' in vhost '%s' refused for user '%s'", action, key, exchange, c.v.Name, c.user)}
 }
 
 func (c *conn) allowed(resource, action string) bool {

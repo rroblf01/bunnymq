@@ -92,6 +92,25 @@ func (ch *channel) allowed(resource, action string) bool {
 	return ch.conn.srv.Broker.Auth().Can(ch.conn.user, ch.conn.vhostName, resource, action)
 }
 
+// topicAllowed checks the user's topic permission for a routing or binding
+// key on a topic exchange; other exchange types are not restricted. On a
+// refusal it closes the channel like RabbitMQ.
+func (ch *channel) topicAllowed(exchange, key, action string) bool {
+	c := ch.conn
+	a := c.srv.Broker.Auth()
+	if !a.HasTopicPermissions(c.user, c.vhostName) {
+		return true
+	}
+	if ex, ok := c.vhost.Exchange(exchange); !ok || ex.Type != "topic" {
+		return true
+	}
+	if a.CanTopic(c.user, c.vhostName, exchange, key, action, nil) {
+		return true
+	}
+	ch.fail(ReplyAccessRefused, fmt.Sprintf("%s access to topic '%s' in exchange '%s' in vhost '%s' refused for user '%s'", action, key, exchange, c.vhostName, c.user))
+	return false
+}
+
 func (ch *channel) sendMethod(classID, methodID uint16, args []byte) error {
 	return ch.conn.send([][]byte{EncodeFrame(FrameMethod, ch.id, EncodeMethod(classID, methodID, args))})
 }
@@ -433,6 +452,9 @@ func (ch *channel) handleExchange(methodID uint16, r *Reader) bool {
 			ch.fail(ReplyAccessRefused, "access refused to exchange binding")
 			return false
 		}
+		if !ch.topicAllowed(source, key, "read") {
+			return false
+		}
 		if err := v.BindExchange(destination, source, key, args); err != nil {
 			ch.fail(err.Code, err.Text)
 			return false
@@ -454,6 +476,9 @@ func (ch *channel) handleExchange(methodID uint16, r *Reader) bool {
 		}
 		if !ch.allowed(destination, "write") || !ch.allowed(source, "read") {
 			ch.fail(ReplyAccessRefused, "access refused to exchange binding")
+			return false
+		}
+		if !ch.topicAllowed(source, key, "read") {
 			return false
 		}
 		if err := v.UnbindExchange(destination, source, key, args); err != nil {
@@ -537,6 +562,9 @@ func (ch *channel) handleQueue(methodID uint16, r *Reader) bool {
 			ch.fail(ReplyAccessRefused, "access refused to queue binding")
 			return false
 		}
+		if !ch.topicAllowed(exchange, key, "read") {
+			return false
+		}
 		if _, err := v.QueueFor(queue, ch.conn.baseCtx); err != nil {
 			ch.fail(err.Code, err.Text)
 			return false
@@ -561,6 +589,9 @@ func (ch *channel) handleQueue(methodID uint16, r *Reader) bool {
 		}
 		if !ch.allowed(queue, "write") || !ch.allowed(exchange, "read") {
 			ch.fail(ReplyAccessRefused, "access refused to queue binding")
+			return false
+		}
+		if !ch.topicAllowed(exchange, key, "read") {
 			return false
 		}
 		if _, err := v.QueueFor(queue, ch.conn.baseCtx); err != nil {
@@ -1087,6 +1118,9 @@ func (ch *channel) routePublish(p *pendingPublish, durable *sync.WaitGroup) bool
 			name = "amq.default"
 		}
 		ch.fail(ReplyAccessRefused, "access to exchange '"+name+"' in vhost '"+ch.conn.vhostName+"' refused for user '"+ch.conn.user+"'")
+		return false
+	}
+	if !ch.topicAllowed(p.exchange, p.routingKey, "write") {
 		return false
 	}
 	if p.props.ReplyTo == broker.ReplyToQueue {

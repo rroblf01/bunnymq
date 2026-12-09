@@ -387,6 +387,9 @@ def scenario_amqp091_interop(host):
     r = c.create_receiver("/queues/" + q, credit=1)
     out = {"to10": describe(r.receive(timeout=5))}
     r.accept()
+    # The client grants new credit after receive(); detach the receiver so
+    # the next message is left for basic.get.
+    r.close()
     s = c.create_sender("/queues/" + q)
     send(s, Message(body=b"from10", id="mid10", correlation_id="cid10", subject="sub", content_type="text/plain",
                     reply_to="/queues/rt", durable=True, priority=4, application_properties={"a": "b", "n": 7, "f": 1.5, "t": True}))

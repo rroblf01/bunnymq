@@ -6,6 +6,9 @@ import "fmt"
 type Error struct {
 	Code uint16
 	Text string
+	// LimitExceeded marks a refusal by a vhost limit (max-queues), which
+	// MQTT reports as "quota exceeded".
+	LimitExceeded bool
 }
 
 func (e *Error) Error() string { return fmt.Sprintf("%s (%d)", e.Text, e.Code) }

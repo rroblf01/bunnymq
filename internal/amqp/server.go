@@ -87,24 +87,6 @@ func (s *Server) Serve(nc net.Conn, br *bufio.Reader) {
 		return
 	}
 	_ = nc.SetDeadline(time.Time{})
-	c.out = make(chan [][]byte, 128)
-	_, isTLS := nc.(*tls.Conn)
-	c.id = s.Broker.RegisterConnection(broker.ConnectionInfo{
-		Protocol:         "AMQP 0-9-1",
-		Remote:           nc.RemoteAddr().String(),
-		Local:            nc.LocalAddr().String(),
-		User:             c.user,
-		VHost:            c.vhostName,
-		State:            "running",
-		ClientProperties: c.clientProps,
-		Heartbeat:        int(c.heartbeat),
-		FrameMax:         int(c.frameMax),
-		ChannelMax:       int(c.channelMax),
-		TLS:              isTLS,
-		Close:            c.forceClose,
-		ChannelInfo:      c.channelInfo,
-		Blocked:          c.blocked.Load,
-	})
 	c.baseCtx = fmt.Sprintf("%d", c.id)
 	go c.writer()
 	go c.heartbeatLoop()
@@ -293,6 +275,9 @@ func (c *amqpConn) handshake() error {
 	if r.Err() != nil {
 		return r.Err()
 	}
+	if lerr := c.srv.Broker.CheckUserConnections(c.user); lerr != nil {
+		return &authError{code: ReplyNotAllowed, text: "NOT_ALLOWED - " + lerr.Error()}
+	}
 	v, ok := c.srv.Broker.VHost(c.vhostName)
 	if !ok {
 		return &authError{code: ReplyNotFound, text: "NOT_FOUND - virtual host " + c.vhostName + " not found"}
@@ -302,10 +287,39 @@ func (c *amqpConn) handshake() error {
 	}
 	c.vhost = v
 
+	// Register the connection, enforcing the vhost and user connection
+	// limits, before it is accepted.
+	c.out = make(chan [][]byte, 128)
+	_, isTLS := c.nc.(*tls.Conn)
+	id, lerr := c.srv.Broker.AdmitConnection(broker.ConnectionInfo{
+		Protocol:         "AMQP 0-9-1",
+		Remote:           c.nc.RemoteAddr().String(),
+		Local:            c.nc.LocalAddr().String(),
+		User:             c.user,
+		VHost:            c.vhostName,
+		State:            "running",
+		ClientProperties: c.clientProps,
+		Heartbeat:        int(c.heartbeat),
+		FrameMax:         int(c.frameMax),
+		ChannelMax:       int(c.channelMax),
+		TLS:              isTLS,
+		Close:            c.forceClose,
+		ChannelInfo:      c.channelInfo,
+		Blocked:          c.blocked.Load,
+	})
+	if lerr != nil {
+		return &authError{code: ReplyNotAllowed, text: "NOT_ALLOWED - " + lerr.Error()}
+	}
+	c.id = id
+
 	// connection.open-ok
 	w := NewWriter()
 	w.ShortStr("")
-	return c.writeDirect(EncodeFrame(FrameMethod, 0, EncodeMethod(ClassConnection, ConnectionOpenOk, w.Bytes())))
+	if err := c.writeDirect(EncodeFrame(FrameMethod, 0, EncodeMethod(ClassConnection, ConnectionOpenOk, w.Bytes()))); err != nil {
+		c.srv.Broker.UnregisterConnection(id)
+		return err
+	}
+	return nil
 }
 
 type authError struct {
@@ -629,11 +643,14 @@ func (c *amqpConn) openChannel(id uint16, r *Reader) *channel {
 		return nil
 	}
 	_ = r.ShortStr()
+	if text, ok := c.srv.Broker.AdmitChannel(c.id); !ok {
+		c.protocolError(ReplyNotAllowed, text)
+		return nil
+	}
 	ch := newChannel(c, id)
 	c.chMu.Lock()
 	c.channels[id] = ch
 	c.chMu.Unlock()
-	c.srv.Broker.UpdateConnection(c.id, func(ci *broker.ConnectionInfo) { ci.Channels++ })
 	c.srv.Broker.Stats().ChannelsOpened.Add(1)
 	w := NewWriter()
 	w.LongStr(nil)

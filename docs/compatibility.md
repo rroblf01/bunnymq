@@ -81,6 +81,19 @@ Implemented:
   like RabbitMQ: bindings need write on the destination and read on the source,
   purge needs read, publishing to the default exchange needs write on
   `amq.default`) and loopback-restricted accounts.
+- Topic permissions as in RabbitMQ: per user, vhost and topic exchange, a
+  `write` pattern checked against the routing key of every publish and a
+  `read` pattern checked against the binding key of `queue.bind`,
+  `queue.unbind` and exchange bindings, with `{username}` and `{vhost}`
+  expanded (and `{client_id}` for MQTT). Exchanges of other types and
+  exchanges without a topic permission are not restricted. They also apply to
+  MQTT (publish and subscribe on `amq.topic`) and STOMP.
+- Virtual host limits (`max-connections`, `max-queues`) and user limits
+  (`max-connections`, `max-channels`), with RabbitMQ's refusals: `NOT_ALLOWED`
+  at `connection.open` and on `channel.open` (connection error),
+  `PRECONDITION_FAILED` for a queue past the limit. Connections of every
+  protocol count; MQTT refuses with "quota exceeded" (CONNACK `0x97`, or `5`
+  for MQTT 3.1.1) and AMQP 1.0 with `amqp:resource-limit-exceeded`.
 - TLS 1.2/1.3, heartbeats and graceful shutdown.
 - Quorum queue delivery limits as in RabbitMQ 4.3: every return adds to
   `x-acquired-count` and failed returns (`basic.reject` with requeue, a closed
@@ -219,6 +232,13 @@ properties and back. MQTT-to-MQTT deliveries forward the publisher's
 properties unchanged, with the remaining message expiry interval. A message
 that is not persistent is delivered to MQTT subscribers at QoS 0.
 
+When a subscription fails, the SUBACK carries its reason code (`0x87` not
+authorized, `0x97` quota exceeded; `0x80` on MQTT 3.1.1) for it and every
+following filter, and the connection is closed, as RabbitMQ does with its
+default `mqtt.disconnect_on_unauthorized`. A refused publish also closes the
+connection. On MQTT 5, a QoS 1 publish that reaches no queue is acknowledged
+with "no matching subscribers" (`0x10`).
+
 Known limitations:
 
 - MQTT 3.1 (`MQIsdp`) is not accepted.
@@ -228,6 +248,9 @@ Known limitations:
   optional server capability advertisement is an explicit v1.0 non-goal. See
   [`v1-scope.md`](v1-scope.md).
 - Retained messages are not replicated (there is no clustering).
+- Topic permissions are enforced, but MQTT connections are not yet checked
+  against the configure/write/read permissions of the exchange and their
+  subscription queues.
 
 ## STOMP
 
@@ -268,6 +291,9 @@ defaults. Implemented endpoints:
   `consumers`
 - `users`, `users/{name}`, `users/bulk-delete`, `permissions`, `policies`,
   `global-parameters`
+- `topic-permissions` (list, get, PUT, DELETE per user or per exchange, and the
+  `vhosts/{vhost}` and `users/{name}` views), `vhost-limits` and
+  `user-limits`, with RabbitMQ's validation errors
 - `definitions` and `definitions/{vhost}` (export and import)
 - `health/checks/*` (alarms, local-alarms, virtual-hosts, port-listener,
   protocol-listener, certificate-expiration, quorum checks, is-in-service) and
@@ -275,8 +301,8 @@ defaults. Implemented endpoints:
 - `/metrics`, `/healthz`, `/readyz`
 
 List endpoints accept `page`, `page_size`, `name`, `use_regex`, `sort`,
-`sort_reverse` and `columns`, and return `message_stats` with rates. Parameters,
-operator policies, topic permissions and limits answer empty lists; endpoints
+`sort_reverse` and `columns`, and return `message_stats` with rates. Parameters
+other than `vhost-limits` and operator policies answer empty lists; endpoints
 for features BunnyMQ lacks (federation, shovels, streams) answer like a
 RabbitMQ node without the plugin.
 
@@ -286,7 +312,9 @@ definitions need `administrator`; policy changes need `policymaker`. The
 default user is created with the `administrator` tag.
 
 Definitions import accepts RabbitMQ exports, including users hashed with
-`rabbit_password_hashing_sha256`, `_sha512` or `_md5`, and their permissions.
+`rabbit_password_hashing_sha256`, `_sha512` or `_md5`, their permissions,
+topic permissions and limits, and vhost limits (`vhost-limits` parameters and
+the vhosts' `limits`).
 
 The vhost component in queue paths uses `%2F` for the default vhost, as in
 RabbitMQ.

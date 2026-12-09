@@ -113,3 +113,57 @@ func TestDefaultUserGetsAdministratorOnUpgrade(t *testing.T) {
 		t.Fatal("default user did not get the administrator tag on upgrade")
 	}
 }
+
+func TestTopicPermissionsAndLimits(t *testing.T) {
+	dir := t.TempDir()
+	s, err := New(dir, []SeedUser{{Name: "guest", Password: "guest", VHost: "/"}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s.CanTopic("guest", "/", "amq.topic", "any.key", "write", nil) {
+		t.Fatal("access refused without topic permissions")
+	}
+	if _, err := s.SetTopicPermission("guest", TopicPermission{VHost: "/", Exchange: "amq.topic",
+		Write: "^{username}\\.{client_id}\\.", Read: ""}); err != nil {
+		t.Fatal(err)
+	}
+	vars := map[string]string{"client_id": "c1"}
+	for key, want := range map[string]bool{"guest.c1.x": true, "guest.c2.x": false, "x.guest.c1": false} {
+		if got := s.CanTopic("guest", "/", "amq.topic", key, "write", vars); got != want {
+			t.Errorf("write %q = %v, want %v", key, got, want)
+		}
+	}
+	// An empty pattern only matches the empty routing key.
+	if s.CanTopic("guest", "/", "amq.topic", "a", "read", vars) || !s.CanTopic("guest", "/", "amq.topic", "", "read", vars) {
+		t.Fatal("empty read pattern")
+	}
+	// Other exchanges are not restricted.
+	if !s.CanTopic("guest", "/", "other", "a", "read", nil) {
+		t.Fatal("permission applied to another exchange")
+	}
+	if err := s.SetLimit("guest", LimitMaxChannels, 3); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetLimit("guest", LimitMaxConnections, -1); err != nil {
+		t.Fatal(err)
+	}
+
+	// Everything persists.
+	s2, err := New(dir, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, ok := s2.Limit("guest", LimitMaxChannels); !ok || n != 3 {
+		t.Fatalf("max-channels = %d, %v", n, ok)
+	}
+	if _, ok := s2.Limit("guest", LimitMaxConnections); ok {
+		t.Fatal("a negative limit must mean no limit")
+	}
+	if s2.CanTopic("guest", "/", "amq.topic", "guest.c2.x", "write", vars) {
+		t.Fatal("topic permission lost")
+	}
+	s2.DeleteVHostPermissions("/")
+	if s2.HasTopicPermissions("guest", "/") {
+		t.Fatal("topic permissions survive their vhost")
+	}
+}

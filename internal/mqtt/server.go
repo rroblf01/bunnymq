@@ -175,15 +175,9 @@ func (c *conn) connect() bool {
 	}
 	c.v = v
 	c.user = username
-	if c.clean {
-		c.deleteSession()
-	}
-	sessionPresent := false
-	if !c.clean {
-		sessionPresent = c.hasSession()
-	}
-	c.sendConnack(boolByte(sessionPresent), 0)
-	c.connID = c.srv.Broker.RegisterConnection(broker.ConnectionInfo{
+	// Like RabbitMQ, the vhost and user connection limits are checked
+	// before the session is touched, and refused with "quota exceeded".
+	id, lerr := c.srv.Broker.AdmitConnection(broker.ConnectionInfo{
 		Protocol: "MQTT " + versionString(level), Remote: c.nc.RemoteAddr().String(),
 		User: username, VHost: vhost, State: "running", Blocked: c.throttle.Blocked,
 		Local: c.nc.LocalAddr().String(), Close: func(string) { c.throttle.Kill(); _ = c.nc.Close() },
@@ -193,6 +187,23 @@ func (c *conn) connect() bool {
 			"mqtt_version": versionString(level),
 		},
 	})
+	if lerr != nil {
+		if level == 5 {
+			c.sendConnack(0, 0x97)
+		} else {
+			c.sendConnack(0, 5)
+		}
+		return false
+	}
+	c.connID = id
+	if c.clean {
+		c.deleteSession()
+	}
+	sessionPresent := false
+	if !c.clean {
+		sessionPresent = c.hasSession()
+	}
+	c.sendConnack(boolByte(sessionPresent), 0)
 	return true
 }
 
@@ -328,16 +339,29 @@ func (c *conn) handlePublish(h byte, payload []byte) {
 			return
 		}
 	}
+	if !c.topicAllowed(topic, "write") {
+		// RabbitMQ's default (mqtt.disconnect_on_unauthorized) closes the
+		// connection on a refused publish, whatever its QoS.
+		c.cleanup(false)
+		return
+	}
 	msg := newMessage(topic, body, qos, props, time.Now())
 	if retain && c.v != nil {
 		c.retain(topic, msg, qos)
 	}
+	routed := 0
 	if c.v != nil {
-		_, _ = c.v.Publish("amq.topic", amqpTopic(topic), msg)
+		routed, _ = c.v.Publish("amq.topic", amqpTopic(topic), msg)
 	}
 	switch qos {
 	case 1:
-		c.sendAck(PUBACK, packetID, 0)
+		// MQTT 5: "no matching subscribers" when no queue got the message,
+		// as RabbitMQ answers.
+		reason := byte(0)
+		if routed == 0 {
+			reason = 0x10
+		}
+		c.sendAck(PUBACK, packetID, reason)
 	case 2:
 		c.sendAck(PUBREC, packetID, 0)
 	}
@@ -431,13 +455,21 @@ func (c *conn) handleSubscribe(payload []byte) {
 		c.cleanup(false)
 		return
 	}
+	// As in RabbitMQ, once a subscription fails the following ones fail
+	// with the same reason code, retained messages are not sent and the
+	// connection is closed after the SUBACK.
 	codes := make([]byte, 0, len(subs))
+	failed := byte(0)
 	for _, s := range subs {
-		if c.subscribe(s.filter, s.qos) {
-			codes = append(codes, s.qos)
-			c.sendRetained(s.filter, s.qos)
+		if failed != 0 {
+			codes = append(codes, failed)
+			continue
+		}
+		if code := c.subscribe(s.filter, s.qos); code < 0x80 {
+			codes = append(codes, code)
 		} else {
-			codes = append(codes, 0x80)
+			failed = code
+			codes = append(codes, code)
 		}
 	}
 	w := &writer{}
@@ -447,27 +479,62 @@ func (c *conn) handleSubscribe(payload []byte) {
 	}
 	w.raw(codes)
 	_ = c.writePacket(SUBACK<<4, w.b)
+	if failed != 0 {
+		c.cleanup(false)
+		return
+	}
+	for _, s := range subs {
+		c.sendRetained(s.filter, s.qos)
+	}
 }
 
-func (c *conn) subscribe(filter string, qos byte) bool {
+// topicAllowed checks the user's topic permission on amq.topic for an MQTT
+// topic or topic filter, translated to its routing key as RabbitMQ does;
+// {client_id} is available besides {username} and {vhost}.
+func (c *conn) topicAllowed(topic, action string) bool {
+	if c.v == nil {
+		return true
+	}
+	a := c.srv.Broker.Auth()
+	if !a.HasTopicPermissions(c.user, c.v.Name) {
+		return true
+	}
+	return a.CanTopic(c.user, c.v.Name, "amq.topic", amqpTopic(topic), action, map[string]string{"client_id": c.clientID})
+}
+
+// subscribeFailure is the SUBACK reason code of a failed subscription.
+func (c *conn) subscribeFailure(code byte) byte {
+	if c.level >= 5 {
+		return code
+	}
+	return 0x80
+}
+
+// subscribe creates a subscription and returns its SUBACK reason code: the
+// granted QoS, or a failure (0x80 and above).
+func (c *conn) subscribe(filter string, qos byte) byte {
 	shared := false
 	group := ""
 	topicFilter := filter
 	if strings.HasPrefix(filter, "$share/") {
 		parts := strings.SplitN(strings.TrimPrefix(filter, "$share/"), "/", 2)
 		if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-			return false
+			return c.subscribeFailure(0x80)
 		}
 		shared = true
 		group = parts[0]
 		topicFilter = parts[1]
 	}
+	if !c.topicAllowed(topicFilter, "read") {
+		return c.subscribeFailure(0x87)
+	}
 	var q *broker.Queue
 	if shared {
 		name := "mqtt-shared-" + sanitize(group) + "-" + sanitize(topicFilter)
-		q, _ = c.v.DeclareQueue(name, false, false, false, false, nil, "")
+		var err *broker.Error
+		q, err = c.v.DeclareQueue(name, false, false, false, false, nil, "")
 		if q == nil {
-			return false
+			return c.declareFailure(err)
 		}
 	} else {
 		var ok bool
@@ -477,26 +544,27 @@ func (c *conn) subscribe(filter string, qos byte) bool {
 			durable := !c.clean && c.sessionExpiry > 0
 			q, ok = c.v.Queue(name)
 			if !ok {
-				q, _ = c.v.DeclareQueue(name, false, durable, false, false, nil, "")
-			}
-			if q == nil {
-				return false
+				var err *broker.Error
+				q, err = c.v.DeclareQueue(name, false, durable, false, false, nil, "")
+				if q == nil {
+					return c.declareFailure(err)
+				}
 			}
 			c.queues[qos] = q
 		}
 	}
 	if err := c.v.BindQueue(q.Name, "amq.topic", amqpTopic(topicFilter), nil); err != nil {
-		return false
+		return c.subscribeFailure(0x80)
 	}
 	tag := "mqtt-" + sanitize(c.clientID) + "-" + sanitize(topicFilter) + "-qos" + string('0'+qos)
 	if _, ok := c.consumers[tag]; ok {
-		return true
+		return qos
 	}
 	consumer := &broker.Consumer{
 		Tag: tag, Queue: q, NoAck: false, Prefetch: c.srv.MaxInflight, Sink: c,
 	}
 	if err := q.AddConsumer(consumer); err != nil {
-		return false
+		return c.subscribeFailure(0x80)
 	}
 	c.consumers[tag] = consumer
 	c.filters[tag] = topicFilter
@@ -506,7 +574,16 @@ func (c *conn) subscribe(filter string, qos byte) bool {
 	})
 	consumer.Ready.Store(true)
 	q.Notify()
-	return true
+	return qos
+}
+
+// declareFailure is the SUBACK reason code of a subscription whose queue
+// cannot be declared: "quota exceeded" for the vhost queue limit.
+func (c *conn) declareFailure(err *broker.Error) byte {
+	if err != nil && err.LimitExceeded {
+		return c.subscribeFailure(0x97)
+	}
+	return c.subscribeFailure(0x80)
 }
 
 func (c *conn) handleUnsubscribe(payload []byte) {

@@ -30,6 +30,9 @@ run() {
 		docker compose exec -T broker rabbitmqctl -q list_bindings -p orders source_name destination_name routing_key | sort
 		docker compose exec -T broker rabbitmqctl -q list_users | sort
 		docker compose exec -T broker rabbitmqctl -q list_permissions -p orders | sort
+		docker compose exec -T broker rabbitmqctl -q list_topic_permissions -p orders
+		docker compose exec -T broker rabbitmqctl -q list_vhost_limits -p orders
+		docker compose exec -T broker rabbitmqctl -q list_user_limits --user app
 		docker compose exec -T broker rabbitmq-diagnostics -q check_port_connectivity >/dev/null && echo "port connectivity ok"
 		docker compose exec -T broker rabbitmq-diagnostics -q check_virtual_hosts
 		docker compose exec -T broker rabbitmqctl -q authenticate_user app app-secret

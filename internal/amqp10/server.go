@@ -352,7 +352,7 @@ func (c *conn) handleOpen(f *frame) bool {
 		return false
 	}
 	c.v, c.vhost = v, vhost
-	c.connID = c.srv.Broker.RegisterConnection(broker.ConnectionInfo{
+	id, lerr := c.srv.Broker.AdmitConnection(broker.ConnectionInfo{
 		Protocol: "AMQP 1.0", Remote: c.nc.RemoteAddr().String(),
 		User: c.user, VHost: vhost, State: "running", Blocked: c.throttle.Blocked,
 		Local: c.nc.LocalAddr().String(), Close: func(reason string) {
@@ -361,6 +361,16 @@ func (c *conn) handleOpen(f *frame) bool {
 		},
 		Details: map[string]any{"container_id": container},
 	})
+	if lerr != nil {
+		// RabbitMQ words the vhost limit slightly differently on AMQP 1.0.
+		text := lerr.Error()
+		if !lerr.User {
+			text = fmt.Sprintf("access to vhost '%s' refused for user '%s': vhost connection limit (%d) is reached", vhost, c.user, lerr.Limit)
+		}
+		c.closeWith(newError("amqp:resource-limit-exceeded", "%s", text))
+		return false
+	}
+	c.connID = id
 	if peerIdle > 0 {
 		go c.heartbeat(time.Duration(peerIdle) * time.Millisecond / 2)
 	}

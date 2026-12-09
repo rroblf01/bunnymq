@@ -4,13 +4,20 @@
       "name": "app",
       "password_hash": "kI1rKsxWKb8lrIbREIIdRA0zSpqZKqZpNi5pn8OvRe9KR3X1",
       "hashing_algorithm": "rabbit_password_hashing_sha256",
-      "tags": ["administrator"]
+      "tags": ["administrator"],
+      "limits": {"max-connections": 50}
     }
   ],
   "vhosts": [{"name": "/"}, {"name": "orders"}],
   "permissions": [
     {"user": "app", "vhost": "/", "configure": ".*", "write": ".*", "read": ".*"},
     {"user": "app", "vhost": "orders", "configure": ".*", "write": ".*", "read": ".*"}
+  ],
+  "topic_permissions": [
+    {"user": "app", "vhost": "orders", "exchange": "amq.topic", "write": "^orders\\.", "read": ".*"}
+  ],
+  "parameters": [
+    {"vhost": "orders", "component": "vhost-limits", "name": "limits", "value": {"max-queues": 100}}
   ],
   "policies": [
     {

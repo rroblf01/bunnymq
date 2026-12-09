@@ -93,7 +93,7 @@ func (s *Server) routes(rt *router) {
 	rt.handle(put, "vhosts/{vhost}", admin, s.handleVHostPut)
 	rt.handle(del, "vhosts/{vhost}", admin, s.handleVHostDelete)
 	rt.handle(get, "vhosts/{vhost}/permissions", admin, s.handleVHostPermissions)
-	rt.handle(get, "vhosts/{vhost}/topic-permissions", admin, emptyList)
+	rt.handle(get, "vhosts/{vhost}/topic-permissions", admin, s.handleVHostTopicPermissions)
 	rt.handle(get, "vhosts/{vhost}/connections", mgmt, s.handleConnections)
 	rt.handle(get, "vhosts/{vhost}/channels", mgmt, s.handleVHostChannels)
 	rt.handle(post, "vhosts/{vhost}/start/{node}", admin, s.handleHealthOK)
@@ -135,14 +135,16 @@ func (s *Server) routes(rt *router) {
 	rt.handle(put, "users/{name}", admin, s.handleUserPut)
 	rt.handle(del, "users/{name}", admin, s.handleUserDelete)
 	rt.handle(get, "users/{name}/permissions", admin, s.handleUserPermissions)
-	rt.handle(get, "users/{name}/topic-permissions", admin, emptyList)
+	rt.handle(get, "users/{name}/topic-permissions", admin, s.handleUserTopicPermissions)
 	rt.handle(get, "permissions", admin, s.handlePermissions)
 	rt.handle(get, "permissions/{vhost}/{user}", admin, s.handlePermissionGet)
 	rt.handle(put, "permissions/{vhost}/{user}", admin, s.handlePermissionPut)
 	rt.handle(del, "permissions/{vhost}/{user}", admin, s.handlePermissionDelete)
-	rt.handle(get, "topic-permissions", admin, emptyList)
-	rt.handle(get, "topic-permissions/{vhost}/{user}", admin, notFoundHandler)
-	rt.handle(put, "topic-permissions/{vhost}/{user}", admin, unsupported("topic permissions"))
+	rt.handle(get, "topic-permissions", admin, s.handleTopicPermissions)
+	rt.handle(get, "topic-permissions/{vhost}/{user}", admin, s.handleTopicPermissionGet)
+	rt.handle(put, "topic-permissions/{vhost}/{user}", admin, s.handleTopicPermissionPut)
+	rt.handle(del, "topic-permissions/{vhost}/{user}", admin, s.handleTopicPermissionDelete)
+	rt.handle(del, "topic-permissions/{vhost}/{user}/{exchange}", admin, s.handleTopicPermissionDelete)
 
 	rt.handle(get, "policies", mgmt, s.handlePolicies)
 	rt.handle(get, "policies/{vhost}", mgmt, s.handlePolicies)
@@ -161,12 +163,14 @@ func (s *Server) routes(rt *router) {
 	rt.handle(get, "global-parameters", admin, s.handleGlobalParameters)
 	rt.handle(get, "global-parameters/{name}", admin, s.handleGlobalParameterGet)
 	rt.handle(put, "global-parameters/{name}", admin, s.handleGlobalParameterPut)
-	rt.handle(get, "vhost-limits", mgmt, emptyList)
-	rt.handle(get, "vhost-limits/{vhost}", mgmt, emptyList)
-	rt.handle(put, "vhost-limits/{vhost}/{name}", admin, unsupported("virtual host limits"))
-	rt.handle(get, "user-limits", admin, emptyList)
-	rt.handle(get, "user-limits/{user}", admin, emptyList)
-	rt.handle(put, "user-limits/{user}/{name}", admin, unsupported("user limits"))
+	rt.handle(get, "vhost-limits", mgmt, s.handleVHostLimits)
+	rt.handle(get, "vhost-limits/{vhost}", mgmt, s.handleVHostLimits)
+	rt.handle(put, "vhost-limits/{vhost}/{name}", admin, s.handleVHostLimitPut)
+	rt.handle(del, "vhost-limits/{vhost}/{name}", admin, s.handleVHostLimitDelete)
+	rt.handle(get, "user-limits", admin, s.handleUserLimits)
+	rt.handle(get, "user-limits/{user}", admin, s.handleUserLimits)
+	rt.handle(put, "user-limits/{user}/{name}", admin, s.handleUserLimitPut)
+	rt.handle(del, "user-limits/{user}/{name}", admin, s.handleUserLimitDelete)
 
 	rt.handle(get, "aliveness-test/{vhost}", mgmt, s.handleAliveness)
 	rt.handle(get, "healthchecks/node", mgmt, s.handleHealthOK)
@@ -637,7 +641,7 @@ func userJSON(u auth.User) map[string]any {
 	if tags == nil {
 		tags = []string{}
 	}
-	out := map[string]any{"name": u.Name, "tags": tags, "password_hash": hash, "limits": map[string]any{}}
+	out := map[string]any{"name": u.Name, "tags": tags, "password_hash": hash, "limits": limitsJSON(u.Limits)}
 	if algorithm != "" {
 		out["hashing_algorithm"] = algorithm
 	}

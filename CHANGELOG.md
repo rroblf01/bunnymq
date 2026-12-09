@@ -5,11 +5,15 @@
 Correctness and drop-in release. Every change below was checked against
 RabbitMQ 4.3.8: AMQP 0-9-1 behaviour with the differential suite (27
 scenarios), AMQP 1.0 with RabbitMQ's own AMQP 1.0 client (18 scenarios), MQTT
-with paho-mqtt and pika (8 scenarios), the management API with the HTTP
-differential (92 requests), and the image itself with the drop-in test.
+with paho-mqtt and pika (8 scenarios), limits and topic permissions (11
+scenarios), the management API with the HTTP differential (92 requests), and
+the image itself with the drop-in test.
 
 ### Fixed
 
+- AMQP 1.0: a queue deleted while a receiving link attaches no longer leaves
+  the link in the management registry (a data race between the attach and
+  the queue's cancellation).
 - 64-bit integers in AMQP 0-9-1 field tables are sent as the signed long `l`,
   as RabbitMQ does, and `l` is read as signed. BunnyMQ sent `L`, which clients
   such as the Java one reject, for headers such as `x-death` counts.
@@ -196,6 +200,23 @@ differential (92 requests), and the image itself with the drop-in test.
 
 ### Added
 
+- Topic permissions as in RabbitMQ: the `write` pattern is checked against
+  the routing key of publishes and the `read` pattern against binding keys on
+  topic exchanges, with `{username}`, `{vhost}` and (MQTT) `{client_id}`
+  variables, over AMQP 0-9-1, MQTT and STOMP. Managed with
+  `/api/topic-permissions`, `rabbitmqctl set_topic_permissions`,
+  `clear_topic_permissions`, `list_topic_permissions` and
+  `list_user_topic_permissions`, and kept in definitions.
+- Virtual host limits (`max-connections`, `max-queues`) and user limits
+  (`max-connections`, `max-channels`), refused with RabbitMQ's errors on
+  every protocol. Managed with `/api/vhost-limits`, `/api/user-limits`,
+  `rabbitmqctl set_vhost_limits`, `clear_vhost_limits`, `list_vhost_limits`,
+  `set_user_limits`, `clear_user_limits` and `list_user_limits`, and kept in
+  definitions (`vhost-limits` parameters and user `limits`).
+- MQTT 5 subscriptions refused by topic permissions or the queue limit get the
+  `0x87`/`0x97` SUBACK reason codes and close the connection, as in RabbitMQ;
+  QoS 1 publishes that reach no queue are acknowledged with "no matching
+  subscribers" (`0x10`).
 - Native AMQP 1.0 following RabbitMQ 4.3.8, so RabbitMQ's AMQP 1.0 client
   libraries work unchanged:
   - The `/management` node (HTTP over AMQP link pair): declare, get, purge
@@ -312,9 +333,9 @@ differential (92 requests), and the image itself with the drop-in test.
     `/api/users/{name}/permissions`, `/api/policies/{vhost}[/{name}]`,
     `/api/feature-flags`, `/api/global-parameters`, `/api/extensions` and
     `/api/auth`.
-  - Read-only empty answers for `/api/parameters`, `/api/operator-policies`,
-    `/api/topic-permissions`, `/api/vhost-limits` and `/api/user-limits`;
-    writes to them return 400 because BunnyMQ does not implement them.
+  - Read-only empty answers for `/api/parameters` and
+    `/api/operator-policies`; writes to them return 400 because BunnyMQ does
+    not implement them.
 - List endpoints support `page`, `page_size`, `name`, `use_regex`, `sort`,
   `sort_reverse` and `columns`, and show management users only the vhosts
   they can access (and only their own connections).

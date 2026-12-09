@@ -18,23 +18,41 @@ import (
 // Definitions is RabbitMQ's definitions document, as exported by
 // GET /api/definitions and `rabbitmqctl export_definitions`.
 type Definitions struct {
-	RabbitVersion    string            `json:"rabbit_version,omitempty"`
-	RabbitMQVersion  string            `json:"rabbitmq_version,omitempty"`
-	ProductName      string            `json:"product_name,omitempty"`
-	ProductVersion   string            `json:"product_version,omitempty"`
-	Format           string            `json:"rabbitmq_definition_format,omitempty"`
-	ClusterName      string            `json:"original_cluster_name,omitempty"`
-	Explanation      string            `json:"explanation,omitempty"`
-	Users            []DefUser         `json:"users"`
-	VHosts           []DefVHost        `json:"vhosts"`
-	Permissions      []DefPermission   `json:"permissions"`
-	TopicPermissions []json.RawMessage `json:"topic_permissions"`
-	Parameters       []json.RawMessage `json:"parameters"`
-	GlobalParameters []DefGlobalParam  `json:"global_parameters"`
-	Policies         []DefPolicy       `json:"policies"`
-	Queues           []DefQueue        `json:"queues"`
-	Exchanges        []DefExchange     `json:"exchanges"`
-	Bindings         []DefBinding      `json:"bindings"`
+	RabbitVersion    string               `json:"rabbit_version,omitempty"`
+	RabbitMQVersion  string               `json:"rabbitmq_version,omitempty"`
+	ProductName      string               `json:"product_name,omitempty"`
+	ProductVersion   string               `json:"product_version,omitempty"`
+	Format           string               `json:"rabbitmq_definition_format,omitempty"`
+	ClusterName      string               `json:"original_cluster_name,omitempty"`
+	Explanation      string               `json:"explanation,omitempty"`
+	Users            []DefUser            `json:"users"`
+	VHosts           []DefVHost           `json:"vhosts"`
+	Permissions      []DefPermission      `json:"permissions"`
+	TopicPermissions []DefTopicPermission `json:"topic_permissions"`
+	Parameters       []json.RawMessage    `json:"parameters"`
+	GlobalParameters []DefGlobalParam     `json:"global_parameters"`
+	Policies         []DefPolicy          `json:"policies"`
+	Queues           []DefQueue           `json:"queues"`
+	Exchanges        []DefExchange        `json:"exchanges"`
+	Bindings         []DefBinding         `json:"bindings"`
+}
+
+// DefTopicPermission is a topic permission entry.
+type DefTopicPermission struct {
+	User     string `json:"user"`
+	VHost    string `json:"vhost"`
+	Exchange string `json:"exchange"`
+	Write    string `json:"write"`
+	Read     string `json:"read"`
+}
+
+// DefParameter is a runtime parameter entry; BunnyMQ supports the
+// vhost-limits component.
+type DefParameter struct {
+	VHost     string          `json:"vhost"`
+	Component string          `json:"component"`
+	Name      string          `json:"name"`
+	Value     json.RawMessage `json:"value"`
 }
 
 // DefUser is a user entry.
@@ -43,7 +61,7 @@ type DefUser struct {
 	PasswordHash     string         `json:"password_hash"`
 	HashingAlgorithm string         `json:"hashing_algorithm,omitempty"`
 	Tags             tagList        `json:"tags"`
-	Limits           map[string]any `json:"limits,omitempty"`
+	Limits           map[string]any `json:"limits"`
 }
 
 // DefVHost is a virtual host entry.
@@ -53,6 +71,9 @@ type DefVHost struct {
 	Tags             tagList        `json:"tags,omitempty"`
 	DefaultQueueType string         `json:"default_queue_type,omitempty"`
 	Metadata         map[string]any `json:"metadata,omitempty"`
+	// Limits is an object of vhost limits (a list of objects is accepted
+	// on import).
+	Limits json.RawMessage `json:"limits,omitempty"`
 }
 
 // DefPermission is a permission entry.
@@ -118,7 +139,7 @@ func ExportDefinitions(b *broker.Broker, version, vhost string) Definitions {
 		RabbitVersion: version, RabbitMQVersion: version,
 		ProductName: "BunnyMQ", ProductVersion: version,
 		Users: []DefUser{}, VHosts: []DefVHost{}, Permissions: []DefPermission{},
-		TopicPermissions: []json.RawMessage{}, Parameters: []json.RawMessage{},
+		TopicPermissions: []DefTopicPermission{}, Parameters: []json.RawMessage{},
 		GlobalParameters: []DefGlobalParam{{Name: "cluster_name", Value: b.ClusterName()}},
 		Policies:         []DefPolicy{}, Queues: []DefQueue{}, Exchanges: []DefExchange{}, Bindings: []DefBinding{},
 	}
@@ -133,10 +154,16 @@ func ExportDefinitions(b *broker.Broker, version, vhost string) Definitions {
 			continue
 		}
 		m := v.Metadata()
+		limits, _ := json.Marshal(limitsJSON(v.Limits()))
 		d.VHosts = append(d.VHosts, DefVHost{
 			Name: v.Name, Description: m.Description, Tags: m.Tags, DefaultQueueType: m.DefaultQueueType,
 			Metadata: map[string]any{"description": m.Description, "tags": nonNilStrings(m.Tags)},
+			Limits:   limits,
 		})
+		if l := v.Limits(); len(l) > 0 {
+			param, _ := json.Marshal(DefParameter{VHost: v.Name, Component: "vhost-limits", Name: "limits", Value: limits})
+			d.Parameters = append(d.Parameters, param)
+		}
 		for _, p := range v.Policies() {
 			d.Policies = append(d.Policies, DefPolicy{VHost: v.Name, Name: p.Name, Pattern: p.Pattern,
 				ApplyTo: p.ApplyTo, Definition: nonNilTable(p.Definition), Priority: p.Priority})
@@ -174,7 +201,14 @@ func ExportDefinitions(b *broker.Broker, version, vhost string) Definitions {
 		if vhost == "" {
 			algorithm, hash := splitHash(u.Password)
 			d.Users = append(d.Users, DefUser{Name: u.Name, PasswordHash: hash, HashingAlgorithm: algorithm,
-				Tags: nonNilStrings(u.Tags), Limits: map[string]any{}})
+				Tags: nonNilStrings(u.Tags), Limits: limitsJSON(u.Limits)})
+		}
+		for _, p := range u.TopicPermissions {
+			if vhost != "" && p.VHost != vhost {
+				continue
+			}
+			d.TopicPermissions = append(d.TopicPermissions, DefTopicPermission{User: u.Name, VHost: p.VHost,
+				Exchange: p.Exchange, Write: p.Write, Read: p.Read})
 		}
 		for _, p := range u.Permissions {
 			if vhost != "" && p.VHost != vhost {
@@ -227,11 +261,18 @@ func ImportDefinitions(b *broker.Broker, data []byte, vhost string) ([]string, e
 		return nil, fmt.Errorf("invalid definitions: %w", err)
 	}
 	var warnings []string
-	if len(d.Parameters) > 0 {
-		warnings = append(warnings, fmt.Sprintf("%d runtime parameters (shovel, federation, ...) are not supported and were skipped", len(d.Parameters)))
+	var params []DefParameter
+	skipped := 0
+	for _, raw := range d.Parameters {
+		var p DefParameter
+		if json.Unmarshal(raw, &p) == nil && p.Component == "vhost-limits" {
+			params = append(params, p)
+		} else {
+			skipped++
+		}
 	}
-	if len(d.TopicPermissions) > 0 {
-		warnings = append(warnings, fmt.Sprintf("%d topic permissions are not supported and were skipped", len(d.TopicPermissions)))
+	if skipped > 0 {
+		warnings = append(warnings, fmt.Sprintf("%d runtime parameters (shovel, federation, ...) are not supported and were skipped", skipped))
 	}
 	vh := func(name string) string {
 		if name == "" {
@@ -271,11 +312,27 @@ func ImportDefinitions(b *broker.Broker, data []byte, vhost string) ([]string, e
 			desc = s
 		}
 		v.SetMetadata(broker.VHostMetadata{Description: desc, Tags: tags, DefaultQueueType: dv.DefaultQueueType})
+		if l, ok := decodeLimits(dv.Limits); ok {
+			v.SetLimits(l)
+		}
+	}
+	// A vhost-limits parameter replaces the vhost's limits, as in RabbitMQ.
+	for _, p := range params {
+		v, err := ensureVHost(vh(p.VHost))
+		if err != nil {
+			return warnings, err
+		}
+		if l, ok := decodeLimits(p.Value); ok {
+			v.SetLimits(l)
+		}
 	}
 	for _, du := range d.Users {
 		du := du
 		err := b.Auth().Update(du.Name, func(u *auth.User) error {
 			u.Tags = du.Tags
+			if limits, ok := numberMap(du.Limits); ok {
+				u.Limits = limits
+			}
 			return auth.SetPasswordHash(u, du.HashingAlgorithm, du.PasswordHash)
 		})
 		if err != nil {
@@ -289,6 +346,15 @@ func ImportDefinitions(b *broker.Broker, data []byte, vhost string) ([]string, e
 		if err := b.Auth().SetPermission(p.User, auth.Permission{VHost: vh(p.VHost),
 			Configure: p.Configure, Write: p.Write, Read: p.Read}); err != nil {
 			return warnings, fmt.Errorf("permission %s@%s: %w", p.User, vh(p.VHost), err)
+		}
+	}
+	for _, p := range d.TopicPermissions {
+		if _, err := ensureVHost(vh(p.VHost)); err != nil {
+			return warnings, err
+		}
+		if _, err := b.Auth().SetTopicPermission(p.User, auth.TopicPermission{VHost: vh(p.VHost),
+			Exchange: p.Exchange, Write: p.Write, Read: p.Read}); err != nil {
+			return warnings, fmt.Errorf("topic permission %s@%s: %w", p.User, vh(p.VHost), err)
 		}
 	}
 	for _, p := range d.Policies {
@@ -464,4 +530,59 @@ func DefinitionsHaveUsers(path string) bool {
 		}
 	}
 	return false
+}
+
+// decodeLimits reads vhost limits given as an object or a list of objects.
+func decodeLimits(raw json.RawMessage) (map[string]int64, bool) {
+	if len(raw) == 0 {
+		return nil, false
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var v any
+	if dec.Decode(&v) != nil {
+		return nil, false
+	}
+	switch x := v.(type) {
+	case map[string]any:
+		return numberMap(x)
+	case []any:
+		out := map[string]int64{}
+		for _, item := range x {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			l, _ := numberMap(m)
+			for k, n := range l {
+				out[k] = n
+			}
+		}
+		return out, len(out) > 0
+	}
+	return nil, false
+}
+
+// numberMap keeps the integer values of a JSON object.
+func numberMap(m map[string]any) (map[string]int64, bool) {
+	if m == nil {
+		return nil, false
+	}
+	out := make(map[string]int64, len(m))
+	for k, v := range m {
+		switch n := v.(type) {
+		case json.Number:
+			if i, err := n.Int64(); err == nil {
+				out[k] = i
+			} else if f, err := n.Float64(); err == nil {
+				out[k] = int64(f)
+			}
+		case float64:
+			out[k] = int64(n)
+		}
+	}
+	if len(out) == 0 {
+		return nil, true
+	}
+	return out, true
 }
