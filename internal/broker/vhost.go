@@ -460,6 +460,8 @@ type PublishResult struct {
 	// Rejected is the number of queues that refused the message because of
 	// a reject-publish overflow policy. Publisher confirms must nack it.
 	Rejected int
+	// RejectedQueue names the first queue that refused the message.
+	RejectedQueue string
 }
 
 // Publish routes a message and returns the number of queues it was routed to.
@@ -582,6 +584,9 @@ func (v *VHost) publish(exchangeName, routingKey string, msg *model.Message, d *
 			return res, err
 		}
 		if !ok {
+			if res.Rejected == 0 {
+				res.RejectedQueue = q.Name
+			}
 			res.Rejected++
 		}
 	}

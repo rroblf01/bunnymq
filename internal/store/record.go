@@ -60,7 +60,12 @@ func appendRecordFlags(buf []byte, e model.Entry, flags byte) ([]byte, error) {
 	buf = appendStr(buf, e.Message.Exchange)
 	buf = appendStr(buf, e.Message.RoutingKey)
 	buf = appendProperties(buf, &e.Message.Properties)
-	buf = appendBytes(buf, e.Message.Body)
+	if a := e.Message.AMQP10; a != nil && a.BodyInBare {
+		buf = appendBytes(buf, nil) // the body is stored once, in the AMQP 1.0 message
+	} else {
+		buf = appendBytes(buf, e.Message.Body)
+	}
+	buf = appendExtension(buf, e.Message)
 	payloadLen := len(buf) - p
 	if payloadLen > maxRecordLen {
 		return buf[:start], errors.New("store: message too large")
@@ -89,6 +94,7 @@ func decodeMessage(payload []byte) (model.Entry, bool) {
 	msg := &model.Message{Exchange: d.str(), RoutingKey: d.str()}
 	msg.Properties = d.properties()
 	msg.Body = d.bytes()
+	d.extension(msg)
 	if d.err != nil {
 		return model.Entry{}, false
 	}
@@ -141,4 +147,94 @@ func unixTime(n int64) time.Time {
 		return time.Time{}
 	}
 	return time.Unix(0, n)
+}
+
+// The message may be followed by an extension, absent from records written
+// by earlier releases:
+//
+//	'X' flags uint8
+//	  bit 0: uvarint delivery count
+//	  bit 1: the AMQP 1.0 message: uint8 header flags (bit 0 header present,
+//	         bit 1 durable), varint priority, varint ttl, bytes annotations,
+//	         bytes bare message, and when header flags bit 2 is set the body
+//	         offset in the bare message (the stored body is then empty and
+//	         its length is the rest of the varint pair)
+const (
+	extDeliveryCount = 1
+	extAMQP10        = 2
+)
+
+func appendExtension(b []byte, m *model.Message) []byte {
+	var flags byte
+	if m.DeliveryCount != 0 {
+		flags |= extDeliveryCount
+	}
+	if m.AMQP10 != nil {
+		flags |= extAMQP10
+	}
+	if flags == 0 {
+		return b
+	}
+	b = append(b, 'X', flags)
+	if flags&extDeliveryCount != 0 {
+		b = binary.AppendUvarint(b, uint64(m.DeliveryCount))
+	}
+	if a := m.AMQP10; a != nil {
+		var hf byte
+		if a.HasHeader {
+			hf |= 1
+		}
+		if a.Durable {
+			hf |= 2
+		}
+		if a.BodyInBare {
+			hf |= 4
+		}
+		b = append(b, hf)
+		b = binary.AppendVarint(b, int64(a.Priority))
+		b = binary.AppendVarint(b, a.TTL)
+		b = appendBytes(b, a.Annotations)
+		b = appendBytes(b, a.Bare)
+		if a.BodyInBare {
+			b = binary.AppendUvarint(b, uint64(a.BodyOffset))
+			b = binary.AppendUvarint(b, uint64(len(m.Body)))
+		}
+	}
+	return b
+}
+
+func (d *decoder) extension(m *model.Message) {
+	if d.err != nil || len(d.b) == 0 {
+		return
+	}
+	if d.u8() != 'X' {
+		d.fail()
+		return
+	}
+	flags := d.u8()
+	if flags&extDeliveryCount != 0 {
+		m.DeliveryCount = uint32(d.uvarint())
+	}
+	if flags&extAMQP10 == 0 {
+		return
+	}
+	hf := d.u8()
+	a := &model.AMQP10{
+		HasHeader: hf&1 != 0, Durable: hf&2 != 0, BodyInBare: hf&4 != 0,
+		Priority: int16(d.varint()), TTL: d.varint(),
+	}
+	if ann := d.bytes(); len(ann) > 0 {
+		a.Annotations = ann
+	}
+	a.Bare = d.bytes()
+	if a.BodyInBare {
+		off, n := d.uvarint(), d.uvarint()
+		if d.err != nil || off+n > uint64(len(a.Bare)) {
+			d.fail()
+			return
+		}
+		a.BodyOffset = int(off)
+		m.Body = a.Bare[off : off+n : off+n]
+	}
+	m.AMQP10 = a
 }

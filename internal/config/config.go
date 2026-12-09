@@ -86,6 +86,15 @@ type Config struct {
 	ConsumerTimeout         int64  `json:"consumer_timeout"`
 	ConsumerTimeoutResponse string `json:"consumer_timeout_response"`
 
+	// PermitAMQPAddressV1 is deprecated_features.permit.amqp_address_v1:
+	// AMQP 1.0 clients may use the RabbitMQ 3 address formats.
+	PermitAMQPAddressV1 bool `json:"permit_amqp_address_v1"`
+	// AnonymousLoginUser and AnonymousLoginPass are the credentials of SASL
+	// ANONYMOUS logins (anonymous_login_user, anonymous_login_pass); an empty
+	// user disables them.
+	AnonymousLoginUser string `json:"anonymous_login_user"`
+	AnonymousLoginPass string `json:"anonymous_login_pass"`
+
 	// EnabledPlugins is the effective plugin list (rabbitmq_* names).
 	EnabledPlugins []string `json:"-"`
 	// Warnings collects configuration that was accepted but ignored.
@@ -148,6 +157,9 @@ func Default() *Config {
 
 		ConsumerTimeout:         1_800_000,
 		ConsumerTimeoutResponse: "notify_consumer",
+
+		AnonymousLoginUser: "guest",
+		AnonymousLoginPass: "guest",
 	}
 }
 

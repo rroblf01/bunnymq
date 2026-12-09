@@ -333,6 +333,19 @@ func applyRabbitKey(cfg *Config, key, value string, seen map[string]bool) error 
 			return fmt.Errorf("invalid consumer_timeout_response %q", value)
 		}
 		cfg.ConsumerTimeoutResponse = value
+	case key == "deprecated_features.permit.amqp_address_v1":
+		b, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("invalid %s %q", key, value)
+		}
+		cfg.PermitAMQPAddressV1 = b
+	case key == "anonymous_login_user":
+		cfg.AnonymousLoginUser = value
+		if value == "none" {
+			cfg.AnonymousLoginUser = ""
+		}
+	case key == "anonymous_login_pass":
+		cfg.AnonymousLoginPass = value
 	case strings.HasPrefix(key, "deprecated_features."), strings.HasPrefix(key, "cluster_formation."),
 		strings.HasPrefix(key, "cluster_partition_handling"), strings.HasPrefix(key, "collect_statistics"):
 		// Cluster and deprecation settings have no single-node meaning.

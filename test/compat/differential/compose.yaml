@@ -119,3 +119,16 @@ services:
     environment:
       BROKER_A: bunnymq
       BROKER_B: rabbitmq-delayed
+
+  amqp10-diff:
+    build:
+      context: .
+      dockerfile: amqp10.Dockerfile
+    depends_on:
+      bunnymq:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    environment:
+      BROKER_A: bunnymq
+      BROKER_B: rabbitmq

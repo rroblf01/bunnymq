@@ -225,7 +225,11 @@ func runServe(cfgPath string) {
 			Version: version, NodeName: cfg.NodeName, ClusterName: b.ClusterName(),
 		},
 	}
-	amqp10Srv := &amqp10.Server{Broker: b, VHost: cfg.DefaultVHost, Version: version, Log: logger, MaxFrame: cfg.FrameMax}
+	amqp10Srv := &amqp10.Server{
+		Broker: b, VHost: cfg.DefaultVHost, Version: version, Log: logger, MaxFrame: cfg.FrameMax,
+		PermitV1Addresses: cfg.PermitAMQPAddressV1,
+		AnonymousUser:     cfg.AnonymousLoginUser, AnonymousPass: cfg.AnonymousLoginPass,
+	}
 	mqttSrv := &mqtt.Server{Broker: b, VHost: vhostOr(cfg.MQTTVHost, cfg.DefaultVHost), Version: version, Log: logger}
 	stompSrv := &stomp.Server{Broker: b, VHost: vhostOr(cfg.STOMPVHost, cfg.DefaultVHost), Version: version, Log: logger}
 

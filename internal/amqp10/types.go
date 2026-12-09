@@ -5,20 +5,51 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sort"
 	"time"
 
 	"github.com/rroblf01/bunnymq/internal/model"
 )
 
-// described is an AMQP 1.0 described type.
+// symbol is an AMQP 1.0 symbol.
 type symbol string
 
+// str is an AMQP 1.0 utf8 string; plain Go strings encode the same way.
 type str string
 
+// described is an AMQP 1.0 described type.
 type described struct {
 	Desc  any
 	Value any
 }
+
+// uuid is an AMQP 1.0 uuid.
+type uuid [16]byte
+
+// timestamp is an AMQP 1.0 timestamp in milliseconds since the epoch.
+type timestamp int64
+
+// char is an AMQP 1.0 char.
+type char rune
+
+// entry is a key and value of an ordered map.
+type entry struct {
+	Key   any // symbol, string or another AMQP value
+	Value any
+}
+
+// orderedMap is an AMQP 1.0 map whose keys keep their type and order.
+type orderedMap []entry
+
+// array is an AMQP 1.0 array: Code is the element constructor (0xa1 utf8,
+// 0xa3 symbol, 0xd1 map, 0x81 long...).
+type array struct {
+	Code  byte
+	Items []any
+}
+
+// raw is an already encoded AMQP 1.0 value, written as it is.
+type raw []byte
 
 type decimal struct {
 	Scale byte
@@ -83,11 +114,18 @@ func (d *decoder) value() any {
 	if d.err != nil {
 		return nil
 	}
-	switch code {
-	case 0x00: // described
+	if code == 0x00 { // described
 		desc := d.value()
 		val := d.value()
 		return described{Desc: desc, Value: val}
+	}
+	return d.typed(code)
+}
+
+// typed decodes a value whose constructor is code: it also decodes array
+// elements, which share their array's constructor.
+func (d *decoder) typed(code byte) any {
+	switch code {
 	case 0x40:
 		return nil
 	case 0x41:
@@ -125,7 +163,7 @@ func (d *decoder) value() any {
 	case 0x72:
 		return math.Float32frombits(d.u32())
 	case 0x73:
-		return rune(d.u32())
+		return char(d.u32())
 	case 0x74:
 		return decimal{Scale: d.u8(), Value: d.take(4)}
 	case 0x80:
@@ -135,145 +173,146 @@ func (d *decoder) value() any {
 	case 0x82:
 		return math.Float64frombits(d.u64())
 	case 0x83:
-		return time.Unix(0, int64(d.u64())*int64(time.Millisecond)).UTC()
+		return timestamp(int64(d.u64()))
 	case 0x84:
 		return decimal{Scale: d.u8(), Value: d.take(8)}
 	case 0x94:
 		return decimal{Scale: d.u8(), Value: d.take(16)}
 	case 0x98:
-		b := d.take(16)
-		if b == nil {
-			return [16]byte{}
-		}
-		var u [16]byte
-		copy(u[:], b)
+		var u uuid
+		copy(u[:], d.take(16))
 		return u
 	case 0xa0:
-		n := int(d.u8())
-		return append([]byte(nil), d.take(n)...)
+		return append([]byte(nil), d.take(int(d.u8()))...)
 	case 0xa1:
-		n := int(d.u8())
-		return string(d.take(n))
+		return string(d.take(int(d.u8())))
 	case 0xa3:
-		n := int(d.u8())
-		return string(d.take(n))
+		return symbol(d.take(int(d.u8())))
 	case 0xb0:
-		n := int(d.u32())
-		return append([]byte(nil), d.take(n)...)
+		return append([]byte(nil), d.take(int(d.u32()))...)
 	case 0xb1:
-		n := int(d.u32())
-		return string(d.take(n))
+		return string(d.take(int(d.u32())))
 	case 0xb3:
-		n := int(d.u32())
-		return string(d.take(n))
-	case 0xc0:
-		size := int(d.u8())
-		count := int(d.u8())
-		start := d.pos
-		out := make([]any, 0, count)
-		for i := 0; i < count && d.err == nil; i++ {
-			out = append(out, d.value())
-		}
-		if d.pos-start != size-1 {
-			// Some encoders include or omit the count byte; tolerate both.
-		}
-		return out
-	case 0xd0:
-		size := int(d.u32())
-		count := int(d.u32())
-		start := d.pos
-		out := make([]any, 0, count)
-		for i := 0; i < count && d.err == nil; i++ {
-			out = append(out, d.value())
-		}
-		if d.pos-start != size-4 {
-			// tolerate encoders that differ in the size accounting
-		}
-		return out
-	case 0xc1:
-		size := int(d.u8())
-		count := int(d.u8())
-		start := d.pos
-		out := make(map[string]any, count)
-		for i := 0; i < count && d.err == nil; i++ {
-			k := d.value()
-			v := d.value()
-			out[fmt.Sprint(k)] = v
-		}
-		_ = start
-		_ = size
-		return out
-	case 0xd1:
-		size := int(d.u32())
-		count := int(d.u32())
-		start := d.pos
-		out := make(map[string]any, count)
-		for i := 0; i < count && d.err == nil; i++ {
-			k := d.value()
-			v := d.value()
-			out[fmt.Sprint(k)] = v
-		}
-		_ = start
-		_ = size
-		return out
-	case 0xe0, 0xf0:
-		var size, count int
-		if code == 0xe0 {
-			size = int(d.u8())
+		return symbol(d.take(int(d.u32())))
+	case 0xc0, 0xd0:
+		var count int
+		if code == 0xc0 {
+			d.u8()
 			count = int(d.u8())
 		} else {
-			size = int(d.u32())
+			d.u32()
 			count = int(d.u32())
 		}
-		elemType := d.u8()
-		start := d.pos
+		if count > len(d.b)-d.pos {
+			d.fail(errors.New("amqp10: bad list count"))
+			return nil
+		}
 		out := make([]any, 0, count)
 		for i := 0; i < count && d.err == nil; i++ {
-			out = append(out, d.arrayElem(elemType))
+			out = append(out, d.value())
 		}
-		_ = start
-		_ = size
 		return out
+	case 0xc1, 0xd1:
+		var count int
+		if code == 0xc1 {
+			d.u8()
+			count = int(d.u8())
+		} else {
+			d.u32()
+			count = int(d.u32())
+		}
+		if count > len(d.b)-d.pos {
+			d.fail(errors.New("amqp10: bad map count"))
+			return nil
+		}
+		// count is the number of keys and values.
+		out := make(map[string]any, count/2)
+		for i := 0; i+1 < count && d.err == nil; i += 2 {
+			k := d.value()
+			v := d.value()
+			out[keyString(k)] = v
+		}
+		return out
+	case 0xe0, 0xf0:
+		var count int
+		if code == 0xe0 {
+			d.u8()
+			count = int(d.u8())
+		} else {
+			d.u32()
+			count = int(d.u32())
+		}
+		elem := d.u8()
+		if elem == 0x00 { // described elements: descriptor then constructor
+			desc := d.value()
+			elem = d.u8()
+			out := make([]any, 0)
+			for i := 0; i < count && d.err == nil; i++ {
+				out = append(out, described{Desc: desc, Value: d.typed(elem)})
+			}
+			return out
+		}
+		if count > len(d.b)-d.pos+1 {
+			d.fail(errors.New("amqp10: bad array count"))
+			return nil
+		}
+		out := make([]any, 0, count)
+		for i := 0; i < count && d.err == nil; i++ {
+			out = append(out, d.typed(elem))
+		}
+		return array{Code: elem, Items: out}
 	default:
 		d.fail(fmt.Errorf("amqp10: unknown type code 0x%02x", code))
 		return nil
 	}
 }
 
-func (d *decoder) arrayElem(code byte) any {
-	switch code {
-	case 0x50:
-		return d.u8()
-	case 0x51:
-		return int8(d.u8())
-	case 0x60:
-		return d.u16()
-	case 0x61:
-		return int16(d.u16())
-	case 0x70:
-		return d.u32()
-	case 0x71:
-		return int32(d.u32())
-	case 0x80:
-		return d.u64()
-	case 0x81:
-		return int64(d.u64())
-	case 0xa1:
-		n := int(d.u8())
-		return string(d.take(n))
-	case 0xa3:
-		n := int(d.u8())
-		return string(d.take(n))
-	case 0xb1:
-		n := int(d.u32())
-		return string(d.take(n))
-	case 0xb3:
-		n := int(d.u32())
-		return string(d.take(n))
-	default:
-		d.fail(fmt.Errorf("amqp10: unsupported array element 0x%02x", code))
-		return nil
+// keyString returns the string form of a map key.
+func keyString(k any) string {
+	switch x := k.(type) {
+	case string:
+		return x
+	case symbol:
+		return string(x)
 	}
+	return fmt.Sprint(k)
+}
+
+// rawEntry is a map entry with its value still encoded.
+type rawEntry struct {
+	Key   string
+	Raw   []byte // the encoded key and value
+	Value any
+}
+
+// rawMap splits an encoded map into its entries, keeping their encoding.
+func rawMap(b []byte) ([]rawEntry, error) {
+	d := newDecoder(b)
+	code := d.u8()
+	var count int
+	switch code {
+	case 0xc1:
+		d.u8()
+		count = int(d.u8())
+	case 0xd1:
+		d.u32()
+		count = int(d.u32())
+	case 0x40:
+		return nil, nil
+	default:
+		return nil, errors.New("amqp10: not a map")
+	}
+	var out []rawEntry
+	for i := 0; i+1 < count && d.err == nil; i += 2 {
+		start := d.pos
+		k := d.value()
+		v := d.value()
+		if d.err != nil {
+			break
+		}
+		out = append(out, rawEntry{Key: keyString(k), Raw: b[start:d.pos], Value: v})
+	}
+	return out, d.err
 }
 
 type encoder struct {
@@ -335,6 +374,21 @@ func (e *encoder) value(v any) {
 	case time.Time:
 		e.raw(0x83)
 		e.b = binary.BigEndian.AppendUint64(e.b, uint64(x.UnixMilli()))
+	case timestamp:
+		e.raw(0x83)
+		e.b = binary.BigEndian.AppendUint64(e.b, uint64(x))
+	case uuid:
+		e.raw(0x98)
+		e.b = append(e.b, x[:]...)
+	case char:
+		e.raw(0x73)
+		e.b = binary.BigEndian.AppendUint32(e.b, uint32(x))
+	case orderedMap:
+		e.orderedMap(x)
+	case array:
+		e.array(x)
+	case raw:
+		e.b = append(e.b, x...)
 	case described:
 		e.raw(0x00)
 		e.descriptor(x.Desc)
@@ -414,20 +468,86 @@ func (e *encoder) list(v []any) {
 	for _, item := range v {
 		e.value(item)
 	}
-	size := uint32(len(e.b) - start - 4)
+	size := uint32(len(e.b) - start - 5) // bytes after the size field
 	binary.BigEndian.PutUint32(e.b[start+1:start+5], size)
 }
 
 func (e *encoder) mapValue(m map[string]any) {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
 	start := len(e.b)
 	e.raw(0xd1)
 	e.b = append(e.b, 0, 0, 0, 0)
-	e.b = binary.BigEndian.AppendUint32(e.b, uint32(len(m)))
-	for k, v := range m {
+	e.b = binary.BigEndian.AppendUint32(e.b, uint32(2*len(m))) // keys and values
+	for _, k := range keys {
 		e.value(str(k))
-		e.value(v)
+		e.value(m[k])
 	}
-	size := uint32(len(e.b) - start - 4)
+	size := uint32(len(e.b) - start - 5) // bytes after the size field
+	binary.BigEndian.PutUint32(e.b[start+1:start+5], size)
+}
+
+func (e *encoder) orderedMap(m orderedMap) {
+	start := len(e.b)
+	e.raw(0xd1)
+	e.b = append(e.b, 0, 0, 0, 0)
+	e.b = binary.BigEndian.AppendUint32(e.b, uint32(2*len(m)))
+	for _, kv := range m {
+		e.value(kv.Key)
+		e.value(kv.Value)
+	}
+	size := uint32(len(e.b) - start - 5) // bytes after the size field
+	binary.BigEndian.PutUint32(e.b[start+1:start+5], size)
+}
+
+// array encodes an array: the element constructor once, then every element
+// without its own constructor.
+func (e *encoder) array(a array) {
+	start := len(e.b)
+	e.raw(0xf0)
+	e.b = append(e.b, 0, 0, 0, 0)
+	e.b = binary.BigEndian.AppendUint32(e.b, uint32(len(a.Items)))
+	code := a.Code
+	switch code {
+	case 0xa1:
+		code = 0xb1
+	case 0xa3:
+		code = 0xb3
+	case 0xa0:
+		code = 0xb0
+	case 0xc1:
+		code = 0xd1
+	case 0xc0:
+		code = 0xd0
+	}
+	e.raw(code)
+	for _, item := range a.Items {
+		sub := &encoder{}
+		switch v := item.(type) {
+		case orderedMap:
+			sub.orderedMap(v)
+		case map[string]any:
+			sub.mapValue(v)
+		case []any:
+			sub.list(v)
+		default:
+			sub.value(v)
+			if code == 0xb1 || code == 0xb3 || code == 0xb0 {
+				// Elements of a string array use the 32-bit form.
+				s := sub.b
+				if s[0] == 0xa1 || s[0] == 0xa3 || s[0] == 0xa0 {
+					n := int(s[1])
+					sub.b = binary.BigEndian.AppendUint32([]byte{code}, uint32(n))
+					sub.b = append(sub.b, s[2:2+n]...)
+				}
+			}
+		}
+		e.b = append(e.b, sub.b[1:]...) // without the element constructor
+	}
+	size := uint32(len(e.b) - start - 5)
 	binary.BigEndian.PutUint32(e.b[start+1:start+5], size)
 }
 
@@ -441,7 +561,7 @@ func (e *encoder) symbolArray(items []string) {
 		e.b = binary.BigEndian.AppendUint32(e.b, uint32(len(s)))
 		e.b = append(e.b, s...)
 	}
-	size := uint32(len(e.b) - start - 4)
+	size := uint32(len(e.b) - start - 5) // bytes after the size field
 	binary.BigEndian.PutUint32(e.b[start+1:start+5], size)
 }
 

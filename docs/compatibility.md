@@ -10,8 +10,8 @@ ecosystem.
 | Area | Status |
 | --- | --- |
 | AMQP 0-9-1 wire protocol | Implemented |
-| AMQP 1.0 core (open/begin/attach/flow/transfer/disposition/detach/end/close) | Implemented |
-| AMQP 1.0 SASL PLAIN | Implemented |
+| AMQP 1.0 (RabbitMQ 4 native: v2 addresses, `/management` node, outcomes, flow control) | Implemented |
+| AMQP 1.0 SASL PLAIN, AMQPLAIN, ANONYMOUS | Implemented |
 | MQTT 3.1.1 | Implemented |
 | MQTT 5.0 (properties, reason codes, sessions, retained, shared subscriptions) | Implemented |
 | STOMP 1.0/1.1/1.2 | Implemented |
@@ -136,27 +136,58 @@ Known limitations:
 
 ## AMQP 1.0
 
+BunnyMQ follows RabbitMQ 4.3's native AMQP 1.0 support, so RabbitMQ's AMQP
+1.0 client libraries (Java, .NET, Go, Python, JavaScript) work unchanged.
+Checked with `rabbitmq-amqp-python-client` by the `amqp10-diff` differential.
+
 Implemented:
 
-- AMQP 1.0 and SASL protocol headers, SASL PLAIN.
-- Open/close, begin/end, attach/detach, flow, transfer and disposition.
-- Sender and receiver links with credit-based flow control.
-- Delivery settlement (accepted/rejected/released/modified).
-- Source/target addresses: RabbitMQ v2 `/queues/name`,
-  `/exchanges/name/key`, plus `queue://name`, `exchange://name/key`,
-  `topic://name`, `/queue/name`, and plain queue names.
-- Message sections: header, properties, application-properties, data,
-  amqp-value and amqp-sequence (incoming).
-- Message property and application-property conversion to/from the BunnyMQ
-  message model.
+- SASL PLAIN, AMQPLAIN and ANONYMOUS (logging in as `anonymous_login_user`,
+  `guest` by default; `anonymous_login_user = none` disables it). SASL is
+  required, as in RabbitMQ 4. The virtual host comes from the open frame's
+  hostname (`vhost:name`).
+- The open frame advertises RabbitMQ's limits (max frame 131072, channel max
+  63, idle timeout 30 s), the `LINK_PAIR_V1_0` and `ANONYMOUS-RELAY`
+  capabilities, the product `RabbitMQ` and version 4.3.8. RabbitMQ's AMQP 1.0
+  clients refuse any other product or a version below 4.0; the `information`
+  and `platform` properties identify BunnyMQ.
+- The `/management` node: `PUT`/`GET`/`DELETE /queues/:q`,
+  `DELETE /queues/:q/messages`, `PUT`/`DELETE /exchanges/:x`,
+  `POST /bindings`, `GET /bindings?src=&dstq=|dste=&key=` and
+  `DELETE /bindings/:location`, with RabbitMQ's status codes, bodies and error
+  texts. A request the node does not know ends the session, as in RabbitMQ.
+- Addresses: `/queues/:q` (source or target, the queue must exist),
+  `/exchanges/:x` (empty routing key), `/exchanges/:x/:key`, and the anonymous
+  terminus, which routes each message on its `to` address. RabbitMQ 3 (v1)
+  addresses are refused with RabbitMQ's error unless
+  `deprecated_features.permit.amqp_address_v1 = true`.
+- Publish outcomes: accepted; released when unroutable; rejected with
+  `amqp:resource-limit-exceeded` by a full `reject-publish` queue and with
+  `amqp:not-found` or `amqp:precondition-failed` on the anonymous terminus.
+  Durable messages are settled once every copy is on disk.
+- Consumer outcomes: accepted, rejected (dead-letters), released, modified
+  (`delivery-failed` counts against the quorum queue delivery limit,
+  `undeliverable-here` dead-letters). Detaching a link or closing the
+  session returns unsettled messages to the queue.
+- Session windows, link credit with drain and echo, transfers split to the
+  client's max frame size, pre-settled (at-most-once) links, heartbeats.
+- Messages are stored as published and delivered with a fresh header and
+  message annotations (`x-exchange`, `x-routing-key`, `x-first-death-*`,
+  `x-last-death-*`, `x-opt-deaths`, `x-acquired-count`), and converted to and
+  from AMQP 0-9-1 like RabbitMQ's `mc_amqpl`: `group-id` is `app_id`,
+  `reply-to` `/queues/:q` is the queue name, application properties are
+  headers, non-data bodies travel to AMQP 0-9-1 as type `amqp-1.0`.
 
 Known limitations:
 
-- No link resumption, no AMQP 1.0 transactions and no delivery annotations
-  beyond what is needed to move messages. AMQP 1.0 transactions are an explicit
-  v1.0 non-goal; see [`v1-scope.md`](v1-scope.md).
-- Address formats follow RabbitMQ v2 (`/queues/...`, `/exchanges/...`) and
-  retain the legacy v1 forms for compatibility with earlier BunnyMQ releases.
+- No link resumption, no AMQP 1.0 transactions, no stream filters and no
+  dynamic (temporary queue) sources. AMQP 1.0 transactions are an explicit
+  non-goal; see [`v1-scope.md`](v1-scope.md).
+- Binding locations returned by `GET /bindings` identify arguments with a
+  32-bit hash of the same shape as RabbitMQ's, but not RabbitMQ's
+  `erlang:phash2` value. Clients use the locations the broker returns, so
+  this is not visible to them.
+- OAuth token renewal (`PUT /auth/tokens`) is not supported.
 
 ## MQTT
 
@@ -266,7 +297,9 @@ These are intentionally outside the single-node compatibility contract.
 and STOMP plugins enabled), runs the same AMQP 0-9-1, MQTT, STOMP and AMQP 1.0
 scenarios against both brokers, and compares normalized message metadata and
 bodies. `http-diff` sends the same management API requests to both and compares
-status codes and response bodies. `delayed-diff` compares the delayed message
+status codes and response bodies. `amqp10-diff` runs RabbitMQ's AMQP 1.0
+Python client (management node, addresses, outcomes, conversion to and from
+AMQP 0-9-1) against both. `delayed-diff` compares the delayed message
 exchange with RabbitMQ 4.2 running the plugin's 4.2.0 release, which does not
 load on 4.3.
 
@@ -285,4 +318,5 @@ been run with:
 - Python `pika` 1.3.2
 - Python `paho-mqtt` 2.1.0
 - Python `stomp.py` 8.1.0
-- Node `rhea` 3.0.1 (AMQP 1.0, with and without SASL)
+- Node `rhea` 3.0.1 (AMQP 1.0)
+- Python `rabbitmq-amqp-python-client` 1.0.2 (AMQP 1.0, RabbitMQ 4 client)

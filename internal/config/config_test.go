@@ -103,6 +103,8 @@ disk_free_limit.absolute = 2GB
 consumer_timeout = 900000
 consumer_timeout_response = close_channel
 deprecated_features.permit.transient_nonexcl_queues = true
+deprecated_features.permit.amqp_address_v1 = true
+anonymous_login_user = none
 federation.something = 1
 `)
 	write(t, filepath.Join(dir, "conf.d", "20-override.conf"), "heartbeat = 10\n")
@@ -134,6 +136,8 @@ federation.something = 1
 		"disk limit":  {cfg.DiskFreeLimit, uint64(2_000_000_000)},
 		"timeout":     {cfg.ConsumerTimeout, int64(900_000)},
 		"response":    {cfg.ConsumerTimeoutResponse, "close_channel"},
+		"address v1":  {cfg.PermitAMQPAddressV1, true},
+		"anonymous":   {cfg.AnonymousLoginUser, ""},
 	}
 	for name, c := range checks {
 		if c[0] != c[1] {

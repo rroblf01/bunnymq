@@ -32,6 +32,34 @@ type Message struct {
 	RoutingKey string
 	Properties Properties
 	Body       []byte
+	// AMQP10 is the message as an AMQP 1.0 client published it, or nil.
+	// Properties and Body are then its AMQP 0-9-1 view.
+	AMQP10 *AMQP10
+	// DeliveryCount is the AMQP 1.0 delivery-count the message carries
+	// across dead-lettering: a message dead-lettered after a delivery
+	// (rejected) counts that delivery, as in RabbitMQ.
+	DeliveryCount uint32
+}
+
+// AMQP10 keeps an AMQP 1.0 message as published, so AMQP 1.0 consumers get
+// its annotations, properties and body back unchanged, as with RabbitMQ.
+type AMQP10 struct {
+	// HasHeader reports whether the message had a header section, and
+	// Durable, Priority and TTL are its fields (Priority and TTL are -1 when
+	// not set).
+	HasHeader bool
+	Durable   bool
+	Priority  int16
+	TTL       int64
+	// Annotations is the encoded message-annotations map, or nil.
+	Annotations []byte
+	// Bare is the bare message and footer: every section after the message
+	// annotations, as published.
+	Bare []byte
+	// BodyInBare reports that Message.Body is Bare[BodyOffset:], up to its
+	// length: a single data section shares its bytes.
+	BodyInBare bool
+	BodyOffset int
 }
 
 // Decimal is the AMQP decimal field type.

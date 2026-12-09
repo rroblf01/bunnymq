@@ -23,6 +23,8 @@ type frame struct {
 	Desc    uint64
 	Fields  []any
 	Payload []byte
+	// Empty marks a frame without a performative (a heartbeat).
+	Empty bool
 }
 
 func readFrame(br *bufio.Reader, max uint32) (*frame, error) {
@@ -48,6 +50,9 @@ func readFrame(br *bufio.Reader, max uint32) (*frame, error) {
 	perfStart := doff*4 - 8
 	if perfStart < 0 || perfStart > len(body) {
 		return nil, errors.New("amqp10: invalid data offset")
+	}
+	if perfStart == len(body) {
+		return &frame{Type: hdr[5], Channel: binary.BigEndian.Uint16(hdr[6:8]), Empty: true}, nil
 	}
 	d := newDecoder(body[perfStart:])
 	v := d.value()

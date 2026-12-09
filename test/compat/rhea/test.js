@@ -23,14 +23,27 @@ const conn = container.connect({
   reconnect: false,
 });
 
-conn.on("connection_open", () => {
-  const sender = conn.open_sender("queue://compat.rhea");
-  sender.on("sendable", () => {
-    sender.send({ body: "hello from rhea" });
-    sender.close();
+// RabbitMQ 4 AMQP 1.0 addresses (/queues/:queue) need an existing queue:
+// declare it through the management API first.
+function declare() {
+  const auth = "Basic " + Buffer.from("guest:guest").toString("base64");
+  return fetch(`http://${host}:15672/api/queues/%2F/compat.rhea`, {
+    method: "PUT",
+    headers: { Authorization: auth, "Content-Type": "application/json" },
+    body: JSON.stringify({ durable: true, auto_delete: false }),
   });
-  const receiver = conn.open_receiver("queue://compat.rhea");
-  receiver.flow(10);
+}
+
+conn.on("connection_open", () => {
+  declare().then(() => {
+    const sender = conn.open_sender("/queues/compat.rhea");
+    sender.on("sendable", () => {
+      sender.send({ body: "hello from rhea" });
+      sender.close();
+    });
+    const receiver = conn.open_receiver("/queues/compat.rhea");
+    receiver.flow(10);
+  });
 });
 
 setTimeout(() => {

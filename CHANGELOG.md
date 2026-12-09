@@ -4,8 +4,9 @@
 
 Correctness and drop-in release. Every change below was checked against
 RabbitMQ 4.3.8: AMQP 0-9-1 behaviour with the differential suite (27
-scenarios), the management API with the HTTP differential (92 requests), and the
-image itself with the drop-in test.
+scenarios), AMQP 1.0 with RabbitMQ's own AMQP 1.0 client (18 scenarios), the
+management API with the HTTP differential (92 requests), and the image itself
+with the drop-in test.
 
 ### Fixed
 
@@ -91,6 +92,10 @@ image itself with the drop-in test.
 
 ### Changed
 
+- AMQP 1.0 clients must authenticate with SASL, as in RabbitMQ 4; plain
+  `queue://`, `exchange://` and `topic://` addresses are no longer accepted,
+  and `/exchanges/:x` targets route with an empty routing key (the message
+  subject is used only by RabbitMQ 3 addresses), as in RabbitMQ 4.
 - Persistent messages are stored like RabbitMQ's classic queues: each durable
   queue keeps a directory of segment files, an acknowledgement flags its record
   in place and fully acknowledged segments are deleted. Logs are no longer
@@ -175,6 +180,39 @@ image itself with the drop-in test.
 
 ### Added
 
+- Native AMQP 1.0 following RabbitMQ 4.3.8, so RabbitMQ's AMQP 1.0 client
+  libraries work unchanged:
+  - The `/management` node (HTTP over AMQP link pair): declare, get, purge
+    and delete queues; declare and delete exchanges; create, list and delete
+    bindings, with RabbitMQ's status codes, bodies and error texts.
+  - RabbitMQ 4 addresses: `/queues/:q` (which must exist),
+    `/exchanges/:x` and `/exchanges/:x/:key`, and the anonymous terminus
+    routing on each message's `to`. RabbitMQ 3 addresses (`/queue/`,
+    `/exchange/`, `/topic/`, `/amq/queue/`) are refused as in RabbitMQ 4
+    unless `deprecated_features.permit.amqp_address_v1 = true`.
+  - Publish outcomes: accepted, released when unroutable, rejected with
+    `amqp:resource-limit-exceeded` by a full `reject-publish` queue, with
+    `amqp:not-found` for a missing exchange on the anonymous terminus.
+    Durable messages are settled once on disk.
+  - Consumer outcomes: accepted acknowledges, rejected dead-letters,
+    released and modified requeue (`delivery-failed` counts against the
+    quorum queue delivery limit, `undeliverable-here` dead-letters); a
+    detached link returns its unsettled messages.
+  - Messages are kept as published and delivered with a fresh header
+    (`first-acquirer`, `delivery-count`) and message annotations
+    (`x-exchange`, `x-routing-key`, dead-lettering and `x-opt-deaths`,
+    `x-acquired-count`), and are converted to and from AMQP 0-9-1, MQTT and
+    STOMP like RabbitMQ's message containers. Durable AMQP 1.0 messages are
+    persisted with their sections.
+  - Session windows, link credit with drain and echo, transfers split to the
+    client's max frame size, pre-settled links, heartbeats, SASL PLAIN,
+    AMQPLAIN and ANONYMOUS (`anonymous_login_user`/`anonymous_login_pass`,
+    guest by default).
+  - The open frame advertises the product `RabbitMQ` and version 4.3.8,
+    which RabbitMQ's AMQP 1.0 clients require; the `information` and
+    `platform` properties identify BunnyMQ.
+  A new `amqp10-diff` differential suite runs these scenarios with
+  `rabbitmq-amqp-python-client` against both brokers.
 - The delayed message exchange (`x-delayed-message` exchanges with
   `x-delayed-type` and the `x-delay` header), built in and following the
   `rabbitmq_delayed_message_exchange` plugin on RabbitMQ 4.2: the same

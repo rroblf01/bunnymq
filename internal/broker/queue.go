@@ -1242,8 +1242,12 @@ func (q *Queue) deadLetter(e model.Entry, reason string) {
 	msg.Exchange = dlx
 	msg.RoutingKey = key
 	// A message dead-lettered after it was delivered arrives redelivered,
-	// as in RabbitMQ.
-	q.VHost.publishDeadLetter(dlx, key, msg, reason == "rejected" || reason == "delivery_limit")
+	// as in RabbitMQ, and its AMQP 1.0 delivery-count counts that delivery.
+	afterDelivery := reason == "rejected" || reason == "delivery_limit"
+	if afterDelivery {
+		msg.DeliveryCount++
+	}
+	q.VHost.publishDeadLetter(dlx, key, msg, afterDelivery)
 	st := &q.VHost.broker.stats
 	switch reason {
 	case "expired":
