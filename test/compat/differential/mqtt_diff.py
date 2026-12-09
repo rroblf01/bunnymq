@@ -182,6 +182,41 @@ def scenario_retained_v311(host):
     return out
 
 
+def scenario_topic_translation(host):
+    """"/" becomes "." and "." stays on the way to AMQP; "." becomes "/" on
+    the way back."""
+    conn = amqp(host)
+    ch = conn.channel()
+    q = ch.queue_declare("", exclusive=True).method.queue
+    for k in ("tt.x.y.z", "tt.x/y.z"):
+        ch.queue_bind(q, "amq.topic", k)
+    got = []
+    m = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="tt-" + host, protocol=mqtt.MQTTv5)
+    m.username_pw_set("guest", "guest")
+    m.on_message = lambda cl, u, msg: got.append(msg.topic)
+    m.connect(host, 1883)
+    m.loop_start()
+    time.sleep(0.5)
+    m.subscribe("tt/a/b.c", 0)
+    m.subscribe("tt/a.b/c", 0)
+    time.sleep(0.5)
+    m.publish("tt/x.y/z", b"1", qos=1)
+    time.sleep(0.5)
+    ch.basic_publish("amq.topic", "tt.a.b.c", b"2")
+    ch.basic_publish("amq.topic", "tt.a/b.c", b"3")
+    time.sleep(0.8)
+    keys = []
+    while True:
+        mf, _, _ = ch.basic_get(q, auto_ack=True)
+        if not mf:
+            break
+        keys.append(mf.routing_key)
+    m.loop_stop()
+    m.disconnect()
+    conn.close()
+    return {"amqp": keys, "mqtt": sorted(got)}
+
+
 SCENARIOS = [v for k, v in sorted(globals().items()) if k.startswith("scenario_")]
 if len(sys.argv) > 1:
     SCENARIOS = [v for v in SCENARIOS if any(a in v.__name__ for a in sys.argv[1:])]

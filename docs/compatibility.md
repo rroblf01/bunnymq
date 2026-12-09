@@ -209,7 +209,8 @@ Implemented:
 - MQTT-over-WebSocket on port 15675.
 
 MQTT topics are mapped to AMQP topic-exchange routing keys as RabbitMQ does:
-`/` and `.` are swapped and `+` becomes `*`, so `a.b/c` is routed as `a/b.c`.
+`/` becomes `.` and `+` becomes `*` (dots are kept, so `a.b/c` is routed as
+`a.b.c`), and routing keys reach MQTT subscribers with `.` turned into `/`.
 Messages convert between MQTT and AMQP 0-9-1 like RabbitMQ's `mc_mqtt`: QoS 1
 and 2 publishes are persistent (delivery mode 2) and QoS 0 ones transient; the
 MQTT 5 content type, correlation data, response topic (`x-reply-to-topic`),

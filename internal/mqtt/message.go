@@ -15,30 +15,33 @@ import (
 // view for other protocols; messages from other protocols are converted to
 // MQTT from their AMQP 0-9-1 view.
 
-// swapTopic converts between MQTT topics and AMQP routing keys: "/" and "."
-// swap, as rabbit_mqtt_util:mqtt_to_amqp/amqp_to_mqtt do.
-func swapTopic(s string) string {
-	if !strings.ContainsAny(s, "./") {
+// amqpTopic converts an MQTT topic or topic filter to an AMQP routing or
+// binding key, as rabbit_mqtt_util:mqtt_to_amqp does: "/" becomes "." and
+// "+" becomes "*". Dots are kept, so "a.b/c" and "a/b.c" both become "a.b.c".
+func amqpTopic(s string) string {
+	return translate(s, '/', '.', '+', '*')
+}
+
+// mqttTopic converts an AMQP routing key to an MQTT topic, as
+// rabbit_mqtt_util:amqp_to_mqtt does: "." becomes "/" and "*" becomes "+".
+func mqttTopic(s string) string {
+	return translate(s, '.', '/', '*', '+')
+}
+
+func translate(s string, from1, to1, from2, to2 byte) string {
+	if strings.IndexByte(s, from1) < 0 && strings.IndexByte(s, from2) < 0 {
 		return s
 	}
 	b := []byte(s)
 	for i, c := range b {
 		switch c {
-		case '/':
-			b[i] = '.'
-		case '.':
-			b[i] = '/'
+		case from1:
+			b[i] = to1
+		case from2:
+			b[i] = to2
 		}
 	}
 	return string(b)
-}
-
-// amqpTopic is the routing key of an MQTT topic.
-func amqpTopic(topic string) string { return swapTopic(topic) }
-
-// amqpTopicFilter is the binding key of an MQTT topic filter.
-func amqpTopicFilter(filter string) string {
-	return strings.ReplaceAll(swapTopic(filter), "+", "*")
 }
 
 func validUTF8String(s string) bool {
@@ -103,7 +106,7 @@ func newMessage(topic string, body []byte, qos byte, props properties, now time.
 		}
 	}
 	if hasRT {
-		headers["x-reply-to-topic"] = swapTopic(rt)
+		headers["x-reply-to-topic"] = amqpTopic(rt)
 	}
 	if hasCorr {
 		if validShortStr(corr) {
@@ -169,7 +172,7 @@ func deliveryProperties(msg *model.Message, now time.Time) []byte {
 	skip := map[string]bool{}
 	if rt, ok := h["x-reply-to-topic"].(string); ok {
 		skip["x-reply-to-topic"] = true
-		if t := swapTopic(rt); validUTF8String(t) {
+		if t := mqttTopic(rt); validUTF8String(t) {
 			w.u8(propResponseTopic)
 			w.utf8(t)
 		}

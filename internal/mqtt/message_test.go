@@ -17,8 +17,8 @@ func TestMessageConversion(t *testing.T) {
 	}
 	m := newMessage("a/b.c", []byte("x"), 1, props, now)
 	p := m.Properties
-	if m.RoutingKey != "a.b/c" || p.DeliveryMode != 2 || p.ContentType != "application/json" || p.CorrelationID != "corr" ||
-		p.Expiration != "60000" || p.Timestamp != 1_700_000_000 || p.Headers["k"] != "v1" || p.Headers["x-reply-to-topic"] != "reply.x/y" {
+	if m.RoutingKey != "a.b.c" || p.DeliveryMode != 2 || p.ContentType != "application/json" || p.CorrelationID != "corr" ||
+		p.Expiration != "60000" || p.Timestamp != 1_700_000_000 || p.Headers["k"] != "v1" || p.Headers["x-reply-to-topic"] != "reply.x.y" {
 		t.Fatalf("0-9-1 view %+v rk=%s", p, m.RoutingKey)
 	}
 	// Forwarded to MQTT 5 with the remaining expiry.

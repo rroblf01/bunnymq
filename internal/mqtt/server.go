@@ -485,7 +485,7 @@ func (c *conn) subscribe(filter string, qos byte) bool {
 			c.queues[qos] = q
 		}
 	}
-	if err := c.v.BindQueue(q.Name, "amq.topic", amqpTopicFilter(topicFilter), nil); err != nil {
+	if err := c.v.BindQueue(q.Name, "amq.topic", amqpTopic(topicFilter), nil); err != nil {
 		return false
 	}
 	tag := "mqtt-" + sanitize(c.clientID) + "-" + sanitize(topicFilter) + "-qos" + string('0'+qos)
@@ -531,7 +531,7 @@ func (c *conn) handleUnsubscribe(payload []byte) {
 		}
 		for tag, consumer := range c.consumers {
 			if c.filters[tag] == topicFilter {
-				_ = c.v.UnbindQueue(consumer.Queue.Name, "amq.topic", amqpTopicFilter(topicFilter), nil)
+				_ = c.v.UnbindQueue(consumer.Queue.Name, "amq.topic", amqpTopic(topicFilter), nil)
 				consumer.Queue.RemoveConsumer(consumer)
 				c.srv.Broker.UnregisterSubscription(c.subIDs[tag])
 				delete(c.subIDs, tag)
@@ -660,7 +660,7 @@ func (c *conn) Deliver(consumer *broker.Consumer, e model.Entry) error {
 		}
 		packetID = c.nextPacket
 	}
-	topic := swapTopic(e.Message.RoutingKey)
+	topic := mqttTopic(e.Message.RoutingKey)
 	w := &writer{}
 	w.utf8(topic)
 	if qos > 0 {

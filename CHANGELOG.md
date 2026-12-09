@@ -5,7 +5,7 @@
 Correctness and drop-in release. Every change below was checked against
 RabbitMQ 4.3.8: AMQP 0-9-1 behaviour with the differential suite (27
 scenarios), AMQP 1.0 with RabbitMQ's own AMQP 1.0 client (18 scenarios), MQTT
-with paho-mqtt and pika (7 scenarios), the management API with the HTTP
+with paho-mqtt and pika (8 scenarios), the management API with the HTTP
 differential (92 requests), and the image itself with the drop-in test.
 
 ### Fixed
@@ -127,8 +127,9 @@ differential (92 requests), and the image itself with the drop-in test.
   priority, like RabbitMQ's `rabbit_priority_queue`, and page each one, so a
   large priority backlog no longer stays in memory; publishing to them is no
   longer O(n) in the queue length.
-- MQTT follows RabbitMQ 4.3's message conversion (`mc_mqtt`): `/` and `.` are
-  swapped between MQTT topics and routing keys; QoS 1 and 2 publishes are
+- MQTT follows RabbitMQ 4.3's message conversion (`mc_mqtt`): routing keys
+  reach MQTT subscribers with `.` turned into `/` (BunnyMQ restored the
+  publisher's spelling from an `x-mqtt-topic` header); QoS 1 and 2 publishes are
   persistent and QoS 0 ones transient, and non-persistent messages reach MQTT
   subscribers at QoS 0; the MQTT 5 content type, correlation data, response
   topic, message expiry and user properties map to AMQP 0-9-1 properties and
