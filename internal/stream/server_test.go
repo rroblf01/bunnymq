@@ -40,6 +40,8 @@ type client struct {
 	br   *bufio.Reader
 	corr uint32
 	held []frame
+	// tuneKey is the key of the client's Tune frame.
+	tuneKey uint16
 }
 
 type frame struct {
@@ -48,6 +50,13 @@ type frame struct {
 }
 
 func dial(t *testing.T, srv *Server) *client {
+	t.Helper()
+	return dialTune(t, srv, cmdTune)
+}
+
+// dialTune connects and answers the server's Tune with tuneKey: the Java
+// client uses the response key (0x8014), other clients the request key.
+func dialTune(t *testing.T, srv *Server, tuneKey uint16) *client {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -68,7 +77,7 @@ func dial(t *testing.T, srv *Server) *client {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { nc.Close() })
-	c := &client{t: t, nc: nc, br: bufio.NewReader(nc)}
+	c := &client{t: t, nc: nc, br: bufio.NewReader(nc), tuneKey: tuneKey}
 	c.handshake()
 	return c
 }
@@ -152,7 +161,7 @@ func (c *client) handshake() {
 	}
 	tune := c.expect(cmdTune)
 	fm, hb := tune.u32(), tune.u32()
-	w := newFrame(cmdTune, 1)
+	w := newFrame(c.tuneKey, 1)
 	w.u32(fm)
 	w.u32(hb)
 	c.send(w)
@@ -228,6 +237,24 @@ func (c *client) deliver() delivered {
 		d.bodies = append(d.bodies, string(m[5:]))
 	}
 	return d
+}
+
+// TestTuneResponseKey checks that a client answering Tune with the response
+// key, like the Java stream client, can open the connection.
+func TestTuneResponseKey(t *testing.T) {
+	_, srv := testServer(t)
+	c := dialTune(t, srv, cmdTune|response)
+	if code := c.code(cmdCreate, func(w *writer) { w.str("tuned"); w.strMap(nil) }); code != codeOK {
+		t.Fatalf("create after handshake %d", code)
+	}
+	// The Java client also leaves out an empty properties map on Subscribe
+	// and an empty arguments map on Create.
+	if code := c.code(cmdCreate, func(w *writer) { w.str("noargs") }); code != codeOK {
+		t.Fatalf("create without arguments %d", code)
+	}
+	if code := c.code(cmdSubscribe, func(w *writer) { w.u8(1); w.str("tuned"); w.u16(offsetNext); w.u16(10) }); code != codeOK {
+		t.Fatalf("subscribe without properties %d", code)
+	}
 }
 
 func TestPublishDeduplicateSubscribe(t *testing.T) {

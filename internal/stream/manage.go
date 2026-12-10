@@ -57,7 +57,7 @@ func errorCode(err *broker.Error) uint16 {
 
 func (c *conn) create(corr uint32, r *reader) bool {
 	name := r.str()
-	args, code, ok := createArgs(r.strMap())
+	args, code, ok := createArgs(r.optStrMap())
 	if r.bad {
 		return true // dispatch reports the frame
 	}
@@ -266,7 +266,7 @@ func (c *conn) route(corr uint32, r *reader) {
 func (c *conn) createSuperStream(corr uint32, r *reader) bool {
 	name := r.str()
 	parts, keys := r.strs(), r.strs()
-	args, code, ok := createArgs(r.strMap())
+	args, code, ok := createArgs(r.optStrMap())
 	if r.bad {
 		return true
 	}

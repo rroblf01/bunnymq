@@ -211,6 +211,7 @@ func runServe(cfgPath string) {
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	go trimMemory(ctx, 10*time.Second, 32<<20)
 	defer stop()
 
 	tlsCfg, err := buildTLS(cfg)

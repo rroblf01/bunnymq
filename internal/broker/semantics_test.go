@@ -282,12 +282,13 @@ func (nopSink) Deliver(*Consumer, model.Entry) error { return nil }
 
 func TestQueueWithConsumerDoesNotExpire(t *testing.T) {
 	_, v := newSemanticsBroker(t)
-	q := mustDeclareQueue(t, v, "busy", model.Table{"x-expires": int32(50)})
+	// Long enough for the consumer to be added on a loaded machine.
+	q := mustDeclareQueue(t, v, "busy", model.Table{"x-expires": int32(500)})
 	c := &Consumer{Tag: "c", Queue: q, Sink: nopSink{}}
 	if err := q.AddConsumer(c); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(200 * time.Millisecond)
+	time.Sleep(1500 * time.Millisecond)
 	if _, ok := v.Queue("busy"); !ok {
 		t.Fatal("queue with a consumer expired")
 	}

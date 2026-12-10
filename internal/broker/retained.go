@@ -64,7 +64,7 @@ func (rs *retainedStore) recover() error {
 	now := time.Now()
 	for _, e := range entries {
 		topic, _ := e.Message.Properties.Headers[retainedTopicHeader].(string)
-		if topic == "" || (!e.Expires.IsZero() && !e.Expires.After(now)) {
+		if topic == "" || (!e.Expires.IsZero() && !e.Expires.After(model.StampOf(now))) {
 			log.Ack(e.Loc)
 			continue
 		}
@@ -78,7 +78,7 @@ func (rs *retainedStore) recover() error {
 		msg := e.Message.Clone()
 		delete(msg.Properties.Headers, retainedTopicHeader)
 		delete(msg.Properties.Headers, retainedQoSHeader)
-		rs.msgs[topic] = &retainedEntry{RetainedMessage{topic, msg, qos, e.Expires}, e.Loc}
+		rs.msgs[topic] = &retainedEntry{RetainedMessage{topic, msg, qos, e.Expires.Time()}, e.Loc}
 	}
 	return nil
 }
@@ -122,7 +122,7 @@ func (rs *retainedStore) set(topic string, msg *model.Message, qos byte, expires
 		}
 		stored.Properties.Headers[retainedTopicHeader] = topic
 		stored.Properties.Headers[retainedQoSHeader] = int64(qos)
-		loc, err := rs.log.Append(model.Entry{ID: rs.v.broker.NextID(), Message: stored, Enqueued: time.Now(), Expires: expires}, nil)
+		loc, err := rs.log.Append(model.Entry{ID: rs.v.broker.NextID(), Message: stored, Enqueued: model.StampOf(time.Now()), Expires: model.StampOf(expires)}, nil)
 		if err != nil {
 			return errf(CodeInternalError, "cannot persist retained message: %v", err)
 		}

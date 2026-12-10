@@ -347,9 +347,8 @@ func (q *Queue) offer(e model.Entry, d *durability) (bool, *Error) {
 	if q.stream != nil {
 		return q.stream.append(e, d)
 	}
-	now := time.Now()
 	if e.Enqueued.IsZero() {
-		e.Enqueued = now
+		e.Enqueued = model.StampOf(time.Now())
 	}
 
 	q.mu.Lock()
@@ -459,7 +458,7 @@ func zeroTTL(e model.Entry) bool {
 }
 
 func expired(e model.Entry, now time.Time) bool {
-	return !e.Expires.IsZero() && !now.Before(e.Expires)
+	return !e.Expires.IsZero() && model.StampOf(now) >= e.Expires
 }
 
 // scheduleExpiryLocked arms the head-expiry timer for the entry at the head
@@ -469,7 +468,7 @@ func (q *Queue) scheduleExpiryLocked() {
 	if q.closed || q.readyLenLocked() == 0 {
 		return
 	}
-	at := q.headLevelLocked().front().Expires
+	at := q.headLevelLocked().front().Expires.Time()
 	if at.IsZero() || at.Equal(q.expAt) {
 		return
 	}

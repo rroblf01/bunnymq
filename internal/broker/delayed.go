@@ -159,7 +159,7 @@ func (dm *delayedMessages) recover() error {
 	defer dm.mu.Unlock()
 	dm.log = log
 	for _, e := range entries {
-		dm.addLocked(&delayedMessage{entry: e, due: e.Expires})
+		dm.addLocked(&delayedMessage{entry: e, due: e.Expires.Time()})
 	}
 	dm.scheduleLocked()
 	return nil
@@ -182,7 +182,7 @@ func (dm *delayedMessages) hold(ex *Exchange, routingKey string, msg *model.Mess
 	held.RoutingKey = routingKey
 	now := time.Now()
 	m := &delayedMessage{
-		entry: model.Entry{ID: dm.v.broker.NextID(), Message: held, Enqueued: now, Expires: now.Add(delay)},
+		entry: model.Entry{ID: dm.v.broker.NextID(), Message: held, Enqueued: model.StampOf(now), Expires: model.StampOf(now.Add(delay))},
 		due:   now.Add(delay),
 	}
 	dm.mu.Lock()

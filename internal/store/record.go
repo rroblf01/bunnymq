@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"hash/crc32"
-	"time"
 
 	"github.com/rroblf01/bunnymq/internal/model"
 )
@@ -59,12 +58,21 @@ func appendRecordFlags(buf []byte, e model.Entry, flags byte) ([]byte, error) {
 	return buf, nil
 }
 
+// payloadSizeHint estimates the size of m's payload, to allocate it once.
+func payloadSizeHint(m *model.Message) int {
+	n := 64 + len(m.Exchange) + len(m.RoutingKey) + len(m.Body)
+	if a := m.AMQP10; a != nil {
+		n += len(a.Raw)
+	}
+	return n
+}
+
 // appendPayload appends the encoded message of e (a record's payload).
 func appendPayload(buf []byte, e model.Entry) []byte {
 	buf = append(buf, 'N')
 	buf = binary.BigEndian.AppendUint64(buf, e.ID)
-	buf = binary.BigEndian.AppendUint64(buf, uint64(unixNano(e.Enqueued)))
-	buf = binary.BigEndian.AppendUint64(buf, uint64(unixNano(e.Expires)))
+	buf = binary.BigEndian.AppendUint64(buf, uint64(e.Enqueued))
+	buf = binary.BigEndian.AppendUint64(buf, uint64(e.Expires))
 	if e.Redelivered {
 		buf = append(buf, 1)
 	} else {
@@ -89,17 +97,23 @@ func appendPayload(buf []byte, e model.Entry) []byte {
 
 // decodeMessage parses a message payload. The body is copied.
 func decodeMessage(payload []byte) (model.Entry, bool) {
+	return decodeMessageWith(payload, false)
+}
+
+// decodeMessageWith parses a message payload; with lazyRaw a raw AMQP 1.0
+// message is kept unparsed and shares payload.
+func decodeMessageWith(payload []byte, lazyRaw bool) (model.Entry, bool) {
 	if len(payload) > 0 && payload[0] == 'M' {
 		return decodeJSONMessage(payload)
 	}
 	if len(payload) < 26 || payload[0] != 'N' {
 		return model.Entry{}, false
 	}
-	d := &decoder{b: payload[26:]}
+	d := &decoder{b: payload[26:], lazyRaw: lazyRaw}
 	e := model.Entry{
 		ID:          binary.BigEndian.Uint64(payload[1:9]),
-		Enqueued:    unixTime(int64(binary.BigEndian.Uint64(payload[9:17]))),
-		Expires:     unixTime(int64(binary.BigEndian.Uint64(payload[17:25]))),
+		Enqueued:    model.Stamp(binary.BigEndian.Uint64(payload[9:17])),
+		Expires:     model.Stamp(binary.BigEndian.Uint64(payload[17:25])),
 		Redelivered: payload[25] != 0,
 	}
 	msg := &model.Message{Exchange: d.str(), RoutingKey: d.str()}
@@ -119,8 +133,8 @@ func decodeJSONMessage(payload []byte) (model.Entry, bool) {
 		return model.Entry{}, false
 	}
 	id := binary.BigEndian.Uint64(payload[1:9])
-	enq := unixTime(int64(binary.BigEndian.Uint64(payload[9:17])))
-	expires := unixTime(int64(binary.BigEndian.Uint64(payload[17:25])))
+	enq := model.Stamp(binary.BigEndian.Uint64(payload[9:17]))
+	expires := model.Stamp(binary.BigEndian.Uint64(payload[17:25]))
 	redelivered := payload[25] != 0
 	metaLen := int(binary.BigEndian.Uint32(payload[26:30]))
 	if metaLen < 0 || 30+metaLen+4 > len(payload) {
@@ -144,20 +158,6 @@ func decodeJSONMessage(payload []byte) (model.Entry, bool) {
 			Body:       append([]byte(nil), payload[bodyStart:bodyStart+bodyLen]...),
 		},
 	}, true
-}
-
-func unixNano(t time.Time) int64 {
-	if t.IsZero() {
-		return 0
-	}
-	return t.UnixNano()
-}
-
-func unixTime(n int64) time.Time {
-	if n == 0 {
-		return time.Time{}
-	}
-	return time.Unix(0, n)
 }
 
 // The message may be followed by an extension, absent from records written
@@ -249,7 +249,12 @@ func (d *decoder) extension(m *model.Message) {
 		d.amqp10(m)
 	}
 	if flags&extRaw != 0 {
-		if raw := d.bytes(); d.err == nil {
+		if d.lazyRaw {
+			raw := d.take(d.length())
+			if d.err == nil {
+				m.AMQP10 = &model.AMQP10{Raw: raw[:len(raw):len(raw)], Priority: -1, TTL: -1}
+			}
+		} else if raw := d.bytes(); d.err == nil {
 			rebuildRaw(m, raw)
 		}
 	}

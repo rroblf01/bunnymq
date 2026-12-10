@@ -63,7 +63,7 @@ func (c *conn) subscribe(corr uint32, r *reader) bool {
 		return false
 	}
 	credit := int(r.u16())
-	props := r.strMap()
+	props := r.optStrMap()
 	if r.bad {
 		return true
 	}
@@ -191,7 +191,9 @@ func (s *subscription) start(spec offsetSpec) {
 	stop, done := make(chan struct{}), make(chan struct{})
 	s.stop, s.done = stop, done
 	s.mu.Unlock()
-	go s.read(s.log.NewReader(offset, s.filter), stop, done)
+	r := s.log.NewReader(offset, s.filter)
+	r.RawMessages() // the bytes are sent as they were published
+	go s.read(r, stop, done)
 }
 
 // stopReading stops the reader, if any, and waits for it.
@@ -260,23 +262,22 @@ func (c *conn) deliver(s *subscription, chunk *store.StreamChunk, stop chan stru
 	}
 	msgs := chunk.Messages
 	for len(msgs) > 0 {
-		var data []byte
-		n := 0
+		size, n := 0, 0
 		for n < len(msgs) && n < 0xffff {
-			b := amqp10.EncodeStream(msgs[n].Message)
-			if n > 0 && c.frameMax != 0 && uint32(deliverOverhead+len(data)+4+len(b)) > c.frameMax {
+			l := 4 + len(amqp10.EncodeStream(msgs[n].Message))
+			if n > 0 && c.frameMax != 0 && uint32(deliverOverhead+size+l) > c.frameMax {
 				break
 			}
-			data = binary.BigEndian.AppendUint32(data, uint32(len(b)))
-			data = append(data, b...)
+			size += l
 			n++
 		}
 		version := uint16(1)
 		if v2 {
 			version = 2
 		}
-		w := newFrame(cmdDeliver, version)
-		w.b = append(w.b, make([]byte, 0, deliverOverhead+len(data))...)
+		w := &writer{b: getDeliverBuf(deliverOverhead + size)[:8]}
+		binary.BigEndian.PutUint16(w.b[4:], cmdDeliver)
+		binary.BigEndian.PutUint16(w.b[6:], version)
 		w.u8(s.id)
 		if v2 {
 			w.u64(committed)
@@ -288,11 +289,18 @@ func (c *conn) deliver(s *subscription, chunk *store.StreamChunk, stop chan stru
 		w.u64(uint64(chunk.Timestamp))
 		w.u64(1) // epoch
 		w.u64(msgs[0].Offset)
-		w.u32(crc32.ChecksumIEEE(data))
-		w.u32(uint32(len(data)))
+		crcAt := len(w.b)
+		w.u32(0) // data CRC, set below
+		w.u32(uint32(size))
 		w.u32(0) // trailer
 		w.u32(0) // bloom filter size and reserved bytes
-		w.b = append(w.b, data...)
+		start := len(w.b)
+		for _, m := range msgs[:n] {
+			b := amqp10.EncodeStream(m.Message)
+			w.b = binary.BigEndian.AppendUint32(w.b, uint32(len(b)))
+			w.b = append(w.b, b...)
+		}
+		binary.BigEndian.PutUint32(w.b[crcAt:], crc32.ChecksumIEEE(w.b[start:]))
 		select {
 		case c.out <- w.bytesOut():
 		case <-stop:

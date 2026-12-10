@@ -15,6 +15,7 @@ docker compose -f test/compat/compose.yaml run --rm pika
 docker compose -f test/compat/compose.yaml run --rm paho
 docker compose -f test/compat/compose.yaml run --rm stomp
 docker compose -f test/compat/compose.yaml run --rm rstream
+docker compose -f test/compat/compose.yaml run --rm stream-java
 docker compose -f test/compat/compose.yaml run --rm rhea
 docker compose -f test/compat/compose.yaml run --rm web
 docker compose -f test/compat/compose.yaml run --rm ui
@@ -22,7 +23,9 @@ docker compose -f test/compat/compose.yaml down -v
 ```
 
 The suite covers AMQP 0-9-1 (pika), MQTT (paho-mqtt), STOMP (stomp.py), the
-stream protocol (rstream: streams, stored offsets and a super stream), AMQP 1.0
+stream protocol (rstream: streams, stored offsets and a super stream; RabbitMQ's
+Java stream client through stream-perf-test: publish, consume and delete under
+load), AMQP 1.0
 (rhea), the WebSocket variants (ws + mqtt) and the management UI (Playwright
 with headless Chromium: every page and form, failing on any JavaScript error;
 set `SHOTS` to a mounted directory to keep screenshots).

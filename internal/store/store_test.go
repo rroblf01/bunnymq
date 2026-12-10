@@ -19,7 +19,7 @@ import (
 func entry(id uint64, body string) model.Entry {
 	return model.Entry{
 		ID:       id,
-		Enqueued: time.Now(),
+		Enqueued: model.StampOf(time.Now()),
 		Message: &model.Message{
 			Exchange: "amq.topic", RoutingKey: "k",
 			Properties: model.Properties{DeliveryMode: 2, Headers: model.Table{"x": "y"}},
@@ -261,7 +261,7 @@ func legacyPayload(t *testing.T, e model.Entry) []byte {
 	}
 	p := []byte{'M'}
 	p = binary.BigEndian.AppendUint64(p, e.ID)
-	p = binary.BigEndian.AppendUint64(p, uint64(e.Enqueued.UnixNano()))
+	p = binary.BigEndian.AppendUint64(p, uint64(e.Enqueued))
 	p = binary.BigEndian.AppendUint64(p, 0)
 	p = append(p, 0)
 	p = binary.BigEndian.AppendUint32(p, uint32(len(meta)))
@@ -284,7 +284,7 @@ func TestRecordKeepsValueTypes(t *testing.T) {
 			"routing-keys": []any{"k"}, "time": ts}},
 	}
 	in := model.Entry{
-		ID: 7, Enqueued: time.Unix(0, 1234567890), Expires: time.Unix(0, 2234567890), Redelivered: true,
+		ID: 7, Enqueued: 1234567890, Expires: 2234567890, Redelivered: true,
 		Message: &model.Message{
 			Exchange: "ex", RoutingKey: "rk", Body: []byte("payload"),
 			Properties: model.Properties{

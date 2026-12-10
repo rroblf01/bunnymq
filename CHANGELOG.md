@@ -12,6 +12,11 @@ the image itself with the drop-in test.
 
 ### Fixed
 
+- RabbitMQ's Java stream client (and stream-perf-test) works: BunnyMQ
+  closed the connection when the client answered `Tune` with the response
+  key, did not answer a `Subscribe` or `Create` sent without its (empty)
+  properties map, and deleting a stream while publishers were still sending
+  could wait forever for the log to close.
 - Integer arguments of durable queues, exchanges, bindings and policies keep
   their type across a restart. They came back as floating point numbers, so a
   client redeclaring its queue with the same `x-max-length` after a broker
@@ -137,6 +142,21 @@ the image itself with the drop-in test.
   a consumer stopped accepting deliveries between two checks.
 
 ### Changed
+
+- Streams are no longer fsynced before publishers are confirmed, as in
+  RabbitMQ: their data is handed to the operating system, which writes it out.
+  `sync_writes` still applies to queues. An fsync per chunk capped a stream at
+  the disk's sync rate.
+- The stream protocol forwards messages as they were published: they are no
+  longer parsed as AMQP 1.0 when published or read back for stream protocol
+  consumers. Chunks are at most 1 MiB, and the buffers to write, read and
+  deliver them are reused. With 4 CPUs, one producer and one consumer with
+  stream-perf-test went from about 150k to about 340k msg/s, on par with
+  RabbitMQ.
+- Garbage is collected and freed memory returned to the operating system as
+  soon as the broker goes quiet after a busy period, so its footprint drops
+  back after a backlog is drained instead of staying at its peak for minutes.
+  The per-message entry each queue keeps in memory went from 104 to 64 bytes.
 
 - AMQP 1.0 clients must authenticate with SASL, as in RabbitMQ 4; plain
   `queue://`, `exchange://` and `topic://` addresses are no longer accepted,

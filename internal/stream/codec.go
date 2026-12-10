@@ -167,6 +167,16 @@ func (r *reader) strs() []string {
 	return out
 }
 
+// optStrMap reads a trailing map that clients may leave out when it is
+// empty: the Java client sends Subscribe without its properties, and
+// RabbitMQ accepts that.
+func (r *reader) optStrMap() map[string]string {
+	if len(r.b) == 0 {
+		return nil
+	}
+	return r.strMap()
+}
+
 func (r *reader) strMap() map[string]string {
 	n := r.count()
 	out := make(map[string]string, n)

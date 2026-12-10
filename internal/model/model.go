@@ -99,12 +99,14 @@ type Decimal struct {
 
 // Entry is a message queued for delivery. Redelivered is per queue entry, not
 // part of the immutable message.
+//
+// Fields are ordered and sized to keep the struct at 64 bytes: a queue
+// holds one per message, including paged-out ones.
 type Entry struct {
-	ID          uint64
-	Message     *Message
-	Enqueued    time.Time
-	Expires     time.Time
-	Redelivered bool
+	ID       uint64
+	Message  *Message
+	Enqueued Stamp
+	Expires  Stamp
 	// Loc is where the message is kept in its queue's message store, or 0
 	// when it is not on disk.
 	Loc uint64
@@ -118,7 +120,8 @@ type Entry struct {
 	Acquired uint32
 	Failed   uint32
 	// Priority is the message priority, kept while the message is paged out.
-	Priority uint8
+	Priority    uint8
+	Redelivered bool
 }
 
 // Clone returns a shallow copy whose headers map is copied.

@@ -77,7 +77,10 @@ sent once a message is on disk; the publisher is never blocked waiting for it.
 Data nobody waits for (persistent publishes without confirms) is fsynced at
 least every 200 ms, as RabbitMQ does, and acknowledgement flags are written in
 batches, so most segments are deleted without ever writing them. With
-`sync_writes` disabled, data is handed to the operating system without fsync.
+`sync_writes` disabled, data is handed to the operating system without fsync. Streams
+are never fsynced before their publishers are confirmed, as in RabbitMQ: each
+stream has a writer that packs pending messages into chunks of at most 1 MiB
+and appends them to the active segment.
 
 Like RabbitMQ's classic queues, a queue keeps only the head of its backlog in
 memory: 2048 ready messages and at most 8 MiB of their bodies. A message
@@ -95,8 +98,12 @@ report `messages_ram` and `messages_paged_out` per queue.
 The Go garbage collector is given the memory alarm threshold
 (`vm_memory_high_watermark`, 60% of the container's memory by default) as its
 soft limit, unless `GOMEMLIMIT` is set, so the heap is collected harder before
-the alarm would block publishers. Every queue
-has a byte counter and optional max-length limits.
+the alarm would block publishers. Every 10 seconds BunnyMQ also checks how
+much it allocated since the last check: after a busy period (32 MiB or more),
+the first quiet check collects the garbage and returns the freed memory to the
+operating system at once, as RabbitMQ does by hibernating idle processes,
+instead of waiting for the next collection and Go's background scavenger.
+Every queue has a byte counter and optional max-length limits.
 
 ## Connections and writers
 

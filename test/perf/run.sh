@@ -16,6 +16,14 @@ brokers=("$@")
 out=$(mktemp -d)
 trap 'docker compose down -v >/dev/null 2>&1 || true; rm -rf "$out"' EXIT
 
+sperf() {
+	local broker=$1
+	shift
+	# --load-balancer: connect to the given host instead of the advertised one.
+	docker compose run --rm -T stream-perf-test --uris "rabbitmq-stream://guest:guest@$broker:5552/%2f" \
+		--load-balancer --summary-file false "$@" 2>&1
+}
+
 perf() {
 	local broker=$1
 	shift
@@ -40,6 +48,17 @@ summary() {
 	printf '%s %s %s' "$send" "$recv" "${lat:--}"
 }
 
+ssummary() {
+	# stream-perf-test ends with "Summary: published N msg/s, confirmed N msg/s,
+	# consumed N msg/s, latency 95th N ms, ...".
+	local line send recv lat
+	line=$(grep -E 'Summary: published' "$1" | tail -1)
+	send=$(grep -oE 'published [0-9]+' <<<"$line" | grep -oE '[0-9]+' || echo -)
+	recv=$(grep -oE 'consumed [0-9]+' <<<"$line" | grep -oE '[0-9]+' || echo -)
+	lat=$(grep -oE 'latency 95th [0-9]+' <<<"$line" | grep -oE '[0-9]+$' || echo -)
+	printf '%s %s %s' "${send:--}" "${recv:--}" "${lat:+${lat}000}"
+}
+
 docker compose build -q bunnymq
 for broker in "${brokers[@]}"; do
 	docker compose down -v >/dev/null 2>&1 || true
@@ -50,12 +69,17 @@ for broker in "${brokers[@]}"; do
 	perf "$broker" -x 1 -y 1 -f persistent -c 200 -q 200 -A 50 -s 1000 -z "$duration" -u perf.confirm -ad false >"$out/confirm"
 	perf "$broker" -x 4 -y 4 -f persistent -c 200 -q 200 -A 50 -s 1000 -z "$duration" -u perf.multi -ad false \
 		--queue-pattern 'perf.multi-%d' --queue-pattern-from 1 --queue-pattern-to 4 >"$out/multi"
+	perf "$broker" -x 1 -y 1 -f persistent -c 200 -q 200 -s 1000 -z "$duration" -u perf.stream -ad false \
+		-qa x-queue-type=stream >"$out/stream"
+	sperf "$broker" --producers 1 --consumers 1 --size 1000 --time "$duration" --streams perf.sp \
+		--delete-streams >"$out/sproto"
+	sleep 15 # both brokers settle (RabbitMQ hibernates idle processes)
 	busy=$(mem "$broker")
 
 	start=$(date +%s.%N)
 	perf "$broker" -x 1 -y 0 -f persistent -c 1000 -s 1000 -C "$backlog" -u perf.backlog -ad false >"$out/fill"
 	fill=$(rate "$backlog" "$start")
-	sleep 5
+	sleep 15
 	full=$(mem "$broker")
 	start=$(date +%s.%N)
 	perf "$broker" -x 0 -y 1 -q 500 -A 100 -D "$backlog" -u perf.backlog -ad false -p >"$out/drain"
@@ -65,6 +89,8 @@ for broker in "${brokers[@]}"; do
 		echo "$broker transient $(summary "$out/transient")"
 		echo "$broker confirm $(summary "$out/confirm")"
 		echo "$broker multi-4x4 $(summary "$out/multi")"
+		echo "$broker stream-amqp $(summary "$out/stream")"
+		echo "$broker stream-protocol $(ssummary "$out/sproto")"
 		echo "$broker backlog-fill $fill - -"
 		echo "$broker backlog-drain - $drain -"
 		echo "$broker memory idle=$idle after-load=$busy with-backlog=$full"

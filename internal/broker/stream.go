@@ -225,7 +225,10 @@ type streamConsumer struct {
 
 func openStream(q *Queue) (*streamQueue, error) {
 	v := q.VHost
-	log, err := v.broker.store.OpenStream(v.Name, q.Name, v.broker.SyncWrites(), streamRetention(q.Opts))
+	// Like RabbitMQ (osiris), a stream is not fsynced before its publishers
+	// are confirmed: the operating system writes it out. sync_writes applies
+	// to queues.
+	log, err := v.broker.store.OpenStream(v.Name, q.Name, false, streamRetention(q.Opts))
 	if err != nil {
 		return nil, err
 	}
@@ -336,7 +339,7 @@ func (s *streamQueue) read(sc *streamConsumer, r *store.StreamReader) {
 		}
 		q.stats.Deliver++
 		q.mu.Unlock()
-		e := model.Entry{ID: q.VHost.broker.NextID(), Message: msg, Size: len(msg.Body), Enqueued: time.Now()}
+		e := model.Entry{ID: q.VHost.broker.NextID(), Message: msg, Size: len(msg.Body), Enqueued: model.StampOf(time.Now())}
 		if err := c.Sink.Deliver(c, e); err != nil {
 			q.mu.Lock()
 			if !c.NoAck && c.InFlight > 0 {

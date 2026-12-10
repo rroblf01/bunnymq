@@ -398,6 +398,9 @@ not a copy of RabbitMQ's: pages and labels differ, and features BunnyMQ lacks
 `x-queue-type: stream` declares an append-only log stored in BunnyMQ's own
 segment files (`streams/` in the data directory). As in RabbitMQ 4.3:
 
+- Stream data is written to its segment files before publishers are
+  confirmed, but not fsynced: the operating system writes it out, as osiris
+  does. `sync_writes` applies only to queues.
 - Streams are durable, not exclusive and not auto-delete; queue arguments other
   than `x-max-length-bytes`, `x-max-age`, `x-stream-max-segment-size-bytes`,
   `x-stream-filter-size-bytes`, `x-initial-cluster-size` and
@@ -524,3 +527,5 @@ been run with:
 - Node `rhea` 3.0.1 (AMQP 1.0)
 - Python `rabbitmq-amqp-python-client` 1.0.2 (AMQP 1.0, RabbitMQ 4 client)
 - Python `rstream` 1.1.1 (stream protocol, super streams)
+- RabbitMQ's Java stream client 1.13.1, through `stream-perf-test`
+- Headless Chromium with Playwright 1.52 (management UI)

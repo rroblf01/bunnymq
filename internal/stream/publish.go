@@ -3,7 +3,6 @@ package stream
 import (
 	"sort"
 
-	"github.com/rroblf01/bunnymq/internal/amqp10"
 	"github.com/rroblf01/bunnymq/internal/model"
 )
 
@@ -100,11 +99,9 @@ func (c *conn) publish(version uint16, r *reader) {
 			errs = append(errs, publishError{seq, codePublisherDoesNotExist})
 			continue
 		}
-		msg := amqp10.ParseRaw(raw)
-		if msg == nil {
-			msg = &model.Message{Body: raw, AMQP10: &model.AMQP10{Raw: raw, Priority: -1, TTL: -1}}
-		}
-		msg.RoutingKey = p.stream
+		// Only the raw message is stored: it is parsed when read, by readers
+		// that need its fields.
+		msg := &model.Message{RoutingKey: p.stream, AMQP10: &model.AMQP10{Raw: raw, Priority: -1, TTL: -1}}
 		dup, err := p.q.PublishStream(msg, filter, p.ref, seq, func() { c.confirm(id, seq) })
 		switch {
 		case err != nil:

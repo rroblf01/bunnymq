@@ -49,6 +49,14 @@ services:
     environment:
       STREAM_HOST: bunnymq
 
+  stream-java:
+    build: ./stream-java
+    depends_on:
+      bunnymq:
+        condition: service_healthy
+    environment:
+      STREAM_HOST: bunnymq
+
   ui:
     build: ./ui
     depends_on:

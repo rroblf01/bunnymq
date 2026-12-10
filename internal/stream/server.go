@@ -164,6 +164,28 @@ func (c *conn) send(frame []byte) bool {
 	}
 }
 
+// Large frames (Deliver frames of a chunk) go back to a pool once written.
+// A frame sent to c.out belongs to the writer: no sender touches it again.
+var deliverBufs sync.Pool
+
+const minPooledFrame = 32 << 10
+
+func getDeliverBuf(n int) []byte {
+	if n >= minPooledFrame {
+		if p, ok := deliverBufs.Get().(*[]byte); ok && cap(*p) >= n {
+			return (*p)[:0]
+		}
+	}
+	return make([]byte, 0, n)
+}
+
+func putDeliverBuf(f []byte) {
+	if c := cap(f); c >= minPooledFrame && c <= 4<<20 {
+		f = f[:0]
+		deliverBufs.Put(&f)
+	}
+}
+
 func (c *conn) writer() {
 	defer close(c.writerDone)
 	bw := bufio.NewWriterSize(c.nc, 64<<10)
@@ -174,6 +196,7 @@ func (c *conn) writer() {
 				go c.close()
 				return
 			}
+			putDeliverBuf(f)
 			if len(c.out) == 0 {
 				if err := bw.Flush(); err != nil {
 					go c.close()
@@ -277,8 +300,10 @@ func (c *conn) handshake() bool {
 		if err != nil {
 			return false
 		}
-		if key == cmdTune && step == cmdOpen {
-			// The client's tuning: the lower values win (0: no limit).
+		if key&^response == cmdTune && step == cmdOpen {
+			// The client's tuning: the lower values win (0: no limit). The
+			// Java client answers with the response key (0x8014), others
+			// with the request key; RabbitMQ accepts both.
 			fm, hb := r.u32(), r.u32()
 			if fm != 0 && (c.srv.FrameMax == 0 || fm < c.srv.FrameMax) {
 				c.frameMax = fm

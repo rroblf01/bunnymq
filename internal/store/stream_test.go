@@ -2,6 +2,7 @@ package store
 
 import (
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -215,5 +216,86 @@ func TestStreamTrackingSurvivesRestart(t *testing.T) {
 		if err != nil || m.Message == nil {
 			t.Fatalf("read %v %v", m, err)
 		}
+	}
+}
+
+// TestStreamCloseWhilePublishing checks that Close returns promptly while
+// publishers keep appending and that appends are refused once it started.
+// Under real network load the writer could keep committing new messages
+// and Close (deleting a stream) never returned; this test does not always
+// reproduce that timing, the stream-java client test does.
+func TestStreamCloseWhilePublishing(t *testing.T) {
+	s, _ := New(t.TempDir())
+	defer s.Close()
+	l, err := s.OpenStream("/", "busy", true, StreamRetention{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := make(chan struct{})
+	var publishers sync.WaitGroup
+	for p := 0; p < 4; p++ {
+		publishers.Add(1)
+		go func() {
+			defer publishers.Done()
+			for i := 0; ; i++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if err := l.Append(streamMsg(i), "", nil); err != nil {
+					return // refused once the log is closing
+				}
+			}
+		}()
+	}
+	time.Sleep(50 * time.Millisecond)
+	closed := make(chan error, 1)
+	go func() { closed <- l.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		// The final commit only has what was pending when Close started,
+		// which takes milliseconds.
+		close(stop)
+		t.Fatal("Close did not return while publishers kept appending")
+	}
+	close(stop)
+	publishers.Wait()
+	if err := l.Append(streamMsg(0), "", nil); err != ErrStreamClosed {
+		t.Fatalf("append after close: %v", err)
+	}
+}
+
+func TestStreamRawMessages(t *testing.T) {
+	s, _ := New(t.TempDir())
+	l, err := s.OpenStream("/", "raw", false, StreamRetention{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	raw := []byte{0x00, 0x53, 0x75, 0xa0, 0x02, 'h', 'i'} // data section "hi"
+	done := make(chan struct{})
+	m := &model.Message{RoutingKey: "raw", AMQP10: &model.AMQP10{Raw: raw, Priority: -1, TTL: -1}}
+	if _, err := l.AppendFrom(m, "", "", 0, func() { close(done) }); err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	stop := make(chan struct{})
+	r := l.NewReader(0, nil)
+	r.RawMessages()
+	defer r.Close()
+	got, err := r.Next(stop)
+	if err != nil || got == nil {
+		t.Fatalf("next: %v", err)
+	}
+	if a := got.Message.AMQP10; a == nil || string(a.Raw) != string(raw) || got.Message.RoutingKey != "raw" {
+		t.Fatalf("raw reader returned %+v", got.Message)
+	}
+	if cap(got.Message.AMQP10.Raw) != len(raw) {
+		t.Fatal("raw slice must not expose the rest of the chunk")
 	}
 }

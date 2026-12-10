@@ -182,6 +182,9 @@ func appendValue(b []byte, v any) []byte {
 type decoder struct {
 	b   []byte
 	err error
+	// lazyRaw keeps a raw AMQP 1.0 message as it is, unparsed and sharing
+	// the decoded buffer, for readers that only forward its bytes.
+	lazyRaw bool
 }
 
 func (d *decoder) fail() { d.err = errCorrupt; d.b = nil }

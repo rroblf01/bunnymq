@@ -127,6 +127,7 @@ type StreamLog struct {
 	bytes     int64
 	retention StreamRetention
 	pending   []pendingMessage
+	spare     []pendingMessage  // a drained pending slice, for reuse
 	committed chan struct{}     // closed and replaced on every commit
 	closedCh  chan struct{}     // closed by Close
 	offsets   map[string]uint64 // stored consumer offsets, by reference
@@ -136,6 +137,9 @@ type StreamLog struct {
 	done      chan struct{}
 	err       error
 	closed    bool
+	// closing is set when Close starts: appends are refused from then on,
+	// so the writer's final commit ends even while publishers keep sending.
+	closing bool
 }
 
 func (s *Store) streamDir(vhost, queue string) string {
@@ -247,7 +251,7 @@ func (l *StreamLog) recoverTracking() error {
 					return err
 				}
 			}
-			data, err := readChunkData(f, c)
+			data, err := readChunkData(f, c, nil)
 			if err != nil {
 				f.Close()
 				return err
@@ -278,9 +282,15 @@ func (l *StreamLog) applyTrack(e trackEntry) {
 	}
 }
 
-// readChunkData reads the records of a chunk (after its filter).
-func readChunkData(f *os.File, c streamChunk) ([]byte, error) {
-	data := make([]byte, c.size)
+// readChunkData reads the records of a chunk (after its filter) into buf,
+// or a new buffer when buf is nil.
+func readChunkData(f *os.File, c streamChunk, buf *[]byte) ([]byte, error) {
+	var data []byte
+	if buf != nil {
+		data = growChunkBuf(buf, int(c.size))
+	} else {
+		data = make([]byte, c.size)
+	}
 	if _, err := f.ReadAt(data, c.pos); err != nil {
 		return nil, err
 	}
@@ -289,6 +299,37 @@ func readChunkData(f *os.File, c streamChunk) ([]byte, error) {
 		return nil, fmt.Errorf("store: corrupt stream chunk at offset %d", c.first)
 	}
 	return data[chunkHeaderLen+filterLen:], nil
+}
+
+// Chunk buffers are pooled: the writer encodes every chunk into one and the
+// readers read into one, so a busy stream does not allocate (and clear) a
+// large buffer per chunk, and an idle one holds none.
+var chunkBufs sync.Pool
+
+// chunkTarget bounds the messages of a chunk (at least one message is always
+// taken), and so the pooled buffers.
+const chunkTarget = 1 << 20
+
+func getChunkBuf() *[]byte {
+	if p, ok := chunkBufs.Get().(*[]byte); ok {
+		return p
+	}
+	return new([]byte)
+}
+
+func putChunkBuf(p *[]byte) {
+	if p != nil && cap(*p) <= 2*chunkTarget {
+		chunkBufs.Put(p)
+	}
+}
+
+// growChunkBuf returns *p resized to n bytes, reallocated if it is too small.
+func growChunkBuf(p *[]byte, n int) []byte {
+	if cap(*p) < n {
+		*p = make([]byte, n)
+	}
+	*p = (*p)[:n]
+	return *p
 }
 
 // decodeTracking parses the data of a tracking chunk.
@@ -423,7 +464,7 @@ func (l *StreamLog) Append(m *model.Message, filter string, done func()) error {
 // above the publisher's last one is dropped, and dup is true (done is then
 // not called).
 func (l *StreamLog) AppendFrom(m *model.Message, filter, ref string, seq uint64, done func()) (dup bool, err error) {
-	payload := appendPayload(nil, model.Entry{Message: m})
+	payload := appendPayload(make([]byte, 0, payloadSizeHint(m)), model.Entry{Message: m})
 	if len(payload) > maxRecordLen {
 		return false, errors.New("store: message too large")
 	}
@@ -481,7 +522,7 @@ func (l *StreamLog) WriterSequence(ref string) uint64 {
 func (l *StreamLog) Closed() <-chan struct{} { return l.closedCh }
 
 func (l *StreamLog) usableLocked() error {
-	if l.closed {
+	if l.closed || l.closing {
 		return ErrStreamClosed
 	}
 	return l.err
@@ -508,21 +549,62 @@ func (l *StreamLog) writer() {
 	}
 }
 
-// commit writes every pending message, as many chunks as needed.
+// maxGroupChunks bounds the chunks written before one fsync, so publishers
+// keep getting confirms while others keep the writer busy.
+const maxGroupChunks = 64
+
+// commit writes every pending message, as many chunks as needed. Durable
+// streams group-commit: the chunks written in a round are synced once, then
+// their messages are confirmed. Readers see each chunk once it is written.
 func (l *StreamLog) commit() {
-	for l.commitChunk() {
+	var batches [][]pendingMessage
+	for {
+		batches = batches[:0]
+		for len(batches) < maxGroupChunks {
+			batch, ok := l.commitChunk()
+			if !ok {
+				break
+			}
+			if batch != nil {
+				batches = append(batches, batch)
+			}
+		}
+		if len(batches) == 0 {
+			return
+		}
+		if l.syncWrites {
+			l.mu.Lock()
+			f, failed := l.active, l.err != nil
+			l.mu.Unlock()
+			if f != nil && !failed {
+				if err := f.Sync(); err != nil {
+					l.mu.Lock()
+					l.err = err
+					l.mu.Unlock()
+				}
+			}
+		}
+		for _, batch := range batches {
+			for _, p := range batch {
+				if p.done != nil {
+					p.done()
+				}
+			}
+			l.recycle(batch)
+		}
 	}
 }
 
 // commitChunk writes the pending messages that fit in the active segment as
 // one chunk (at least one message, rolling first when the segment is full),
 // like osiris, which checks the segment size before every chunk. It reports
-// whether anything was taken.
-func (l *StreamLog) commitChunk() bool {
+// whether anything was taken, and returns the batch written, to be confirmed
+// by the caller once synced (nil when there is nothing to confirm).
+func (l *StreamLog) commitChunk() ([]pendingMessage, bool) {
 	l.mu.Lock()
 	if len(l.pending) == 0 {
 		l.mu.Unlock()
-		return false
+		return nil, false
 	}
 	if l.err != nil {
 		batch := l.pending
@@ -533,7 +615,7 @@ func (l *StreamLog) commitChunk() bool {
 				p.done()
 			}
 		}
-		return false
+		return nil, false
 	}
 	now := time.Now()
 	limit := l.segmentLimitLocked()
@@ -541,13 +623,14 @@ func (l *StreamLog) commitChunk() bool {
 		if err := l.rollLocked(now); err != nil {
 			l.err = err
 			l.mu.Unlock()
-			return true // the next round releases the pending messages
+			return nil, true // the next round releases the pending messages
 		}
 	}
 	seg := l.segs[len(l.segs)-1]
 	var batch []pendingMessage
 	var c streamChunk
 	var buf []byte
+	var pooled *[]byte
 	if track := l.pending[0].track; track != nil {
 		batch = l.pending[:1:1]
 		l.pending = l.pending[1:]
@@ -558,30 +641,29 @@ func (l *StreamLog) commitChunk() bool {
 		n, size := 1, int64(4+len(l.pending[0].payload))
 		for n < len(l.pending) && l.pending[n].track == nil {
 			next := int64(4 + len(l.pending[n].payload))
-			if size+next > room {
+			if size+next > room || size+next > chunkTarget {
 				break
 			}
 			size += next
 			n++
 		}
-		batch = l.pending[:n:n]
-		l.pending = l.pending[n:]
+		batch = l.takePendingLocked(n)
 		c = streamChunk{first: l.next, count: uint32(len(batch)), timestamp: now.UnixMilli(), pos: seg.size}
-		buf = l.encodeChunk(&c, batch)
+		pooled = getChunkBuf()
+		buf = l.encodeChunk(&c, batch, pooled)
 	}
 	f := l.active
 	l.mu.Unlock()
 
 	_, err := f.Write(buf)
-	if err == nil && l.syncWrites {
-		err = f.Sync()
-	}
+	size := int64(len(buf))
+	putChunkBuf(pooled)
 
 	l.mu.Lock()
 	if err != nil {
 		l.err = err
 	} else {
-		c.size = int64(len(buf))
+		c.size = size
 		seg.chunks = append(seg.chunks, c)
 		seg.size += c.size
 		seg.messages += c.messages()
@@ -592,12 +674,34 @@ func (l *StreamLog) commitChunk() bool {
 		l.committed = make(chan struct{})
 	}
 	l.mu.Unlock()
-	for _, p := range batch {
-		if p.done != nil {
-			p.done()
-		}
+	return batch, true
+}
+
+// takePendingLocked removes the first n pending messages. Taking all of them
+// swaps in the spare slice, so the two alternate as a busy stream commits
+// chunk after chunk instead of growing a new slice each time.
+func (l *StreamLog) takePendingLocked(n int) []pendingMessage {
+	if n < len(l.pending) {
+		batch := l.pending[:n:n]
+		l.pending = l.pending[n:]
+		return batch
 	}
-	return true
+	batch := l.pending
+	l.pending, l.spare = l.spare, nil
+	return batch
+}
+
+// recycle keeps a committed batch's array as the spare pending slice.
+func (l *StreamLog) recycle(batch []pendingMessage) {
+	if cap(batch) > 1<<16 {
+		return
+	}
+	clear(batch)
+	l.mu.Lock()
+	if l.spare == nil {
+		l.spare = batch[:0]
+	}
+	l.mu.Unlock()
 }
 
 func (l *StreamLog) segmentLimitLocked() int64 {
@@ -695,7 +799,8 @@ func (l *StreamLog) filterBytesLocked() int {
 	return DefaultStreamFilterBytes
 }
 
-func (l *StreamLog) encodeChunk(c *streamChunk, batch []pendingMessage) []byte {
+// encodeChunk encodes a chunk of messages into *buf.
+func (l *StreamLog) encodeChunk(c *streamChunk, batch []pendingMessage, buf *[]byte) []byte {
 	var filter []byte
 	for _, p := range batch {
 		if p.filter == "" {
@@ -709,39 +814,57 @@ func (l *StreamLog) encodeChunk(c *streamChunk, batch []pendingMessage) []byte {
 	}
 	c.filter = filter
 	dataLen := 0
-	writers := map[string]uint64{}
+	var writers map[string]uint64
 	for _, p := range batch {
 		dataLen += 4 + len(p.payload)
 		if p.ref != "" {
+			if writers == nil {
+				writers = map[string]uint64{}
+			}
 			writers[p.ref] = max(writers[p.ref], p.seq)
 		}
 	}
-	data := make([]byte, 0, dataLen)
+	if len(writers) > 0 {
+		dataLen += 2
+		for ref := range writers {
+			dataLen += 2 + len(ref) + 8
+		}
+	}
+	b := growChunkBuf(buf, chunkHeaderLen+len(filter)+dataLen)[:chunkHeaderLen]
+	b = append(b, filter...)
 	for _, p := range batch {
-		data = binary.BigEndian.AppendUint32(data, uint32(len(p.payload)))
-		data = append(data, p.payload...)
+		b = binary.BigEndian.AppendUint32(b, uint32(len(p.payload)))
+		b = append(b, p.payload...)
 	}
 	if len(writers) > 0 {
 		c.writers = true
-		data = binary.BigEndian.AppendUint16(data, uint16(len(writers)))
+		b = binary.BigEndian.AppendUint16(b, uint16(len(writers)))
 		for _, ref := range sortedRefs(writers) {
-			data = binary.BigEndian.AppendUint16(data, uint16(len(ref)))
-			data = append(data, ref...)
-			data = binary.BigEndian.AppendUint64(data, writers[ref])
+			b = binary.BigEndian.AppendUint16(b, uint16(len(ref)))
+			b = append(b, ref...)
+			b = binary.BigEndian.AppendUint64(b, writers[ref])
 		}
 	}
-	return encodeChunkData(c, filter, data)
+	return finishChunk(c, b, len(filter))
 }
 
 // encodeChunkData encodes a chunk with its filter and data.
 func encodeChunkData(c *streamChunk, filter, data []byte) []byte {
 	buf := make([]byte, chunkHeaderLen, chunkHeaderLen+len(filter)+len(data))
+	buf = append(buf, filter...)
+	buf = append(buf, data...)
+	return finishChunk(c, buf, len(filter))
+}
+
+// finishChunk fills in the header of a chunk encoded after it in buf.
+func finishChunk(c *streamChunk, buf []byte, filterLen int) []byte {
+	clear(buf[:chunkHeaderLen])
 	binary.BigEndian.PutUint32(buf[0:4], streamMagic)
 	binary.BigEndian.PutUint64(buf[8:16], c.first)
 	binary.BigEndian.PutUint32(buf[16:20], c.count)
 	binary.BigEndian.PutUint64(buf[20:28], uint64(c.timestamp))
-	binary.BigEndian.PutUint32(buf[28:32], uint32(len(data)))
-	binary.BigEndian.PutUint16(buf[32:34], uint16(len(filter)))
+	binary.BigEndian.PutUint32(buf[28:32], uint32(len(buf)-chunkHeaderLen-filterLen))
+	binary.BigEndian.PutUint16(buf[32:34], uint16(filterLen))
 	var flags uint16
 	if c.unfiltered {
 		flags |= chunkUnfiltered
@@ -753,8 +876,6 @@ func encodeChunkData(c *streamChunk, filter, data []byte) []byte {
 		flags |= chunkWriters
 	}
 	binary.BigEndian.PutUint16(buf[34:36], flags)
-	buf = append(buf, filter...)
-	buf = append(buf, data...)
 	binary.BigEndian.PutUint32(buf[4:8], crc32.Checksum(buf[8:], crcTable))
 	return buf
 }
@@ -917,6 +1038,8 @@ type StreamReader struct {
 	buf    []StreamMessage
 	file   *os.File
 	path   string
+	raw    bool
+	held   *[]byte // the pooled buffer of the last chunk read
 }
 
 // NewReader returns a reader starting at offset; an offset before the start
@@ -924,6 +1047,12 @@ type StreamReader struct {
 func (l *StreamLog) NewReader(offset uint64, filter *StreamFilter) *StreamReader {
 	return &StreamReader{l: l, next: offset, filter: filter}
 }
+
+// RawMessages makes the reader return messages published as raw AMQP 1.0
+// unparsed: only their routing and AMQP10.Raw are set, and Raw is only valid
+// until the next call to NextChunk (or Close). For readers that forward the
+// bytes as they are, such as stream protocol consumers.
+func (r *StreamReader) RawMessages() { r.raw = true }
 
 // ErrStreamClosed is returned by Next once the log is closed.
 var ErrStreamClosed = errors.New("store: stream closed")
@@ -966,6 +1095,7 @@ type StreamChunk struct {
 // filter, waiting until one is committed or stop is closed (then it returns
 // nil and no error). Tracking chunks are skipped.
 func (r *StreamReader) NextChunk(stop <-chan struct{}) (*StreamChunk, error) {
+	r.release()
 	for {
 		l := r.l
 		l.mu.Lock()
@@ -1015,8 +1145,10 @@ func (r *StreamReader) readChunk(path string, c streamChunk) ([]StreamMessage, e
 		}
 		r.file, r.path = f, path
 	}
-	rec, err := readChunkData(r.file, c)
+	r.held = getChunkBuf()
+	rec, err := readChunkData(r.file, c, r.held)
 	if err != nil {
+		r.release()
 		return nil, err
 	}
 	out := make([]StreamMessage, 0, c.count)
@@ -1028,18 +1160,28 @@ func (r *StreamReader) readChunk(path string, c streamChunk) ([]StreamMessage, e
 		if len(rec) < 4+n {
 			return nil, fmt.Errorf("store: corrupt stream chunk at offset %d", c.first)
 		}
-		e, ok := decodeMessage(rec[4 : 4+n])
+		e, ok := decodeMessageWith(rec[4:4+n], r.raw)
 		if !ok {
 			return nil, fmt.Errorf("store: corrupt stream message at offset %d", c.first+uint64(i))
 		}
 		out = append(out, StreamMessage{Offset: c.first + uint64(i), Message: e.Message})
 		rec = rec[4+n:]
 	}
+	if !r.raw {
+		r.release() // the messages were copied out
+	}
 	return out, nil
 }
 
-// Close releases the reader's file.
+// release returns the buffer of the last chunk read to the pool.
+func (r *StreamReader) release() {
+	putChunkBuf(r.held)
+	r.held = nil
+}
+
+// Close releases the reader's file and buffer.
 func (r *StreamReader) Close() {
+	r.release()
 	if r.file != nil {
 		r.file.Close()
 		r.file, r.path = nil, ""
@@ -1050,10 +1192,11 @@ func (r *StreamReader) Close() {
 // return ErrStreamClosed.
 func (l *StreamLog) Close() error {
 	l.mu.Lock()
-	if l.closed {
+	if l.closed || l.closing {
 		l.mu.Unlock()
 		return nil
 	}
+	l.closing = true
 	l.mu.Unlock()
 	close(l.stop)
 	<-l.done

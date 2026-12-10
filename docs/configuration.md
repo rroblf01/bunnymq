@@ -177,7 +177,8 @@ The data directory contains:
 `sync_writes` controls whether persistent messages are fsynced before the
 publisher confirm is sent. Fsyncs are batched across publishers and queues
 (group commit), so keeping it enabled costs little throughput; disable it only
-for disposable data.
+for disposable data. Streams are never fsynced before the confirm, as in RabbitMQ:
+their data is handed to the operating system, which writes it out.
 
 ## Docker
 

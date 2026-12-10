@@ -100,24 +100,28 @@ consumer, for example.
 
 ## Performance snapshot
 
-`make perf` runs RabbitMQ's own load generator, PerfTest, against BunnyMQ and
-RabbitMQ 4.3.8 with the same scenarios and 4 CPUs each. On a 12-core development
-machine with an NVMe disk, 1 KB messages:
+`make perf` runs RabbitMQ's own load generators, PerfTest and stream-perf-test,
+against BunnyMQ and RabbitMQ 4.3.8 with the same scenarios and 4 CPUs each. On
+a 12-core development machine with an NVMe disk, 1 KB messages:
 
 | Scenario | BunnyMQ | RabbitMQ 4.3.8 |
 | --- | --- | --- |
-| Transient, 1 producer / 1 consumer | 107k msg/s, 95 µs | 92k msg/s, 6 ms |
-| Persistent with confirms, 1 / 1 | 59k msg/s, 145 µs | 46k msg/s, 1.7 ms |
-| Persistent with confirms, 4 queues, 4 / 4 | 122k msg/s | 70k msg/s |
-| Fill a 300k persistent backlog | 65k msg/s | 41k msg/s |
-| Drain it | 135k msg/s | 60k msg/s |
-| Memory, idle | 5.5 MiB | 159 MiB |
-| Memory with the 300k backlog queued | 118 MiB | 202 MiB |
+| Transient, 1 producer / 1 consumer | 108k msg/s, 99 µs | 94k msg/s, 5 ms |
+| Persistent with confirms, 1 / 1 | 82k msg/s, 138 µs | 47k msg/s, 1.6 ms |
+| Persistent with confirms, 4 queues, 4 / 4 | 79k msg/s | 69k msg/s |
+| Stream queue over AMQP 0-9-1, 1 / 1 | 84k / 81k msg/s | 61k / 42k msg/s |
+| Stream protocol (stream-perf-test), 1 / 1 | 339k msg/s | 343k msg/s |
+| Fill a 300k persistent backlog | 37k msg/s | 30k msg/s |
+| Drain it | 194k msg/s | 61k msg/s |
+| Memory, idle | 5.6 MiB | 170 MiB |
+| Memory, 15 s after the load | 72 MiB | 215 MiB |
+| Memory with the 300k backlog queued | 136 MiB | 191 MiB |
 
 Latencies are consumer medians. Persistent scenarios depend on the disk's fsync
-latency and vary between runs. The image is under 10 MB. These numbers are a
-starting point, not a guarantee: run `test/perf/run.sh` on the hardware and
-workload you care about.
+latency and vary between runs. Memory is what `docker stats` reports, which
+includes kernel memory charged for the page cache of the files written. The
+image is under 10 MB. These numbers are a starting point, not a guarantee: run
+`test/perf/run.sh` on the hardware and workload you care about.
 
 ## Development
 
