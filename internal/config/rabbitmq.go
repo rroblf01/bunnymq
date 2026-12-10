@@ -27,17 +27,18 @@ const (
 	PluginSTOMP      = "rabbitmq_stomp"
 	PluginWebMQTT    = "rabbitmq_web_mqtt"
 	PluginWebSTOMP   = "rabbitmq_web_stomp"
+	PluginStream     = "rabbitmq_stream"
 )
 
 // DefaultPlugins is the plugin set used when no enabled_plugins file or
 // RABBITMQ_ENABLED_PLUGINS variable says otherwise: every protocol BunnyMQ
 // implements is enabled.
-var DefaultPlugins = []string{PluginManagement, PluginPrometheus, PluginMQTT, PluginSTOMP, PluginWebMQTT, PluginWebSTOMP}
+var DefaultPlugins = []string{PluginManagement, PluginPrometheus, PluginMQTT, PluginSTOMP, PluginWebMQTT, PluginWebSTOMP, PluginStream}
 
 // supportedPlugins also lists plugins whose functionality is built in.
 var supportedPlugins = map[string]bool{
 	PluginManagement: true, PluginPrometheus: true, PluginMQTT: true, PluginSTOMP: true,
-	PluginWebMQTT: true, PluginWebSTOMP: true,
+	PluginWebMQTT: true, PluginWebSTOMP: true, PluginStream: true,
 	"rabbitmq_management_agent": true, "rabbitmq_amqp1_0": true, "rabbitmq_web_dispatch": true,
 }
 
@@ -228,6 +229,31 @@ func applyRabbitKey(cfg *Config, key, value string, seen map[string]bool) error 
 		cfg.STOMPVHost = value
 	case strings.HasPrefix(key, "stomp."):
 		cfg.warn("unsupported STOMP setting %s ignored", key)
+
+	case key == "stream.listeners.tcp", strings.HasPrefix(key, "stream.listeners.tcp."):
+		return listener(&cfg.StreamListen, "stream")
+	case key == "stream.listeners.ssl", strings.HasPrefix(key, "stream.listeners.ssl."):
+		return listener(&cfg.StreamTLSListen, "streams")
+	case key == "stream.advertised_host":
+		cfg.StreamAdvertisedHost = value
+	case key == "stream.advertised_port":
+		n, err := strconv.Atoi(value)
+		if err != nil || n < 1 || n > 65535 {
+			return fmt.Errorf("invalid stream.advertised_port %q", value)
+		}
+		cfg.StreamAdvertisedPort = n
+	case key == "stream.frame_max", key == "stream.heartbeat":
+		n, err := strconv.ParseUint(value, 10, 32)
+		if err != nil {
+			return fmt.Errorf("invalid %s %q", key, value)
+		}
+		if key == "stream.frame_max" {
+			cfg.StreamFrameMax = uint32(n)
+		} else {
+			cfg.StreamHeartbeat = uint32(n)
+		}
+	case strings.HasPrefix(key, "stream."):
+		cfg.warn("unsupported stream setting %s ignored", key)
 
 	case key == "web_stomp.tcp.port":
 		return port(&cfg.WebSTOMPListen)
@@ -487,6 +513,9 @@ func applyPlugins(cfg *Config, plugins []string) {
 	}
 	if !enabled[PluginWebMQTT] {
 		cfg.WebMQTTListen = ""
+	}
+	if !enabled[PluginStream] {
+		cfg.StreamListen, cfg.StreamTLSListen = "", ""
 	}
 	if !enabled[PluginWebSTOMP] {
 		cfg.WebSTOMPListen = ""

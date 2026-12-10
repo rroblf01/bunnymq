@@ -628,6 +628,16 @@ func (v *VHost) publish(exchangeName, routingKey string, msg *model.Message, d *
 	return res, nil
 }
 
+// Route returns the queues a message published to an exchange with a
+// routing key would reach (the stream protocol's route command).
+func (v *VHost) Route(exchange, routingKey string) ([]*Queue, *Error) {
+	ex, ok := v.Exchange(exchange)
+	if !ok {
+		return nil, errf(CodeNotFound, "no exchange '%s' in vhost '%s'", exchange, v.Name)
+	}
+	return v.route(ex, routingKey, nil), nil
+}
+
 func (v *VHost) route(ex *Exchange, routingKey string, headers model.Table) []*Queue {
 	r := router{key: routingKey, headers: headers}
 	r.visit(ex, 0)

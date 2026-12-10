@@ -32,7 +32,8 @@ the size of RabbitMQ's plugin ecosystem.
 These are not part of the v1.0 contract. They are listed here so applications
 can make an informed decision instead of assuming plugin parity.
 
-- Clustering, replicated queues, quorum queues with Raft and stream queues.
+- Clustering, replicated queues and quorum queues with Raft (stream queues
+  and the stream protocol run on a single node).
 - Federation, shovel and arbitrary RabbitMQ plugins.
 - AMQP 0-10, MQTT 3.1 (`MQIsdp`) and Web-STOMP/Web-MQTT protocol extensions
   beyond the WebSocket transport.

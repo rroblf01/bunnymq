@@ -1,6 +1,6 @@
 # Compatibility
 
-BunnyMQ speaks four protocols over one shared exchange/queue model. The goal is
+BunnyMQ speaks five protocols over one shared exchange/queue model. The goal is
 drop-in compatibility with a single RabbitMQ node for applications using these
 protocols, not compatibility with RabbitMQ's clustering, federation or plugin
 ecosystem.
@@ -15,6 +15,7 @@ ecosystem.
 | MQTT 3.1.1 | Implemented |
 | MQTT 5.0 (properties, reason codes, sessions, retained, shared subscriptions) | Implemented |
 | STOMP 1.0/1.1/1.2 | Implemented |
+| RabbitMQ stream protocol (port 5552, super streams, single active consumer) | Implemented |
 | Web-STOMP and Web-MQTT | Implemented |
 | TLS for AMQP and WebSocket | Implemented |
 | Management HTTP API and UI | Implemented (RabbitMQ response format) |
@@ -145,8 +146,8 @@ Known limitations:
   semantics (delivery limits, consumer timeouts) but there is no Raft
   replication.
 - `channel.flow` pauses/resumes delivery but is otherwise a compatibility shim.
-- Stream queues are reachable over AMQP 0-9-1, AMQP 1.0 and STOMP, not over
-  the binary stream protocol (port 5552), and run on a single node.
+- Stream queues are reachable over AMQP 0-9-1, AMQP 1.0, STOMP and the
+  stream protocol (port 5552), and run on a single node.
 - `x-queue-mode=lazy` is accepted and has no extra effect: as with RabbitMQ's
   classic queues v2, every queue keeps at most 2048 messages (8 MiB) in memory
   and pages the rest of its backlog to disk. Priority queues keep one FIFO
@@ -371,10 +372,13 @@ segment files (`streams/` in the data directory). As in RabbitMQ 4.3:
   `x-stream-filter-size-bytes`, `x-initial-cluster-size` and
   `x-queue-leader-locator` are refused with RabbitMQ's errors. The `max-age`
   and `stream-max-segment-size-bytes` policy keys apply too.
+- `x-stream-max-segment-size-bytes` is between 4096 and 3000000000, with
+  RabbitMQ's errors.
 - Messages are written in chunks; a chunk never makes its segment much larger
-  than the segment size, and each new segment uses up one offset (osiris'
-  tracking chunk). Retention removes whole segments from the start, by size or
-  by age, keeping the active one.
+  than the segment size. Each new segment starts with a tracking chunk (the
+  offsets consumers stored and the publishers' last sequences), which uses up
+  one offset, as in osiris. Retention removes whole segments from the start,
+  by size or by age, keeping the active one.
 - Consumers need a prefetch and manual acknowledgements. `x-stream-offset`
   takes `first`, `last` (the start of the last chunk), `next` (the default), an
   offset, a timestamp or an interval such as `1h`; deliveries carry the
@@ -393,10 +397,60 @@ segment files (`streams/` in the data directory). As in RabbitMQ 4.3:
   `x-stream-filter` (comma-separated) and `x-stream-match-unfiltered` headers
   and need `ack:client` and a `prefetch-count`.
 
+## Stream protocol
+
+The `rabbitmq_stream` plugin's binary protocol listens on port 5552
+(`stream.listeners.tcp`, and 5551 with TLS), enabled by default as are the other
+protocols, and gated by `enabled_plugins` like RabbitMQ's. Checked frame by
+frame against RabbitMQ 4.3:
+
+- The handshake (peer properties, SASL PLAIN, AMQPLAIN and ANONYMOUS, tune,
+  open) and the response codes of every command. The peer properties announce
+  RabbitMQ's version, as clients enable features by it. `Metadata` and `Open`
+  advertise the host name and listener port, or `stream.advertised_host` and
+  `stream.advertised_port`.
+- `Create` maps its arguments to queue arguments as RabbitMQ's stream manager
+  does (unknown keys ignored, a number that does not parse closes the
+  connection); `Delete`, `Metadata` (this node is the leader, without
+  replicas), `StreamStats` (first, last and committed chunk ids and the
+  committed offset) and `MetadataUpdate` to publishers and subscribers when a
+  stream goes away.
+- Publishing (`Publish` v1 and v2 with a filter value): messages are stored as
+  published and read back unchanged; AMQP 0-9-1, AMQP 1.0 and STOMP consumers
+  see them routed through the default exchange to the stream. Named publishers
+  are deduplicated by publishing id, also after a restart (`QueryPublisherSequence`).
+  Confirms and `PublishError` follow RabbitMQ's.
+- Subscriptions read by chunks with RabbitMQ's chunk header (CRC-32 of the
+  data); credit counts chunks. Offset specifications `first`, `last`, `next`,
+  an offset and a timestamp; `filter.N` and `match-unfiltered` properties;
+  `Deliver` v2 (with the committed chunk id) once the client announces it in
+  `ExchangeCommandVersions`. Messages published over other protocols are read
+  in the AMQP 1.0 form RabbitMQ stores: header with `first-acquirer`, then
+  `x-routing-key` and `x-exchange` annotations.
+- `StoreOffset` writes a tracking chunk (it uses up an offset, as in
+  RabbitMQ) and `QueryOffset` reads it, also after a restart.
+- Single active consumer (`single-active-consumer` and `name`): the first
+  subscription of a group is active; `ConsumerUpdate` tells a subscription it
+  is active and it starts at the offset its response gives. On super stream
+  partitions (`super-stream`) the active subscription is the partition's index
+  modulo the group's size, and the previous one is deactivated first.
+- Super streams: `CreateSuperStream` creates the partitions (with
+  `x-queue-leader-locator: balanced`), a direct exchange with
+  `x-super-stream: true` and bindings with `x-stream-partition-order`;
+  `Route`, `Partitions` and `DeleteSuperStream` as RabbitMQ.
+
+Differences: there is a single node, so `Metadata` lists no replicas.
+RabbitMQ sometimes holds back new chunks from a subscription that has used much
+of its credit; BunnyMQ delivers while credit remains (clients top up credit
+after each chunk). Command 31, which RabbitMQ 4.3 announces, is not implemented
+or announced. `Create` refuses an `x-max-age` that does not parse, which
+RabbitMQ's stream manager accepts. Annotations from AMQP 0-9-1 `x-` headers are
+written in key order, not in header order. Stream protocol connections are
+listed with the other connections in the management API.
+
 ## Not implemented
 
-- Clustering, mirrors, quorum queues with Raft, the binary stream protocol and
-  super streams.
+- Clustering, mirrors and quorum queues with Raft.
 - Federation and shovel.
 - OAuth, LDAP and external identity providers.
 - Arbitrary RabbitMQ plugins (the delayed message exchange is built in).
@@ -408,13 +462,16 @@ These are intentionally outside the single-node compatibility contract.
 
 ## Differential testing
 
-`test/compat/differential/` starts BunnyMQ and RabbitMQ 4.3.8 (management, MQTT
-and STOMP plugins enabled), runs the same AMQP 0-9-1, MQTT, STOMP and AMQP 1.0
+`test/compat/differential/` starts BunnyMQ and RabbitMQ 4.3.8 (management, MQTT,
+STOMP and stream plugins enabled), runs the same AMQP 0-9-1, MQTT, STOMP and AMQP 1.0
 scenarios against both brokers, and compares normalized message metadata and
 bodies. `http-diff` sends the same management API requests to both and compares
 status codes and response bodies. `amqp10-diff` runs RabbitMQ's AMQP 1.0
 Python client (management node, addresses, outcomes, conversion to and from
-AMQP 0-9-1) against both. `delayed-diff` compares the delayed message
+AMQP 0-9-1) against both. `stream-proto-diff` drives the stream protocol with
+raw frames (handshake, streams, publishing and deduplication, subscriptions,
+offsets, filtering, conversion, single active consumer and super streams).
+`delayed-diff` compares the delayed message
 exchange with RabbitMQ 4.2 running the plugin's 4.2.0 release, which does not
 load on 4.3.
 
@@ -435,3 +492,4 @@ been run with:
 - Python `stomp.py` 8.1.0
 - Node `rhea` 3.0.1 (AMQP 1.0)
 - Python `rabbitmq-amqp-python-client` 1.0.2 (AMQP 1.0, RabbitMQ 4 client)
+- Python `rstream` 1.1.1 (stream protocol, super streams)

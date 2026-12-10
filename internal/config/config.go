@@ -27,9 +27,13 @@ type Config struct {
 	MQTTTLSListen  string `json:"mqtt_tls_listen"`
 	STOMPListen    string `json:"stomp_listen"`
 	STOMPTLSListen string `json:"stomp_tls_listen"`
-	MGMTListen     string `json:"mgmt_listen"`
-	WebSTOMPListen string `json:"web_stomp_listen"`
-	WebMQTTListen  string `json:"web_mqtt_listen"`
+	// StreamListen and StreamTLSListen serve the RabbitMQ stream protocol
+	// (the rabbitmq_stream plugin, ports 5552 and 5551).
+	StreamListen    string `json:"stream_listen"`
+	StreamTLSListen string `json:"stream_tls_listen"`
+	MGMTListen      string `json:"mgmt_listen"`
+	WebSTOMPListen  string `json:"web_stomp_listen"`
+	WebMQTTListen   string `json:"web_mqtt_listen"`
 	// PrometheusListen serves RabbitMQ-compatible metrics (rabbitmq_*), as
 	// the rabbitmq_prometheus plugin does on port 15692.
 	PrometheusListen    string `json:"prometheus_listen"`
@@ -59,6 +63,14 @@ type Config struct {
 	// infinity).
 	MQTTPrefetch         int    `json:"mqtt_prefetch"`
 	MQTTMaxSessionExpiry uint32 `json:"mqtt_max_session_expiry_interval_seconds"`
+	// Stream protocol settings: the host and port Metadata advertises
+	// (stream.advertised_host and stream.advertised_port; the host name and
+	// the listener's port when empty), and the frame size and heartbeat
+	// offered in Tune (stream.frame_max, stream.heartbeat).
+	StreamAdvertisedHost string `json:"stream_advertised_host"`
+	StreamAdvertisedPort int    `json:"stream_advertised_port"`
+	StreamFrameMax       uint32 `json:"stream_frame_max"`
+	StreamHeartbeat      uint32 `json:"stream_heartbeat"`
 
 	ClusterName     string `json:"cluster_name"`
 	PasswordHashing string `json:"password_hashing_module"`
@@ -142,6 +154,10 @@ func Default() *Config {
 		MQTTTLSListen:        ":8883",
 		STOMPListen:          ":61613",
 		STOMPTLSListen:       ":61614",
+		StreamListen:         ":5552",
+		StreamTLSListen:      ":5551",
+		StreamFrameMax:       1048576,
+		StreamHeartbeat:      60,
 		MGMTListen:           ":15672",
 		WebSTOMPListen:       ":15674",
 		WebMQTTListen:        ":15675",
@@ -289,6 +305,8 @@ func applyEnv(cfg *Config) {
 	set("BUNNYMQ_MQTT_TLS_LISTEN", &cfg.MQTTTLSListen)
 	set("BUNNYMQ_STOMP_LISTEN", &cfg.STOMPListen)
 	set("BUNNYMQ_STOMP_TLS_LISTEN", &cfg.STOMPTLSListen)
+	set("BUNNYMQ_STREAM_LISTEN", &cfg.StreamListen)
+	set("BUNNYMQ_STREAM_TLS_LISTEN", &cfg.StreamTLSListen)
 	set("BUNNYMQ_MGMT_LISTEN", &cfg.MGMTListen)
 	set("BUNNYMQ_WEB_STOMP_LISTEN", &cfg.WebSTOMPListen)
 	set("BUNNYMQ_WEB_MQTT_LISTEN", &cfg.WebMQTTListen)

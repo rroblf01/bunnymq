@@ -72,6 +72,12 @@ func appendPayload(buf []byte, e model.Entry) []byte {
 	}
 	buf = appendStr(buf, e.Message.Exchange)
 	buf = appendStr(buf, e.Message.RoutingKey)
+	if a := e.Message.AMQP10; a != nil && a.Raw != nil {
+		// Everything else is parsed from the raw message again.
+		buf = appendProperties(buf, &model.Properties{})
+		buf = appendBytes(buf, nil)
+		return appendExtension(buf, e.Message)
+	}
 	buf = appendProperties(buf, &e.Message.Properties)
 	if a := e.Message.AMQP10; a != nil && a.BodyInBare {
 		buf = appendBytes(buf, nil) // the body is stored once, in the AMQP 1.0 message
@@ -168,14 +174,22 @@ const (
 	extDeliveryCount = 1
 	extAMQP10        = 2
 	extMQTT          = 4
+	extRaw           = 8
 )
+
+// DecodeRawMessage rebuilds a message from the bytes a stream protocol
+// client published (model.AMQP10.Raw); the AMQP 1.0 package sets it.
+var DecodeRawMessage func(raw []byte) *model.Message
 
 func appendExtension(b []byte, m *model.Message) []byte {
 	var flags byte
 	if m.DeliveryCount != 0 {
 		flags |= extDeliveryCount
 	}
-	if m.AMQP10 != nil {
+	raw := m.AMQP10 != nil && m.AMQP10.Raw != nil
+	if raw {
+		flags |= extRaw
+	} else if m.AMQP10 != nil {
 		flags |= extAMQP10
 	}
 	if m.MQTT != nil {
@@ -188,7 +202,9 @@ func appendExtension(b []byte, m *model.Message) []byte {
 	if flags&extDeliveryCount != 0 {
 		b = binary.AppendUvarint(b, uint64(m.DeliveryCount))
 	}
-	if a := m.AMQP10; a != nil {
+	if raw {
+		b = appendBytes(b, m.AMQP10.Raw)
+	} else if a := m.AMQP10; a != nil {
 		var hf byte
 		if a.HasHeader {
 			hf |= 1
@@ -232,12 +248,32 @@ func (d *decoder) extension(m *model.Message) {
 	if flags&extAMQP10 != 0 {
 		d.amqp10(m)
 	}
+	if flags&extRaw != 0 {
+		if raw := d.bytes(); d.err == nil {
+			rebuildRaw(m, raw)
+		}
+	}
 	if flags&extMQTT != 0 && d.err == nil {
 		q := &model.MQTT{Props: d.bytes()}
 		q.Expiry = d.varint()
 		q.Published = d.varint()
 		m.MQTT = q
 	}
+}
+
+// rebuildRaw replaces m by the message parsed from raw, keeping its routing
+// and delivery count.
+func rebuildRaw(m *model.Message, raw []byte) {
+	var nm *model.Message
+	if DecodeRawMessage != nil {
+		nm = DecodeRawMessage(raw)
+	}
+	if nm == nil {
+		nm = &model.Message{Body: raw, AMQP10: &model.AMQP10{Priority: -1, TTL: -1}}
+	}
+	nm.AMQP10.Raw = raw
+	nm.Exchange, nm.RoutingKey, nm.DeliveryCount = m.Exchange, m.RoutingKey, m.DeliveryCount
+	*m = *nm
 }
 
 func (d *decoder) amqp10(m *model.Message) {

@@ -338,11 +338,16 @@ def scenario_management(host):
     q = name("mgmt")
     declare_stream(ch, q, **{"x-max-age": "1h"})
     publish(ch, q, 4)
-    time.sleep(6)
-    r = urllib.request.Request(f"http://{host}:15672/api/queues/%2F/{q}")
-    r.add_header("Authorization", "Basic " + base64.b64encode(b"guest:guest").decode())
-    with urllib.request.urlopen(r) as res:
-        info = json.load(res)
+    # RabbitMQ reports the counts once its metrics are collected (5 to 10 s).
+    end = time.time() + 25
+    while True:
+        time.sleep(1)
+        r = urllib.request.Request(f"http://{host}:15672/api/queues/%2F/{q}")
+        r.add_header("Authorization", "Basic " + base64.b64encode(b"guest:guest").decode())
+        with urllib.request.urlopen(r) as res:
+            info = json.load(res)
+        if info.get("messages") is not None or time.time() > end:
+            break
     ch.queue_delete(q)
     c.close()
     out = {k: info.get(k) for k in ("type", "durable", "auto_delete", "exclusive", "arguments", "messages",

@@ -49,7 +49,7 @@ LABEL org.opencontainers.image.title="BunnyMQ" \
 
 # Like the official image, the entrypoint starts as root, hands the volume to
 # the rabbitmq user and drops privileges before starting the broker.
-EXPOSE 5672 5671 1883 8883 61613 61614 15672 15674 15675 15692
+EXPOSE 5672 5671 5552 5551 1883 8883 61613 61614 15672 15674 15675 15692
 VOLUME ["/var/lib/rabbitmq"]
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \

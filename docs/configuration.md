@@ -29,13 +29,16 @@ RabbitMQ's. Supported keys:
 | `mqtt.listeners.tcp.*`, `mqtt.listeners.ssl.*`, `mqtt.vhost` | MQTT |
 | `mqtt.prefetch` (default 10), `mqtt.max_session_expiry_interval_seconds` (default 86400, `infinity`) | Unacknowledged QoS 1 deliveries per MQTT connection and the session expiry cap |
 | `stomp.listeners.tcp.*`, `stomp.listeners.ssl.*`, `stomp.default_vhost` | STOMP |
+| `stream.listeners.tcp.*`, `stream.listeners.ssl.*` | Stream protocol (5552, 5551) |
+| `stream.advertised_host`, `stream.advertised_port` | Address `Metadata` and `Open` advertise (default: the host name and listener port) |
+| `stream.frame_max` (default 1048576), `stream.heartbeat` (seconds, default 60) | Stream protocol tuning |
 | `web_stomp.tcp.port`/`ip`, `web_mqtt.tcp.port`/`ip` | WebSocket listeners |
 | `default_user`, `default_pass`, `default_vhost`, `default_user_tags.*`, `default_permissions.*` | Bootstrap user and vhost |
 | `loopback_users`, `loopback_users.*` | Users limited to loopback connections |
 | `heartbeat`, `frame_max`, `channel_max`, `max_message_size` | Connection tuning |
 | `password_hashing_module` | `rabbit_password_hashing_sha256`, `_sha512` or `_md5` |
 | `cluster_name`, `load_definitions`, `log.console.level`, `log.default.level` | Node settings |
-| `anonymous_login_user` (default `guest`, `none` disables), `anonymous_login_pass` | AMQP 1.0 SASL ANONYMOUS credentials |
+| `anonymous_login_user` (default `guest`, `none` disables), `anonymous_login_pass` | AMQP 1.0 and stream protocol SASL ANONYMOUS credentials |
 | `deprecated_features.permit.amqp_address_v1` | Accept RabbitMQ 3 AMQP 1.0 addresses (`/queue/q`, `/exchange/x/key`, `/topic/key`) |
 | `consumer_timeout` (ms, default 1800000), `consumer_timeout_response` (`notify_consumer` or `close_channel`) | Quorum queue consumer timeouts |
 | `vm_memory_high_watermark.relative`/`.absolute`, `disk_free_limit.absolute`/`.relative` | Resource alarm thresholds (default 0.6 of the memory and 50 MB, as RabbitMQ; sizes accept `MB`, `GiB`, ... units) |
@@ -52,7 +55,7 @@ stops the broker from starting.
 protocols, exactly like RabbitMQ: without `rabbitmq_mqtt` the MQTT listener is
 not started, and so on. When neither is present every implemented plugin is
 enabled: `rabbitmq_management`, `rabbitmq_prometheus`, `rabbitmq_mqtt`,
-`rabbitmq_stomp`, `rabbitmq_web_mqtt` and `rabbitmq_web_stomp`.
+`rabbitmq_stomp`, `rabbitmq_web_mqtt`, `rabbitmq_web_stomp` and `rabbitmq_stream`.
 `rabbitmq_management_agent`, `rabbitmq_amqp1_0` and `rabbitmq_web_dispatch` are
 built in. Other plugins are reported as unsupported and ignored.
 
@@ -77,6 +80,8 @@ built in. Other plugins are reported as unsupported and ignored.
   "mqtt_tls_listen": "0.0.0.0:8883",
   "stomp_listen": "0.0.0.0:61613",
   "stomp_tls_listen": "0.0.0.0:61614",
+  "stream_listen": "0.0.0.0:5552",
+  "stream_tls_listen": "0.0.0.0:5551",
   "mgmt_listen": "0.0.0.0:15672",
   "web_stomp_listen": "0.0.0.0:15674",
   "web_mqtt_listen": "0.0.0.0:15675",
@@ -114,6 +119,8 @@ Set a listener to `""` to disable it.
 | `BUNNYMQ_MQTT_TLS_LISTEN` | `0.0.0.0:8883` |
 | `BUNNYMQ_STOMP_LISTEN` | `0.0.0.0:61613` |
 | `BUNNYMQ_STOMP_TLS_LISTEN` | `0.0.0.0:61614` |
+| `BUNNYMQ_STREAM_LISTEN` | `0.0.0.0:5552` |
+| `BUNNYMQ_STREAM_TLS_LISTEN` | `0.0.0.0:5551` |
 | `BUNNYMQ_MGMT_LISTEN` | `0.0.0.0:15672` |
 | `BUNNYMQ_WEB_STOMP_LISTEN` | `0.0.0.0:15674` |
 | `BUNNYMQ_WEB_MQTT_LISTEN` | `0.0.0.0:15675` |

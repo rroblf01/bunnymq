@@ -85,6 +85,10 @@ type AMQP10 struct {
 	// StreamFilter is the x-stream-filter-value message annotation, read when
 	// the message is appended to a stream (not stored).
 	StreamFilter string
+	// Raw is the message exactly as a stream protocol client published it,
+	// delivered unchanged to stream protocol consumers (nil otherwise). Only
+	// Raw is stored: the other fields are parsed from it again.
+	Raw []byte
 }
 
 // Decimal is the AMQP decimal field type.

@@ -16,6 +16,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -30,6 +31,7 @@ import (
 	"github.com/rroblf01/bunnymq/internal/mqtt"
 	"github.com/rroblf01/bunnymq/internal/stomp"
 	"github.com/rroblf01/bunnymq/internal/store"
+	"github.com/rroblf01/bunnymq/internal/stream"
 	"github.com/rroblf01/bunnymq/internal/sysinfo"
 	"github.com/rroblf01/bunnymq/internal/transport"
 	"github.com/rroblf01/bunnymq/internal/websocket"
@@ -233,6 +235,12 @@ func runServe(cfgPath string) {
 	mqttSrv := &mqtt.Server{Broker: b, VHost: vhostOr(cfg.MQTTVHost, cfg.DefaultVHost), Version: version, Log: logger,
 		MaxInflight: cfg.MQTTPrefetch, MaxSessionExpiry: cfg.MQTTMaxSessionExpiry}
 	stompSrv := &stomp.Server{Broker: b, VHost: vhostOr(cfg.STOMPVHost, cfg.DefaultVHost), Version: version, Log: logger}
+	streamSrv := &stream.Server{
+		Broker: b, Log: logger, RabbitMQVersion: amqp10.RabbitMQVersion,
+		AdvertisedHost: cfg.StreamAdvertisedHost, AdvertisedPort: cfg.StreamAdvertisedPort, Port: listenPort(cfg.StreamListen),
+		FrameMax: cfg.StreamFrameMax, Heartbeat: cfg.StreamHeartbeat,
+		AnonymousUser: cfg.AnonymousLoginUser, AnonymousPass: cfg.AnonymousLoginPass,
+	}
 
 	var wg sync.WaitGroup
 	var startErr error
@@ -258,10 +266,12 @@ func runServe(cfgPath string) {
 	listen("amqp", cfg.AMQPListen, nil, transport.ServeAMQP(amqpSrv, amqp10Srv.Serve, logger))
 	listen("mqtt", cfg.MQTTListen, nil, transport.ServePlain(mqttSrv.Serve))
 	listen("stomp", cfg.STOMPListen, nil, transport.ServePlain(stompSrv.Serve))
+	listen("stream", cfg.StreamListen, nil, transport.ServePlain(streamSrv.Serve))
 	if tlsCfg != nil {
 		listen("amqp/ssl", cfg.AMQPTLSListen, tlsCfg, transport.ServeAMQP(amqpSrv, amqp10Srv.Serve, logger))
 		listen("mqtt/ssl", cfg.MQTTTLSListen, tlsCfg, transport.ServePlain(mqttSrv.Serve))
 		listen("stomp/ssl", cfg.STOMPTLSListen, tlsCfg, transport.ServePlain(stompSrv.Serve))
+		listen("stream/ssl", cfg.StreamTLSListen, tlsCfg, transport.ServePlain(streamSrv.Serve))
 	}
 
 	var httpServers []*http.Server
@@ -353,4 +363,14 @@ func newLogger(level string) *slog.Logger {
 		l = slog.LevelInfo
 	}
 	return slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: l}))
+}
+
+// listenPort returns the port of a listen address, or 0.
+func listenPort(addr string) int {
+	_, p, err := net.SplitHostPort(addr)
+	if err != nil {
+		return 0
+	}
+	n, _ := strconv.Atoi(p)
+	return n
 }

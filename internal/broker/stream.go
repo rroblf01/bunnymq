@@ -141,6 +141,12 @@ var streamRefusedArgs = []string{
 	"x-delivery-limit", "x-consumer-timeout",
 }
 
+// The bounds RabbitMQ sets on x-stream-max-segment-size-bytes.
+const (
+	MinStreamSegmentBytes = 4096
+	MaxStreamSegmentBytes = 3_000_000_000
+)
+
 // validateStream checks the flags and arguments of a stream declaration.
 func validateStream(vhost, queue string, durable, exclusive, autoDelete bool, args model.Table) *Error {
 	property := func(p string) *Error {
@@ -175,8 +181,18 @@ func validateStream(vhost, queue string, durable, exclusive, autoDelete bool, ar
 	}
 	for _, key := range []string{"x-stream-max-segment-size-bytes", "x-initial-cluster-size"} {
 		if v, ok := args[key]; ok {
-			if n, isInt := wholeNumber(v); !isInt || n <= 0 {
+			n, isInt := wholeNumber(v)
+			if !isInt || n <= 0 {
 				return errf(CodePreconditionFail, "invalid arg '%s' for queue '%s' in vhost '%s': {value_zero,%v}", key, queue, vhost, v)
+			}
+			if key != "x-stream-max-segment-size-bytes" {
+				continue
+			}
+			if n < MinStreamSegmentBytes {
+				return errf(CodePreconditionFail, "Value for x-stream-max-segment-size-bytes is below the minimum of %d", MinStreamSegmentBytes)
+			}
+			if n > MaxStreamSegmentBytes {
+				return errf(CodePreconditionFail, "Exceeded max value for x-stream-max-segment-size-bytes")
 			}
 		}
 	}
@@ -231,7 +247,14 @@ func (s *streamQueue) append(e model.Entry, d *durability) (bool, *Error) {
 	} else {
 		filter, _ = e.Message.Properties.Headers["x-stream-filter-value"].(string)
 	}
-	if err := s.log.Append(e.Message, filter, done); err != nil {
+	// RabbitMQ stores the AMQP 1.0 form, whose header says the message is
+	// not durable: read back over AMQP 0-9-1 it has delivery mode 1.
+	msg := e.Message
+	if msg.AMQP10 == nil && msg.Properties.DeliveryMode == 0 {
+		msg = msg.Clone()
+		msg.Properties.DeliveryMode = 1
+	}
+	if err := s.log.Append(msg, filter, done); err != nil {
 		if done != nil {
 			done()
 		}
@@ -398,3 +421,31 @@ func (s *streamQueue) count() int {
 
 // IsStream reports whether the queue is a stream.
 func (q *Queue) IsStream() bool { return q.stream != nil }
+
+// StreamLog returns the log of a stream queue, or nil for other queues.
+func (q *Queue) StreamLog() *store.StreamLog {
+	if q.stream == nil {
+		return nil
+	}
+	return q.stream.log
+}
+
+// PublishStream appends a message published over the stream protocol. A
+// named publisher (ref not empty) is deduplicated: dup reports a message
+// dropped because its sequence is not above the publisher's last one (done
+// is then not called).
+func (q *Queue) PublishStream(m *model.Message, filter, ref string, seq uint64, done func()) (dup bool, err *Error) {
+	if q.stream == nil {
+		return false, errf(CodeNotFound, "no stream '%s' in vhost '%s'", q.Name, q.VHost.Name)
+	}
+	dup, serr := q.stream.log.AppendFrom(m, filter, ref, seq, done)
+	if serr != nil {
+		return false, errf(CodeInternalError, "cannot write to stream: %v", serr)
+	}
+	if !dup {
+		q.mu.Lock()
+		q.stats.Publish++
+		q.mu.Unlock()
+	}
+	return dup, nil
+}

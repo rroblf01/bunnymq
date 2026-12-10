@@ -7,6 +7,7 @@ services:
       - "5672:5672"
       - "1883:1883"
       - "61613:61613"
+      - "5552:5552"
       - "15672:15672"
     healthcheck:
       test: rabbitmq-diagnostics -q ping
@@ -39,6 +40,14 @@ services:
         condition: service_healthy
     environment:
       STOMP_HOST: bunnymq
+
+  rstream:
+    build: ./rstream
+    depends_on:
+      bunnymq:
+        condition: service_healthy
+    environment:
+      STREAM_HOST: bunnymq
 
   rhea:
     build: ./rhea

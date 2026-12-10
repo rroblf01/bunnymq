@@ -14,18 +14,20 @@ docker compose -f test/compat/compose.yaml up -d --build bunnymq
 docker compose -f test/compat/compose.yaml run --rm pika
 docker compose -f test/compat/compose.yaml run --rm paho
 docker compose -f test/compat/compose.yaml run --rm stomp
+docker compose -f test/compat/compose.yaml run --rm rstream
 docker compose -f test/compat/compose.yaml run --rm rhea
 docker compose -f test/compat/compose.yaml run --rm web
 docker compose -f test/compat/compose.yaml down -v
 ```
 
-The suite covers AMQP 0-9-1 (pika), MQTT (paho-mqtt), STOMP (stomp.py), AMQP 1.0
+The suite covers AMQP 0-9-1 (pika), MQTT (paho-mqtt), STOMP (stomp.py), the
+stream protocol (rstream: streams, stored offsets and a super stream), AMQP 1.0
 (rhea) and the WebSocket variants (ws + mqtt).
 
 ## Differential suite against RabbitMQ 4.x
 
-`differential/compose.yaml` starts BunnyMQ and RabbitMQ 4.3.8 with the MQTT and
-STOMP plugins enabled. The clients execute the same scenario against both
+`differential/compose.yaml` starts BunnyMQ and RabbitMQ 4.3.8 with the MQTT,
+STOMP and stream plugins enabled. The clients execute the same scenario against both
 brokers and compare normalized results.
 
 ```sh
@@ -36,6 +38,7 @@ docker compose -f test/compat/differential/compose.yaml run --rm mqtt-diff
 docker compose -f test/compat/differential/compose.yaml run --rm limits-diff
 docker compose -f test/compat/differential/compose.yaml run --rm stomp-diff
 docker compose -f test/compat/differential/compose.yaml run --rm streams-diff
+docker compose -f test/compat/differential/compose.yaml run --rm stream-proto-diff
 docker compose -f test/compat/differential/compose.yaml run --rm rhea-diff
 docker compose -f test/compat/differential/compose.yaml run --rm amqp10-diff
 docker compose -f test/compat/differential/compose.yaml run --rm http-diff
@@ -60,6 +63,11 @@ management endpoints and their validation errors, the refusals over AMQP 0-9-1
 and MQTT, and definitions export and import. `streams-diff` covers stream
 queues with pika and raw STOMP frames: declaration errors, unsupported
 operations, offsets, credit, filtering, retention and management.
+`stream-proto-diff` drives the stream protocol (port 5552) with raw frames:
+the handshake and errors, `Create`/`Delete` and their arguments, publishing,
+confirms and deduplication, subscriptions (offset specifications, credit,
+`Deliver` v2, metadata updates), stored offsets and statistics, filtering,
+conversion to and from AMQP 0-9-1, single active consumers and super streams.
 `stomp-diff` sends raw frames and compares MESSAGE headers, SEND conversion
 to AMQP 0-9-1 properties, refused SENDs and destinations. `delayed-diff` compares
 the delayed message exchange against `rabbitmq-delayed`: RabbitMQ 4.2 with the

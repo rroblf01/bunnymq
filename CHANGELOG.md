@@ -6,11 +6,17 @@ Correctness and drop-in release. Every change below was checked against
 RabbitMQ 4.3.8: AMQP 0-9-1 behaviour with the differential suite (28
 scenarios), AMQP 1.0 with RabbitMQ's own AMQP 1.0 client (19 scenarios), MQTT
 with paho-mqtt, pika and raw packets (15 scenarios), limits and topic permissions (11
-scenarios), streams (10 scenarios), STOMP (5 scenarios), the management API with the HTTP differential (92 requests), and
+scenarios), streams (10 scenarios), the stream protocol with raw frames (9
+scenarios), STOMP (5 scenarios), the management API with the HTTP differential (92 requests), and
 the image itself with the drop-in test.
 
 ### Fixed
 
+- `x-stream-max-segment-size-bytes` below 4096 or above 3000000000 is refused
+  with RabbitMQ's errors.
+- Messages published to a stream without a delivery mode read back with
+  delivery mode 1, and AMQP 0-9-1 messages converted to AMQP 1.0 no longer
+  carry an empty properties section, as in RabbitMQ.
 - MQTT deliveries that come back to a resumed session carry the DUP flag and
   keep their order; they were requeued in random order without it.
 - MQTT follows RabbitMQ's QoS: QoS 2 subscriptions are granted QoS 1, MQTT
@@ -229,6 +235,17 @@ the image itself with the drop-in test.
 
 ### Added
 
+- The RabbitMQ stream protocol (the `rabbitmq_stream` plugin, port 5552 and
+  5551 with TLS): publishing with confirms and deduplication of named
+  publishers, chunk-based subscriptions with credit, offset specifications and
+  filters, server-side offset tracking, `Deliver` v2, single active consumers,
+  super streams (`CreateSuperStream`, `Route`, `Partitions`,
+  `DeleteSuperStream`), stream statistics and metadata updates. Messages are
+  shared with the other protocols, converted as RabbitMQ does. Stored
+  offsets and publisher sequences live in tracking chunks of the stream's
+  segments and survive restarts. New settings: `stream.listeners.*`,
+  `stream.advertised_host`, `stream.advertised_port`, `stream.frame_max` and
+  `stream.heartbeat`.
 - MQTT 5 subscription identifiers and the no-local, retain-as-published and
   retain handling subscription options, stored like RabbitMQ in the binding's
   `x-mqtt-subscription-opts` argument so persistent sessions keep them.

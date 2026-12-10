@@ -574,7 +574,10 @@ func encodeBare091(enc *encoder, msg *model.Message) {
 	if p.AppID != "" {
 		props[10] = p.AppID
 	}
-	enc.value(described{Desc: uint64(secProperties), Value: trimList(props)})
+	// RabbitMQ leaves out a properties section without properties.
+	if l := trimList(props); len(l) > 0 {
+		enc.value(described{Desc: uint64(secProperties), Value: l})
+	}
 	var app orderedMap
 	for _, k := range sortedKeys(p.Headers) {
 		v := p.Headers[k]

@@ -148,3 +148,72 @@ func TestStreamBurstRollsSegments(t *testing.T) {
 		t.Fatalf("burst kept first=%d next=%d n=%d segments=%d", first, next, n, l.Segments())
 	}
 }
+
+func TestStreamTrackingSurvivesRestart(t *testing.T) {
+	dir := t.TempDir()
+	s, _ := New(dir)
+	l, err := s.OpenStream("/", "s", false, StreamRetention{MaxSegmentBytes: 300, MaxBytes: 1200})
+	if err != nil {
+		t.Fatal(err)
+	}
+	publish := func(l *StreamLog, seq uint64) bool {
+		t.Helper()
+		done := make(chan struct{})
+		dup, err := l.AppendFrom(streamMsg(int(seq)), "", "writer", seq, func() { close(done) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !dup {
+			<-done
+		}
+		return dup
+	}
+	for seq := uint64(1); seq <= 5; seq++ {
+		publish(l, seq)
+	}
+	if !publish(l, 3) {
+		t.Fatal("a sequence already seen was stored")
+	}
+	if err := l.StoreOffset("app", 4); err != nil {
+		t.Fatal(err)
+	}
+	_, before, _ := l.Bounds()
+	appendSync(t, l, 99, "")
+	_, after, _ := l.Bounds()
+	if after != before+2 && after != before+3 {
+		t.Fatalf("the tracking chunk should use up an offset: %d then %d", before, after)
+	}
+	// Many more messages: segments roll and retention drops the first
+	// ones, the tracking state carries over in each segment's snapshot.
+	for i := 0; i < 60; i++ {
+		appendSync(t, l, 100+i, "")
+	}
+	l.Close()
+
+	l, err = s.OpenStream("/", "s", false, StreamRetention{MaxSegmentBytes: 300, MaxBytes: 1200})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	if first, _, _ := l.Bounds(); first == 0 {
+		t.Fatal("retention kept the first segment")
+	}
+	if off, ok := l.QueryOffset("app"); !ok || off != 4 {
+		t.Fatalf("stored offset %d %v", off, ok)
+	}
+	if seq := l.WriterSequence("writer"); seq != 5 {
+		t.Fatalf("writer sequence %d", seq)
+	}
+	if !publish(l, 5) || publish(l, 6) {
+		t.Fatal("deduplication after a restart")
+	}
+	// Readers skip tracking chunks.
+	r := l.NewReader(0, nil)
+	defer r.Close()
+	for i := 0; i < 3; i++ {
+		m, err := r.Next(make(chan struct{}))
+		if err != nil || m.Message == nil {
+			t.Fatalf("read %v %v", m, err)
+		}
+	}
+}

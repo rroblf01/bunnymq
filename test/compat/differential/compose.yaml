@@ -3,6 +3,8 @@ services:
     build:
       context: ../../..
     image: bunnymq:compat
+    # The host name the stream protocol advertises, as RabbitMQ's below.
+    hostname: bunnymq
     # Same configuration files as the RabbitMQ service below.
     volumes:
       - ../rabbitmq/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
@@ -150,6 +152,19 @@ services:
     build:
       context: .
       dockerfile: limits.Dockerfile
+    depends_on:
+      bunnymq:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    environment:
+      BROKER_A: bunnymq
+      BROKER_B: rabbitmq
+
+  stream-proto-diff:
+    build:
+      context: .
+      dockerfile: streamproto.Dockerfile
     depends_on:
       bunnymq:
         condition: service_healthy
