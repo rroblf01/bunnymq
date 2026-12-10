@@ -304,10 +304,7 @@ func (s *Server) queueJSON(v *broker.VHost, q *broker.Queue) map[string]any {
 			exclusiveTag = c.Tag
 		}
 	}
-	qt := info.Options.QueueType
-	if qt == "" {
-		qt = "classic"
-	}
+	qt := q.Type()
 	util := 0.0
 	if info.Consumers > 0 {
 		util = 1.0

@@ -227,6 +227,17 @@ func (v *VHost) maybeAutoDeleteExchange(e *Exchange) {
 
 // DeclareQueue creates a queue or validates an existing declaration.
 func (v *VHost) DeclareQueue(name string, passive, durable, exclusive, autoDelete bool, args model.Table, owner string) (*Queue, *Error) {
+	return v.declareQueue(name, passive, durable, exclusive, autoDelete, args, owner, true, "")
+}
+
+// DeclarePluginQueue declares a queue for a protocol plugin as RabbitMQ's
+// MQTT plugin does: its arguments are kept as given, without x-queue-type,
+// and kind, when set, is the type it reports.
+func (v *VHost) DeclarePluginQueue(name string, durable, exclusive bool, args model.Table, owner, kind string) (*Queue, *Error) {
+	return v.declareQueue(name, false, durable, exclusive, false, args, owner, false, kind)
+}
+
+func (v *VHost) declareQueue(name string, passive, durable, exclusive, autoDelete bool, args model.Table, owner string, typed bool, kind string) (*Queue, *Error) {
 	generated := false
 	if name == "" {
 		// Server-named queues keep the flags the client asked for.
@@ -238,7 +249,7 @@ func (v *VHost) DeclareQueue(name string, passive, durable, exclusive, autoDelet
 			return nil, errf(CodeAccessRefused, "queue name %q is reserved", name)
 		}
 	}
-	if !passive {
+	if !passive && typed {
 		args = v.withQueueType(args)
 	}
 	v.mu.RLock()
@@ -282,6 +293,7 @@ func (v *VHost) DeclareQueue(name string, passive, durable, exclusive, autoDelet
 	v.mu.Unlock()
 	q, err := newQueue(v, name, durable, exclusive, autoDelete, args, owner)
 	if err == nil {
+		q.Kind = kind
 		v.applyQueuePolicy(q)
 	}
 	v.mu.Lock()

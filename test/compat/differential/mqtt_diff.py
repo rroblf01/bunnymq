@@ -217,6 +217,208 @@ def scenario_topic_translation(host):
     return {"amqp": keys, "mqtt": sorted(got)}
 
 
+# Raw MQTT packets, to compare reason codes, CONNACK properties and closes
+# byte for byte.
+import base64
+import json
+import socket
+import struct
+import urllib.request
+
+
+def _varint(n):
+    out = b""
+    while True:
+        b, n = n % 128, n // 128
+        out += bytes([b | (0x80 if n else 0)])
+        if not n:
+            return out
+
+
+def _str(x):
+    x = x.encode() if isinstance(x, str) else x
+    return struct.pack(">H", len(x)) + x
+
+
+def _packet(t, flags, body):
+    return bytes([(t << 4) | flags]) + _varint(len(body)) + body
+
+
+def raw_read(sock, wait=1.5):
+    """Packets received until the socket is quiet: [type, flags, hex body]."""
+    sock.settimeout(wait)
+    buf, tail = b"", []
+    try:
+        while True:
+            d = sock.recv(4096)
+            if not d:
+                tail.append("closed")
+                break
+            buf += d
+    except socket.timeout:
+        pass
+    except ConnectionResetError:
+        tail.append("closed")
+    out, i = [], 0
+    while i < len(buf):
+        t = buf[i]
+        i += 1
+        n, m = 0, 1
+        while True:
+            b = buf[i]
+            i += 1
+            n += (b & 127) * m
+            m *= 128
+            if not b & 128:
+                break
+        out.append([t >> 4, t & 15, buf[i:i + n].hex()])
+        i += n
+    return out + tail
+
+
+def raw_connect(host, v=5, cid=None, clean=True, user="guest", pw="guest", props=b"", will_qos=None):
+    sock = socket.create_connection((host, 1883))
+    flags = 0xC0 | (0x02 if clean else 0)
+    will = b""
+    if will_qos is not None:
+        flags |= 0x04 | (will_qos << 3)
+        will = (b"\x00" if v == 5 else b"") + _str("will/t") + _str(b"bye")
+    head = _str("MQTT") + bytes([v, flags]) + struct.pack(">H", 60) + ((_varint(len(props)) + props) if v == 5 else b"")
+    sock.sendall(_packet(1, 0, head + _str(cid if cid is not None else "c" + uuid.uuid4().hex[:8]) + will + _str(user) + _str(pw)))
+    return sock, raw_read(sock)
+
+
+def raw_sub(sock, topic, qos, v=5):
+    sock.sendall(_packet(8, 2, struct.pack(">H", 1) + (b"\x00" if v == 5 else b"") + _str(topic) + bytes([qos])))
+    return raw_read(sock)
+
+
+def raw_pub(sock, topic, qos, v=5):
+    body = _str(topic) + (struct.pack(">H", 7) if qos else b"") + (b"\x00" if v == 5 else b"") + b"x"
+    sock.sendall(_packet(3, qos << 1, body))
+    return raw_read(sock)
+
+
+def mgmt(host, method, path, body=None):
+    r = urllib.request.Request(f"http://{host}:15672/api{path}", method=method,
+                               data=json.dumps(body).encode() if body is not None else None)
+    r.add_header("Authorization", "Basic " + base64.b64encode(b"guest:guest").decode())
+    r.add_header("content-type", "application/json")
+    try:
+        with urllib.request.urlopen(r) as res:
+            data = res.read()
+            return json.loads(data) if data else res.status
+    except urllib.error.HTTPError as e:
+        return e.code
+
+
+def scenario_qos2(host):
+    """RabbitMQ supports QoS 1 at most: QoS 2 subscriptions are granted 1,
+    MQTT 3.1.1 QoS 2 publishes are downgraded and MQTT 5 ones disconnect."""
+    out = {}
+    for v in (4, 5):
+        t = name("qos2")
+        c, _ = raw_connect(host, v)
+        out[f"v{v}_suback"] = raw_sub(c, t, 2, v)
+        p, _ = raw_connect(host, v)
+        out[f"v{v}_publish"] = raw_pub(p, t, 2, v)
+        out[f"v{v}_delivered"] = [[k[0], k[1]] for k in raw_read(c) if k != "closed"]
+        out[f"v{v}_will"] = raw_connect(host, v, will_qos=2)[1]
+        c.close()
+        p.close()
+    return out
+
+
+def scenario_connack(host):
+    """MQTT 5 CONNACK properties: assigned identifier, maximum QoS, session
+    expiry (capped at a day), topic aliases and packet size."""
+    out = {}
+    _, ack = raw_connect(host, 5, cid="")
+    # The assigned identifier is random: keep its length.
+    body = bytes.fromhex(ack[0][2])
+    n = struct.unpack(">H", body[4:6])[0]
+    out["assigned"] = [ack[0][0], body[:4].hex(), n, body[6 + n:].hex()]
+    for label, props in [("default", b""), ("expiry_3600", b"\x11" + struct.pack(">I", 3600)),
+                         ("expiry_max", b"\x11" + struct.pack(">I", 0xFFFFFFFF))]:
+        cid = "diff-connack-" + uuid.uuid4().hex[:6]
+        s, ack = raw_connect(host, 5, cid=cid, clean=False, props=props)
+        out[label] = ack
+        s.close()
+        raw_connect(host, 5, cid=cid)[0].close()
+    out["v4"] = raw_connect(host, 4)[1]
+    return out
+
+
+def scenario_session_queues(host):
+    """Session queue names, flags and arguments as RabbitMQ declares them."""
+    tag = uuid.uuid4().hex[:6]
+
+    def queues():
+        qs = mgmt(host, "GET", "/queues/%2F?columns=name,durable,auto_delete,exclusive,type,arguments")
+        return sorted([q["name"].replace(tag, "<id>"), q["durable"], q["auto_delete"], q["exclusive"], q["type"],
+                       q.get("arguments")] for q in qs if tag in q["name"])
+
+    out = {}
+    for v in (4, 5):
+        c, _ = raw_connect(host, v, cid=f"clean-{tag}-{v}")
+        for t, qos in (("a/b", 0), ("a/c", 1), ("a/d", 2)):
+            raw_sub(c, t, qos, v)
+        p, _ = raw_connect(host, v, cid=f"persist-{tag}-{v}", clean=False)
+        raw_sub(p, "a/b", 0, v)
+        raw_sub(p, "a/c", 1, v)
+        out[f"v{v}_open"] = queues()
+        c.close()
+        p.close()
+        time.sleep(0.5)
+        out[f"v{v}_closed"] = queues()
+        raw_connect(host, v, cid=f"persist-{tag}-{v}")[0].close()
+    return out
+
+
+def scenario_takeover(host):
+    """A second connection with the same client identifier closes the first
+    and resumes its persistent session."""
+    out = {}
+    for v in (4, 5):
+        cid = "diff-take-" + uuid.uuid4().hex[:6]
+        t = name("take")
+        a, _ = raw_connect(host, v, cid=cid, clean=False)
+        raw_sub(a, t, 1, v)
+        b, ack = raw_connect(host, v, cid=cid, clean=False)
+        out[f"v{v}_connack"] = ack
+        out[f"v{v}_old"] = raw_read(a, 1.0)
+        p, _ = raw_connect(host, v)
+        raw_pub(p, t, 1, v)
+        out[f"v{v}_resumed"] = [[k[0], k[1]] for k in raw_read(b) if k != "closed"]
+        for s in (a, b, p):
+            s.close()
+        raw_connect(host, v, cid=cid)[0].close()
+    return out
+
+
+def scenario_resource_permissions(host):
+    """Subscribing needs configure, write and read on the session queue and
+    read on amq.topic; publishing needs write on amq.topic."""
+    out = {}
+    for user, perm in [("noconf", ["^$", ".*", ".*"]), ("nowrite", [".*", "^$", ".*"]),
+                       ("noread", [".*", ".*", "^$"]),
+                       ("queueonly", ["^mqtt-subscription-.*"] * 3),
+                       ("exchonly", ["^amq\\.topic$"] * 3)]:
+        user = f"diff-{user}"
+        mgmt(host, "PUT", f"/users/{user}", {"password": "pw", "tags": ""})
+        mgmt(host, "PUT", f"/permissions/%2F/{user}", {"configure": perm[0], "write": perm[1], "read": perm[2]})
+        for v in (4, 5):
+            c, _ = raw_connect(host, v, user=user, pw="pw")
+            r = {"subscribe": raw_sub(c, "perm/t", 1, v)}
+            c2, _ = raw_connect(host, v, user=user, pw="pw")
+            r["publish"] = raw_pub(c2, "perm/t", 1, v)
+            out[f"{user}_v{v}"] = r
+            c.close()
+            c2.close()
+        mgmt(host, "DELETE", f"/users/{user}")
+    return out
+
+
 SCENARIOS = [v for k, v in sorted(globals().items()) if k.startswith("scenario_")]
 if len(sys.argv) > 1:
     SCENARIOS = [v for v in SCENARIOS if any(a in v.__name__ for a in sys.argv[1:])]

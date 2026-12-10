@@ -40,10 +40,10 @@ can make an informed decision instead of assuming plugin parity.
   messaging and settlement model, not the transaction coordinator.
 - Exhaustive server-generated MQTT 5 property echo. BunnyMQ parses every
   standard MQTT 5 property identifier it receives, preserves user properties
-  and emits the properties required for interoperability (reason codes,
-  assigned client identifier and empty property blocks). It does not implement
-  server-side request/response correlation, subscription identifiers on
-  outgoing publishes, or every optional server capability advertisement.
+  and emits the properties RabbitMQ does (reason codes, assigned client
+  identifier and RabbitMQ's CONNACK capabilities). It does not implement
+  server-side request/response correlation or subscription identifiers on
+  outgoing publishes.
 - MQTT retained-message replication and cross-node session ownership.
 - OAuth, LDAP or external identity providers.
 

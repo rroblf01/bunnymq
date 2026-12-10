@@ -5,12 +5,29 @@
 Correctness and drop-in release. Every change below was checked against
 RabbitMQ 4.3.8: AMQP 0-9-1 behaviour with the differential suite (28
 scenarios), AMQP 1.0 with RabbitMQ's own AMQP 1.0 client (19 scenarios), MQTT
-with paho-mqtt and pika (8 scenarios), limits and topic permissions (11
+with paho-mqtt, pika and raw packets (13 scenarios), limits and topic permissions (11
 scenarios), streams (10 scenarios), STOMP (5 scenarios), the management API with the HTTP differential (92 requests), and
 the image itself with the drop-in test.
 
 ### Fixed
 
+- MQTT follows RabbitMQ's QoS: QoS 2 subscriptions are granted QoS 1, MQTT
+  3.1.1 QoS 2 publishes and wills are downgraded to QoS 1 and MQTT 5 ones are
+  refused with "QoS not supported" (`0x9B`). BunnyMQ ran the QoS 2 flow.
+- MQTT subscriptions are checked against the configure, write and read
+  permissions of their queue and read on `amq.topic`, and publishes against
+  write on `amq.topic`, closing the connection like RabbitMQ.
+- MQTT sessions use RabbitMQ's queues (`mqtt-subscription-<client id>qos0`
+  and `qos1`), durable, exclusive for sessions that end with the connection
+  and with `x-expires` (capped at a day) otherwise. MQTT 3.1.1 persistent
+  sessions did not survive a restart, and MQTT 5 sessions without an expiry
+  interval outlived the connection.
+- A connection with a client identifier already connected now takes the
+  session over (MQTT 5: "session taken over"), and a reconnecting client
+  resumes its persistent session's subscriptions.
+- MQTT 5 CONNACK carries RabbitMQ's properties: shared subscription
+  availability, maximum QoS, session expiry, topic alias maximum and maximum
+  packet size; assigned client identifiers have RabbitMQ's form.
 - `user_id` and `expiration` are validated on publish (AMQP 0-9-1 and STOMP)
   with RabbitMQ's 406 errors; BunnyMQ accepted any user id, which let a client
   impersonate another user, and any expiration.

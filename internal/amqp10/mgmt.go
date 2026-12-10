@@ -276,10 +276,7 @@ func prohibitDefaultExchange(name string) {
 // encodeQueue is a queue's response body.
 func (s *session) encodeQueue(q *broker.Queue, messages, consumers int) orderedMap {
 	node := s.c.srv.Broker.NodeName()
-	qtype := q.Options().QueueType
-	if qtype == "" {
-		qtype = "classic"
-	}
+	qtype := q.Type()
 	return orderedMap{
 		{"leader", node},
 		{"message_count", uint64(messages)},

@@ -92,6 +92,9 @@ type Queue struct {
 	Args       model.Table
 	Owner      string
 	Opts       QueueOptions
+	// Kind is the type shown for queues a protocol plugin declares with a
+	// type of its own (rabbit_mqtt_qos0_queue); empty means Opts.QueueType.
+	Kind string
 
 	mu   sync.Mutex
 	cond *sync.Cond
@@ -1339,6 +1342,18 @@ func deadLetterCycle(deaths []any, queue string) bool {
 }
 
 // Options returns a copy of the effective queue options.
+// Type is the queue type reported by the management API and AMQP 1.0
+// management.
+func (q *Queue) Type() string {
+	if q.Kind != "" {
+		return q.Kind
+	}
+	if t := q.Options().QueueType; t != "" {
+		return t
+	}
+	return "classic"
+}
+
 func (q *Queue) Options() QueueOptions {
 	q.mu.Lock()
 	defer q.mu.Unlock()

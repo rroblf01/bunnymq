@@ -25,6 +25,11 @@ type Server struct {
 	Version     string
 	Log         *slog.Logger
 	MaxInflight int
+
+	// clients holds the connection of each vhost and client identifier, so
+	// a new connection takes the session over as in RabbitMQ.
+	clientsMu sync.Mutex
+	clients   map[string]*conn
 }
 
 // Serve handles one MQTT connection.
@@ -38,12 +43,12 @@ func (s *Server) Serve(nc net.Conn, br *bufio.Reader) {
 		throttle:    broker.NewConnThrottle(),
 		queues:      make(map[byte]*broker.Queue),
 		consumers:   make(map[string]*broker.Consumer),
-		filters:     make(map[string]string),
-		subIDs:      make(map[string]string),
+		subs:        make(map[string]subscription),
 		outbound:    make(map[uint16]*outMsg),
 		inboundQoS2: make(map[uint16]bool),
 		alias:       make(map[uint16]string),
 		done:        make(chan struct{}),
+		cleaned:     make(chan struct{}),
 	}
 	_ = nc.SetDeadline(time.Now().Add(15 * time.Second))
 	if !c.connect() {
@@ -53,6 +58,25 @@ func (s *Server) Serve(nc net.Conn, br *bufio.Reader) {
 	_ = nc.SetDeadline(time.Time{})
 	c.readLoop()
 }
+
+// subscription is a topic filter bound to one of the connection's queues.
+type subscription struct {
+	queue *broker.Queue
+	tag   string
+	topic string // the filter without its $share/group/ prefix
+	regID string
+}
+
+// The limits RabbitMQ announces in CONNACK: topic aliases a client may use
+// and mqtt.max_packet_size_authenticated.
+const (
+	topicAliasMaximum = 16
+	maxPacketSize     = 16 << 20
+)
+
+// maxSessionExpiry is RabbitMQ's mqtt.max_session_expiry_interval_seconds
+// default, which also applies to MQTT 3.1.1 persistent sessions.
+const maxSessionExpiry = 86400
 
 type outMsg struct {
 	consumer *broker.Consumer
@@ -71,6 +95,7 @@ type conn struct {
 	stateMu  sync.Mutex
 	closed   atomic.Bool
 	done     chan struct{}
+	cleaned  chan struct{} // closed once cleanup has finished
 	connID   uint64
 	throttle *broker.ConnThrottle
 
@@ -82,10 +107,16 @@ type conn struct {
 	sessionExpiry uint32
 	keepAlive     uint16
 
-	queues      map[byte]*broker.Queue
-	consumers   map[string]*broker.Consumer
-	filters     map[string]string
-	subIDs      map[string]string
+	// persistent sessions keep their queues after the connection closes,
+	// for expiry seconds (x-expires); assignedID means the server chose the
+	// client identifier.
+	persistent bool
+	expiry     uint32
+	assignedID bool
+
+	queues      map[byte]*broker.Queue      // the session queues, by QoS
+	consumers   map[string]*broker.Consumer // one per queue, by consumer tag
+	subs        map[string]subscription     // by topic filter
 	outbound    map[uint16]*outMsg
 	inboundQoS2 map[uint16]bool
 	nextPacket  uint16
@@ -127,9 +158,26 @@ func (c *conn) connect() bool {
 	c.sessionExpiry = propU32(props, propSessionExpiry)
 	c.clientID = r.utf8()
 	if c.clientID == "" {
-		c.clientID = "mqtt-" + randomID()
+		c.clientID = randomID()
+		c.assignedID = true
 		c.clean = true
 	}
+	// MQTT 3.1.1 sessions persist until clean session; MQTT 5 ones for the
+	// session expiry interval. RabbitMQ caps both at a day.
+	if level == 5 {
+		c.persistent = c.sessionExpiry > 0
+		c.expiry = min(c.sessionExpiry, maxSessionExpiry)
+	} else {
+		c.persistent = !c.clean
+		if c.persistent {
+			c.expiry = maxSessionExpiry
+		}
+	}
+	if willFlag && willQoS == 2 && level == 5 {
+		c.sendConnack(0, 0x9B) // QoS not supported: RabbitMQ's maximum is 1
+		return false
+	}
+	willQoS = min(willQoS, 1)
 	if willFlag {
 		willProps := parseProperties(r, level)
 		c.willTopic = r.utf8()
@@ -196,6 +244,7 @@ func (c *conn) connect() bool {
 		return false
 	}
 	c.connID = id
+	c.takeOver()
 	if c.clean {
 		c.deleteSession()
 	}
@@ -203,8 +252,53 @@ func (c *conn) connect() bool {
 	if !c.clean {
 		sessionPresent = c.hasSession()
 	}
+	if !c.persistent {
+		// A session that does not outlive the connection starts empty.
+		c.deleteSession()
+		sessionPresent = false
+	}
 	c.sendConnack(boolByte(sessionPresent), 0)
+	if sessionPresent {
+		c.resumeSession()
+	}
 	return true
+}
+
+// takeOver closes the connection that holds the same client identifier,
+// sending MQTT 5 clients "session taken over", and registers this one.
+func (c *conn) takeOver() {
+	key := c.v.Name + "\x00" + c.clientID
+	s := c.srv
+	s.clientsMu.Lock()
+	if s.clients == nil {
+		s.clients = make(map[string]*conn)
+	}
+	old := s.clients[key]
+	s.clients[key] = c
+	s.clientsMu.Unlock()
+	if old != nil && old != c {
+		if old.level >= 5 {
+			_ = old.writePacket(DISCONNECT<<4, []byte{0x8E, 0})
+		}
+		old.cleanup(false)
+		select {
+		case <-old.cleaned: // its session queues are settled
+		case <-time.After(5 * time.Second):
+		}
+	}
+}
+
+func (c *conn) unregisterClient() {
+	if c.v == nil {
+		return
+	}
+	key := c.v.Name + "\x00" + c.clientID
+	s := c.srv
+	s.clientsMu.Lock()
+	if s.clients[key] == c {
+		delete(s.clients, key)
+	}
+	s.clientsMu.Unlock()
 }
 
 func boolByte(b bool) byte {
@@ -222,7 +316,7 @@ func versionString(level byte) string {
 }
 
 func randomID() string {
-	b := make([]byte, 9)
+	b := make([]byte, 16) // 22 characters, like RabbitMQ's assigned identifiers
 	_, _ = rand.Read(b)
 	return base64.RawURLEncoding.EncodeToString(b)
 }
@@ -245,16 +339,26 @@ func (c *conn) sendConnack(sessionPresent byte, code byte) {
 	w.u8(sessionPresent)
 	w.u8(code)
 	if c.level >= 5 {
-		if c.clientID != "" && strings.HasPrefix(c.clientID, "mqtt-") {
-			// Let clients know the generated identifier.
-			props := &writer{}
-			props.u8(propAssignedClientID)
-			props.utf8(c.clientID)
-			w.varint(uint32(len(props.b)))
-			w.raw(props.b)
-		} else {
-			w.varint(0)
+		// The properties RabbitMQ sends, in its order; refusals carry none.
+		props := &writer{}
+		if code == 0 {
+			if c.assignedID {
+				props.u8(propAssignedClientID)
+				props.utf8(c.clientID)
+			}
+			props.u8(propSharedSubAvailable)
+			props.u8(0)
+			props.u8(propMaximumQoS)
+			props.u8(1)
+			props.u8(propSessionExpiry)
+			props.u32(c.expiry)
+			props.u8(propTopicAliasMaximum)
+			props.u16(topicAliasMaximum)
+			props.u8(propMaximumPacketSize)
+			props.u32(maxPacketSize)
 		}
+		w.varint(uint32(len(props.b)))
+		w.raw(props.b)
 	}
 	_ = c.writePacket(CONNACK<<4, w.b)
 }
@@ -328,18 +432,16 @@ func (c *conn) handlePublish(h byte, payload []byte) {
 		return
 	}
 	if qos == 2 {
-		c.stateMu.Lock()
-		dup := c.inboundQoS2[packetID]
-		if !dup {
-			c.inboundQoS2[packetID] = true
-		}
-		c.stateMu.Unlock()
-		if dup {
-			c.sendAck(PUBREC, packetID, 0)
+		// RabbitMQ supports QoS 1 at most: MQTT 5 clients are disconnected
+		// with "QoS not supported", MQTT 3.1.1 publishes are downgraded.
+		if c.level >= 5 {
+			_ = c.writePacket(DISCONNECT<<4, []byte{0x9B, 0})
+			c.cleanup(false)
 			return
 		}
+		qos = 1
 	}
-	if !c.topicAllowed(topic, "write") {
+	if !c.allowed("amq.topic", "write") || !c.topicAllowed(topic, "write") {
 		// RabbitMQ's default (mqtt.disconnect_on_unauthorized) closes the
 		// connection on a refused publish, whatever its QoS.
 		c.cleanup(false)
@@ -362,8 +464,6 @@ func (c *conn) handlePublish(h byte, payload []byte) {
 			reason = 0x10
 		}
 		c.sendAck(PUBACK, packetID, reason)
-	case 2:
-		c.sendAck(PUBREC, packetID, 0)
 	}
 }
 
@@ -502,6 +602,17 @@ func (c *conn) topicAllowed(topic, action string) bool {
 	return a.CanTopic(c.user, c.v.Name, "amq.topic", amqpTopic(topic), action, map[string]string{"client_id": c.clientID})
 }
 
+// allowed checks the user's configure, write or read permission on a
+// resource of the vhost.
+func (c *conn) allowed(resource, action string) bool {
+	return c.v == nil || c.srv.Broker.Auth().Can(c.user, c.v.Name, resource, action)
+}
+
+// sessionQueue is the name RabbitMQ gives a session's queue for a QoS.
+func (c *conn) sessionQueue(qos byte) string {
+	return "mqtt-subscription-" + c.clientID + "qos" + string('0'+qos)
+}
+
 // subscribeFailure is the SUBACK reason code of a failed subscription.
 func (c *conn) subscribeFailure(code byte) byte {
 	if c.level >= 5 {
@@ -513,6 +624,7 @@ func (c *conn) subscribeFailure(code byte) byte {
 // subscribe creates a subscription and returns its SUBACK reason code: the
 // granted QoS, or a failure (0x80 and above).
 func (c *conn) subscribe(filter string, qos byte) byte {
+	qos = min(qos, 1) // RabbitMQ grants QoS 1 at most
 	shared := false
 	group := ""
 	topicFilter := filter
@@ -528,53 +640,139 @@ func (c *conn) subscribe(filter string, qos byte) byte {
 	if !c.topicAllowed(topicFilter, "read") {
 		return c.subscribeFailure(0x87)
 	}
-	var q *broker.Queue
+	var name string
 	if shared {
-		name := "mqtt-shared-" + sanitize(group) + "-" + sanitize(topicFilter)
+		name = "mqtt-shared-" + sanitize(group) + "-" + sanitize(topicFilter)
+	} else {
+		name = c.sessionQueue(qos)
+	}
+	q, ok := c.v.Queue(name)
+	if !ok {
+		// As in RabbitMQ: configure on the queue to declare it.
+		if !c.allowed(name, "configure") {
+			return c.subscribeFailure(0x87)
+		}
 		var err *broker.Error
-		q, err = c.v.DeclareQueue(name, false, false, false, false, nil, "")
+		if shared {
+			q, err = c.v.DeclareQueue(name, false, false, false, false, nil, "")
+		} else {
+			// Session queues are durable; they are exclusive when the
+			// session ends with the connection, and expire otherwise. The
+			// QoS 0 queue of such a session is RabbitMQ's
+			// rabbit_mqtt_qos0_queue type.
+			var args model.Table
+			kind := ""
+			if c.persistent {
+				args = model.Table{"x-expires": int64(c.expiry) * 1000}
+			} else if qos == 0 {
+				kind = "rabbit_mqtt_qos0_queue"
+			}
+			q, err = c.v.DeclarePluginQueue(name, true, !c.persistent, args, c.owner(), kind)
+		}
 		if q == nil {
 			return c.declareFailure(err)
 		}
-	} else {
-		var ok bool
-		q = c.queues[qos]
-		if q == nil {
-			name := "mqtt-subscription-" + sanitize(c.clientID) + "-qos" + string('0'+qos)
-			durable := !c.clean && c.sessionExpiry > 0
-			q, ok = c.v.Queue(name)
-			if !ok {
-				var err *broker.Error
-				q, err = c.v.DeclareQueue(name, false, durable, false, false, nil, "")
-				if q == nil {
-					return c.declareFailure(err)
-				}
-			}
-			c.queues[qos] = q
-		}
+	}
+	// Binding needs write on the queue and read on the exchange; consuming
+	// read on the queue.
+	if !c.allowed(name, "write") || !c.allowed("amq.topic", "read") || !c.allowed(name, "read") {
+		return c.subscribeFailure(0x87)
+	}
+	c.stateMu.Lock()
+	prev, had := c.subs[filter]
+	c.stateMu.Unlock()
+	if had && prev.queue != q {
+		// A new QoS moves the subscription to the other queue.
+		_ = c.v.UnbindQueue(prev.queue.Name, "amq.topic", amqpTopic(prev.topic), nil)
 	}
 	if err := c.v.BindQueue(q.Name, "amq.topic", amqpTopic(topicFilter), nil); err != nil {
 		return c.subscribeFailure(0x80)
 	}
-	tag := "mqtt-" + sanitize(c.clientID) + "-" + sanitize(topicFilter) + "-qos" + string('0'+qos)
-	if _, ok := c.consumers[tag]; ok {
-		return qos
+	tag, err := c.consume(q, qos)
+	if err != nil {
+		return c.subscribeFailure(0x80)
+	}
+	sub := subscription{queue: q, tag: tag, topic: topicFilter, regID: prev.regID}
+	if !had || prev.queue != q {
+		if had {
+			c.srv.Broker.UnregisterSubscription(prev.regID)
+		}
+		sub.regID = c.srv.Broker.RegisterSubscription(broker.SubscriptionInfo{
+			Protocol: "MQTT", ConnectionID: c.connID, User: c.user,
+			VHost: c.v.Name, Queue: q.Name, Destination: filter, ConsumerTag: tag,
+		})
+	}
+	c.stateMu.Lock()
+	c.subs[filter] = sub
+	c.stateMu.Unlock()
+	return qos
+}
+
+// owner is the exclusive owner of the session's queues: the client
+// identifier, so the client's next connection may use them.
+func (c *conn) owner() string {
+	return "mqtt:" + c.clientID
+}
+
+// consume makes sure the connection consumes from q, delivering with qos,
+// and returns the consumer tag.
+func (c *conn) consume(q *broker.Queue, qos byte) (string, *broker.Error) {
+	tag := "mqtt-" + q.Name + "-qos" + string('0'+qos)
+	c.stateMu.Lock()
+	_, ok := c.consumers[tag]
+	c.stateMu.Unlock()
+	if ok {
+		return tag, nil
 	}
 	consumer := &broker.Consumer{
 		Tag: tag, Queue: q, NoAck: false, Prefetch: c.srv.MaxInflight, Sink: c,
 	}
 	if err := q.AddConsumer(consumer); err != nil {
-		return c.subscribeFailure(0x80)
+		return "", err
 	}
+	c.stateMu.Lock()
 	c.consumers[tag] = consumer
-	c.filters[tag] = topicFilter
-	c.subIDs[tag] = c.srv.Broker.RegisterSubscription(broker.SubscriptionInfo{
-		Protocol: "MQTT", ConnectionID: c.connID, User: c.user,
-		VHost: c.v.Name, Queue: q.Name, Destination: filter, ConsumerTag: tag,
-	})
+	if !strings.HasPrefix(q.Name, "mqtt-shared-") {
+		c.queues[qos] = q
+	}
+	c.stateMu.Unlock()
 	consumer.Ready.Store(true)
 	q.Notify()
-	return qos
+	return tag, nil
+}
+
+// resumeSession consumes from the queues of a persistent session again and
+// restores its subscriptions from their bindings, as RabbitMQ does when a
+// client reconnects.
+func (c *conn) resumeSession() {
+	ex, ok := c.v.Exchange("amq.topic")
+	if !ok {
+		return
+	}
+	bindings := ex.Bindings()
+	for _, qos := range []byte{0, 1} {
+		q, ok := c.v.Queue(c.sessionQueue(qos))
+		if !ok {
+			continue
+		}
+		tag, err := c.consume(q, qos)
+		if err != nil {
+			continue
+		}
+		for _, b := range bindings {
+			if b.DestinationType != "queue" || b.Destination != q.Name {
+				continue
+			}
+			filter := mqttTopic(b.RoutingKey)
+			id := c.srv.Broker.RegisterSubscription(broker.SubscriptionInfo{
+				Protocol: "MQTT", ConnectionID: c.connID, User: c.user,
+				VHost: c.v.Name, Queue: q.Name, Destination: filter, ConsumerTag: tag,
+			})
+			c.stateMu.Lock()
+			c.subs[filter] = subscription{queue: q, tag: tag, topic: filter, regID: id}
+			c.stateMu.Unlock()
+		}
+	}
 }
 
 // declareFailure is the SUBACK reason code of a subscription whose queue
@@ -599,22 +797,17 @@ func (c *conn) handleUnsubscribe(payload []byte) {
 		return
 	}
 	for _, filter := range filters {
-		topicFilter := filter
-		if strings.HasPrefix(filter, "$share/") {
-			parts := strings.SplitN(strings.TrimPrefix(filter, "$share/"), "/", 2)
-			if len(parts) == 2 {
-				topicFilter = parts[1]
-			}
+		c.stateMu.Lock()
+		sub, ok := c.subs[filter]
+		delete(c.subs, filter)
+		c.stateMu.Unlock()
+		if !ok {
+			continue
 		}
-		for tag, consumer := range c.consumers {
-			if c.filters[tag] == topicFilter {
-				_ = c.v.UnbindQueue(consumer.Queue.Name, "amq.topic", amqpTopic(topicFilter), nil)
-				consumer.Queue.RemoveConsumer(consumer)
-				c.srv.Broker.UnregisterSubscription(c.subIDs[tag])
-				delete(c.subIDs, tag)
-				delete(c.consumers, tag)
-				delete(c.filters, tag)
-			}
+		_ = c.v.UnbindQueue(sub.queue.Name, "amq.topic", amqpTopic(sub.topic), nil)
+		c.srv.Broker.UnregisterSubscription(sub.regID)
+		if strings.HasPrefix(sub.queue.Name, "mqtt-shared-") && !c.usesTag(sub.tag) {
+			c.stopConsumer(sub.tag)
 		}
 	}
 	w := &writer{}
@@ -626,6 +819,28 @@ func (c *conn) handleUnsubscribe(payload []byte) {
 		}
 	}
 	_ = c.writePacket(UNSUBACK<<4, w.b)
+}
+
+// usesTag reports whether a subscription still delivers through a consumer.
+func (c *conn) usesTag(tag string) bool {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	for _, sub := range c.subs {
+		if sub.tag == tag {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *conn) stopConsumer(tag string) {
+	c.stateMu.Lock()
+	consumer := c.consumers[tag]
+	delete(c.consumers, tag)
+	c.stateMu.Unlock()
+	if consumer != nil {
+		consumer.Queue.RemoveConsumer(consumer)
+	}
 }
 
 func sanitize(s string) string {
@@ -763,13 +978,24 @@ func (c *conn) Deliver(consumer *broker.Consumer, e model.Entry) error {
 
 // ConsumerCancelled implements the optional queue callback.
 func (c *conn) ConsumerCancelled(consumer *broker.Consumer, tag string) {
+	var ids []string
 	c.stateMu.Lock()
 	delete(c.consumers, tag)
-	delete(c.filters, tag)
-	id := c.subIDs[tag]
-	delete(c.subIDs, tag)
+	for qos, q := range c.queues {
+		if q == consumer.Queue {
+			delete(c.queues, qos)
+		}
+	}
+	for filter, sub := range c.subs {
+		if sub.tag == tag {
+			ids = append(ids, sub.regID)
+			delete(c.subs, filter)
+		}
+	}
 	c.stateMu.Unlock()
-	c.srv.Broker.UnregisterSubscription(id)
+	for _, id := range ids {
+		c.srv.Broker.UnregisterSubscription(id)
+	}
 }
 
 func consumerQoS(tag string) byte {
@@ -792,6 +1018,7 @@ func (c *conn) cleanup(graceful bool) {
 	if c.closed.Swap(true) {
 		return
 	}
+	defer close(c.cleaned)
 	close(c.done)
 	// Requeue any QoS 1/2 delivery that was not acknowledged.
 	c.stateMu.Lock()
@@ -805,20 +1032,21 @@ func (c *conn) cleanup(graceful bool) {
 	}
 	c.stateMu.Lock()
 	consumers := c.consumers
-	subIDs := c.subIDs
+	subs := c.subs
 	c.consumers = make(map[string]*broker.Consumer)
-	c.filters = make(map[string]string)
-	c.subIDs = make(map[string]string)
+	c.subs = make(map[string]subscription)
+	c.queues = make(map[byte]*broker.Queue)
 	c.stateMu.Unlock()
-	for _, id := range subIDs {
-		c.srv.Broker.UnregisterSubscription(id)
+	for _, sub := range subs {
+		c.srv.Broker.UnregisterSubscription(sub.regID)
 	}
 	for _, consumer := range consumers {
 		consumer.Queue.RemoveConsumer(consumer)
 	}
-	if c.clean {
+	if !c.persistent && c.v != nil {
 		c.deleteSession()
 	}
+	c.unregisterClient()
 	if !graceful && c.will != nil && c.v != nil {
 		if c.willRetain {
 			c.retain(c.willTopic, c.will, c.willQoS)
@@ -829,19 +1057,24 @@ func (c *conn) cleanup(graceful bool) {
 	_ = c.nc.Close()
 }
 
+// sessionQueues are the names of the session's queues, with those of
+// earlier BunnyMQ versions.
+func (c *conn) sessionQueues() []string {
+	legacy := "mqtt-subscription-" + sanitize(c.clientID) + "-qos"
+	return []string{c.sessionQueue(0), c.sessionQueue(1), legacy + "0", legacy + "1", legacy + "2"}
+}
+
 func (c *conn) deleteSession() {
-	prefix := "mqtt-subscription-" + sanitize(c.clientID) + "-"
-	for _, q := range c.v.Queues() {
-		if strings.HasPrefix(q.Name, prefix) {
-			_ = c.v.DeleteQueue(q.Name, false, false)
+	for _, name := range c.sessionQueues() {
+		if _, ok := c.v.Queue(name); ok {
+			_ = c.v.DeleteQueue(name, false, false)
 		}
 	}
 }
 
 func (c *conn) hasSession() bool {
-	prefix := "mqtt-subscription-" + sanitize(c.clientID) + "-"
-	for _, q := range c.v.Queues() {
-		if strings.HasPrefix(q.Name, prefix) {
+	for _, name := range c.sessionQueues()[:2] {
+		if _, ok := c.v.Queue(name); ok {
 			return true
 		}
 	}

@@ -52,7 +52,9 @@ RabbitMQ's AMQP 1.0 Python client (`rabbitmq-amqp-python-client`) for the
 `/management` node, v2 addresses, publish and consumer outcomes, large and
 pre-settled messages, stream consumers and AMQP 0-9-1 interoperability. `mqtt-diff` uses paho-mqtt and pika for MQTT 5 property forwarding, MQTT 3.1.1
 subscribers, MQTT/AMQP 0-9-1 conversion in both directions and retained
-messages (exact matching, QoS, clearing, expiry). `limits-diff` covers vhost and user limits and topic permissions: the
+messages (exact matching, QoS, clearing, expiry), and raw packets for QoS 2
+handling, CONNACK properties, session queues, session takeover and resource
+permissions. `limits-diff` covers vhost and user limits and topic permissions: the
 management endpoints and their validation errors, the refusals over AMQP 0-9-1
 and MQTT, and definitions export and import. `streams-diff` covers stream
 queues with pika and raw STOMP frames: declaration errors, unsupported

@@ -215,17 +215,31 @@ Known limitations:
 Implemented:
 
 - MQTT 3.1.1 and MQTT 5.0 CONNECT/CONNACK.
-- QoS 0, 1 and 2 (inbound duplicate suppression for QoS 2, outbound
-  PUBREC/PUBREL/PUBCOMP flow).
-- SUBSCRIBE/UNSUBSCRIBE, shared subscriptions (`$share/group/filter`), topic
-  wildcards `+` and `#`.
+- QoS 0 and 1, like RabbitMQ: QoS 2 subscriptions are granted QoS 1, MQTT
+  3.1.1 QoS 2 publishes and wills are downgraded to QoS 1, and MQTT 5 ones
+  are refused with "QoS not supported" (`0x9B`, a DISCONNECT or CONNACK).
+- SUBSCRIBE/UNSUBSCRIBE, topic wildcards `+` and `#`, and shared
+  subscriptions (`$share/group/filter`), which RabbitMQ lacks.
 - Retained messages, will messages and keep-alive. As in RabbitMQ 4.3,
   retained messages are kept per vhost on disk and survive a restart, are
   delivered only to subscriptions whose filter is exactly their topic (not to
   wildcard filters), at the lower of their QoS and the subscription's, and
   honour the MQTT 5 message expiry interval.
 - Clean and persistent sessions, session expiry, topic aliases and user
-  properties for MQTT 5.
+  properties for MQTT 5. Sessions use RabbitMQ's queues:
+  `mqtt-subscription-<client id>qos0` and `...qos1`, durable, exclusive while
+  the session ends with the connection (the QoS 0 one then reports type
+  `rabbit_mqtt_qos0_queue`) and with `x-expires` otherwise: the MQTT 5 session
+  expiry interval, or a day for MQTT 3.1.1, capped at a day as
+  `mqtt.max_session_expiry_interval_seconds` does. A reconnecting client
+  resumes its persistent session without subscribing again.
+- A new connection with a client identifier already connected takes the
+  session over: the old connection is closed (MQTT 5 clients get "session
+  taken over", `0x8E`).
+- MQTT 5 CONNACK announces what RabbitMQ does: no shared subscriptions,
+  maximum QoS 1, the granted session expiry, 16 topic aliases and a 16 MiB
+  maximum packet size, after the assigned client identifier when the server
+  chose it.
 - MQTT-over-WebSocket on port 15675.
 
 MQTT topics are mapped to AMQP topic-exchange routing keys as RabbitMQ does:
@@ -239,6 +253,10 @@ properties and back. MQTT-to-MQTT deliveries forward the publisher's
 properties unchanged, with the remaining message expiry interval. A message
 that is not persistent is delivered to MQTT subscribers at QoS 0.
 
+Subscribing needs configure (to declare it), write and read permission on
+the session queue and read permission on `amq.topic`; publishing needs write
+permission on `amq.topic`, as in RabbitMQ.
+
 When a subscription fails, the SUBACK carries its reason code (`0x87` not
 authorized, `0x97` quota exceeded; `0x80` on MQTT 3.1.1) for it and every
 following filter, and the connection is closed, as RabbitMQ does with its
@@ -250,14 +268,10 @@ Known limitations:
 
 - MQTT 3.1 (`MQIsdp`) is not accepted.
 - All standard MQTT 5 property identifiers are parsed and user properties are
-  preserved. Server-generated packets emit the interoperable subset (reason
-  codes, assigned client identifier and empty property blocks); exhaustive
-  optional server capability advertisement is an explicit v1.0 non-goal. See
-  [`v1-scope.md`](v1-scope.md).
+  preserved.
 - Retained messages are not replicated (there is no clustering).
-- Topic permissions are enforced, but MQTT connections are not yet checked
-  against the configure/write/read permissions of the exchange and their
-  subscription queues.
+- The QoS 0 session queue reports RabbitMQ's type but is a classic queue: it
+  does not drop messages for slow clients (`mqtt.mailbox_soft_limit`).
 
 ## STOMP
 

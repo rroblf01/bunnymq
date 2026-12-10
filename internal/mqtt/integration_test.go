@@ -113,15 +113,20 @@ func TestMQTTPublishSubscribe(t *testing.T) {
 	if _, err := nc.Write(encodePacket(PUBLISH<<4|0x02, w.b)); err != nil {
 		t.Fatal(err)
 	}
-	h, p = readPacketT(t, br)
-	if h>>4 != PUBACK {
-		t.Fatalf("expected puback, got %x", h)
+	// The PUBACK and the delivery may come in either order: the PUBACK
+	// waits for the durable session queue's write.
+	var delivery []byte
+	for i := 0; i < 2; i++ {
+		h, p = readPacketT(t, br)
+		switch h >> 4 {
+		case PUBACK:
+		case PUBLISH:
+			delivery = p
+		default:
+			t.Fatalf("expected puback or publish, got %x", h)
+		}
 	}
-	// Delivery from the broker.
-	h, p = readPacketT(t, br)
-	if h>>4 != PUBLISH {
-		t.Fatalf("expected publish, got %x", h)
-	}
+	p = delivery
 	r := &reader{b: p}
 	topic := r.utf8()
 	_ = r.u16()
