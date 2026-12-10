@@ -353,6 +353,7 @@ func (c *conn) handleOpen(f *frame) bool {
 	}
 	c.v, c.vhost = v, vhost
 	id, lerr := c.srv.Broker.AdmitConnection(broker.ConnectionInfo{
+		Stats:    broker.StatsOf(c.nc),
 		Protocol: "AMQP 1.0", Remote: c.nc.RemoteAddr().String(),
 		User: c.user, VHost: vhost, State: "running", Blocked: c.throttle.Blocked,
 		Local: c.nc.LocalAddr().String(), Close: func(reason string) {

@@ -43,10 +43,14 @@ func Listen(ctx context.Context, addr string, tlsConfig *tls.Config, log *slog.L
 // Bind opens a listener, wrapping it in TLS when tlsConfig is set. Binding
 // separately from serving lets the broker fail at startup on a busy port.
 func Bind(addr string, tlsConfig *tls.Config) (net.Listener, error) {
-	if tlsConfig != nil {
-		return tls.Listen("tcp", addr, tlsConfig)
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, err
 	}
-	return net.Listen("tcp", addr)
+	if tlsConfig != nil {
+		return tls.NewListener(countingListener{ln}, tlsConfig), nil
+	}
+	return countingListener{ln}, nil
 }
 
 // Serve accepts connections until ctx is cancelled or the listener closes.

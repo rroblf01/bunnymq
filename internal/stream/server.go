@@ -347,6 +347,7 @@ func (c *conn) handshake() bool {
 			}
 			c.v = v
 			id, lerr := c.srv.Broker.AdmitConnection(broker.ConnectionInfo{
+				Stats:    broker.StatsOf(c.nc),
 				Protocol: "stream", Remote: c.nc.RemoteAddr().String(), Local: c.nc.LocalAddr().String(),
 				User: c.user, VHost: vhost, State: "running", Close: c.forceClose, Blocked: c.throttle.Blocked,
 				Heartbeat: int(c.heartbeat), FrameMax: int(c.frameMax),

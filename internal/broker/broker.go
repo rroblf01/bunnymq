@@ -1,8 +1,10 @@
 package broker
 
 import (
+	"crypto/tls"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -86,6 +88,30 @@ type ConnectionInfo struct {
 	// Blocked, when set, reports whether a resource alarm stopped reading
 	// from the connection.
 	Blocked func() bool `json:"-"`
+	// Stats, when set, reports the socket's traffic counters.
+	Stats func() IOStats `json:"-"`
+}
+
+// IOStats are a connection's socket counters: octets and read or write calls.
+type IOStats struct {
+	RecvOct, SendOct, RecvCnt, SendCnt uint64
+}
+
+// IOCounter is implemented by sockets that count their traffic.
+type IOCounter interface {
+	IOStats() IOStats
+}
+
+// StatsOf returns the traffic counters of a socket, looking through TLS, or
+// nil when the socket does not count (such as a WebSocket connection).
+func StatsOf(nc net.Conn) func() IOStats {
+	if t, ok := nc.(*tls.Conn); ok {
+		nc = t.NetConn()
+	}
+	if c, ok := nc.(IOCounter); ok {
+		return c.IOStats
+	}
+	return nil
 }
 
 // Name returns the RabbitMQ-style connection name.
@@ -601,6 +627,7 @@ func (b *Broker) restore(snap Snapshot) error {
 		v.limits = vs.Limits
 		for _, p := range vs.Policies {
 			p := p
+			p.Definition = model.TableFromJSON(p.Definition)
 			v.policies[p.Name] = &p
 		}
 		b.vhosts[vs.Name] = v
@@ -609,7 +636,7 @@ func (b *Broker) restore(snap Snapshot) error {
 			if es.Name == "" || !es.Durable {
 				continue
 			}
-			e := newExchange(v, es.Name, es.Type, es.Durable, es.AutoDelete, es.Internal, es.Args)
+			e := newExchange(v, es.Name, es.Type, es.Durable, es.AutoDelete, es.Internal, model.TableFromJSON(es.Args))
 			v.exchanges[es.Name] = e
 			v.applyExchangePolicy(e)
 		}
@@ -618,7 +645,7 @@ func (b *Broker) restore(snap Snapshot) error {
 			if qs.Exclusive || !qs.Durable {
 				continue
 			}
-			q, err := newQueue(v, qs.Name, qs.Durable, qs.Exclusive, qs.AutoDelete, qs.Args, "")
+			q, err := newQueue(v, qs.Name, qs.Durable, qs.Exclusive, qs.AutoDelete, model.TableFromJSON(qs.Args), "")
 			if err != nil {
 				return err
 			}
@@ -644,6 +671,7 @@ func (b *Broker) restore(snap Snapshot) error {
 				continue
 			}
 			for _, bs := range es.Bindings {
+				bs.Args = model.TableFromJSON(bs.Args)
 				if len(bs.Destination) > 6 && bs.Destination[:6] == "queue:" {
 					if q, ok := v.queues[bs.Destination[6:]]; ok {
 						ex.BindQueue(q, bs.RoutingKey, bs.Args)

@@ -49,6 +49,14 @@ services:
     environment:
       STREAM_HOST: bunnymq
 
+  ui:
+    build: ./ui
+    depends_on:
+      bunnymq:
+        condition: service_healthy
+    environment:
+      UI_URL: http://bunnymq:15672
+
   rhea:
     build: ./rhea
     depends_on:

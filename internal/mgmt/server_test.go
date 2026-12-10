@@ -305,3 +305,46 @@ func rabbitHash(password string) string {
 	sum := sha256.Sum256(append(append([]byte(nil), salt...), password...))
 	return base64.StdEncoding.EncodeToString(append(append([]byte(nil), salt...), sum[:]...))
 }
+
+// TestUIIsPublic checks that, like RabbitMQ, the UI's files load without
+// credentials while the API still requires them.
+func TestUIIsPublic(t *testing.T) {
+	s, b := setup(t)
+	defer b.Close()
+	ts := httptest.NewServer(s.Handler())
+	defer ts.Close()
+	for path, ctype := range map[string]string{
+		"/":            "text/html",
+		"/js/app.js":   "javascript",
+		"/style.css":   "text/css",
+		"/favicon.svg": "image/svg+xml",
+	} {
+		res, err := http.Get(ts.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = res.Body.Close()
+		if res.StatusCode != 200 || !strings.Contains(res.Header.Get("Content-Type"), ctype) {
+			t.Fatalf("%s: status=%d type=%q", path, res.StatusCode, res.Header.Get("Content-Type"))
+		}
+		if res.Header.Get("Content-Security-Policy") == "" || res.Header.Get("Cache-Control") != "no-cache" {
+			t.Fatalf("%s: missing UI headers %v", path, res.Header)
+		}
+	}
+	res, err := http.Get(ts.URL + "/api/overview")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = res.Body.Close()
+	if res.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("API without credentials: status=%d", res.StatusCode)
+	}
+	res, err = http.Post(ts.URL+"/", "text/plain", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = res.Body.Close()
+	if res.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /: status=%d", res.StatusCode)
+	}
+}

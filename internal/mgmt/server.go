@@ -203,8 +203,9 @@ func withKind(kind string, h http.HandlerFunc) http.HandlerFunc {
 
 func (s *Server) authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/healthz", "/readyz", "/metrics":
+		// Like RabbitMQ, only the HTTP API needs credentials: the UI's static
+		// files are public and the UI logs in through the API.
+		if !strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/api" {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -289,13 +290,28 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-func (s *Server) handleUI(w http.ResponseWriter, r *http.Request) {
+var uiFiles = func() http.Handler {
 	sub, err := fs.Sub(uiFS, "ui")
 	if err != nil {
-		http.Error(w, err.Error(), 500)
+		panic(err)
+	}
+	return http.FileServer(http.FS(sub))
+}()
+
+// handleUI serves the management UI. The files are revalidated on every load
+// so an upgraded broker never runs an old UI from the browser cache.
+func (s *Server) handleUI(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	http.FileServer(http.FS(sub)).ServeHTTP(w, r)
+	h := w.Header()
+	h.Set("Cache-Control", "no-cache")
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("X-Frame-Options", "SAMEORIGIN")
+	h.Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'self'")
+	uiFiles.ServeHTTP(w, r)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {

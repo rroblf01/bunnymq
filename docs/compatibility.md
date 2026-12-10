@@ -362,6 +362,37 @@ the vhosts' `limits`).
 The vhost component in queue paths uses `%2F` for the default vhost, as in
 RabbitMQ.
 
+Connections report `recv_oct`, `send_oct`, `recv_cnt` and `send_cnt` with
+rates (counted on the socket, TLS records included; WebSocket connections
+report 0), vhosts report `message_stats` summed over their queues, and
+exchanges `publish_in`/`publish_out` once messages were published to them.
+
+### Management UI
+
+Port 15672 serves BunnyMQ's own management UI, built on the API above: like
+RabbitMQ's, its files load without credentials and the browser logs in
+through the API with Basic authentication, so the same users and tags apply.
+It covers:
+
+- an overview with object totals, queued-message and message-rate charts,
+  node resources and alarms, listeners, and definitions export and import;
+- connections (client properties, traffic, channels, force close), channels
+  and their consumers, MQTT sessions, STOMP subscriptions and AMQP 1.0 links;
+- exchanges and queues (classic, quorum and streams): paged, filtered and
+  sorted lists, declaration with argument presets per type, details with
+  charts, consumers, bindings (add and remove), publishing, getting messages,
+  purge and delete;
+- administration: users and tags, virtual hosts, permissions and topic
+  permissions, policies, vhost and user limits, feature flags and the cluster
+  name.
+
+The view refreshes every 5 seconds by default (configurable or off) without
+resetting forms being filled in, filters by virtual host, and follows the
+browser's light or dark preference. Charts show the last ten minutes sampled
+by the open page, rather than RabbitMQ's server-side sample history. The UI is
+not a copy of RabbitMQ's: pages and labels differ, and features BunnyMQ lacks
+(federation, shovels, operator policies, tracing) are absent.
+
 ## Stream queues
 
 `x-queue-type: stream` declares an append-only log stored in BunnyMQ's own

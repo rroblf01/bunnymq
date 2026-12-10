@@ -1,0 +1,538 @@
+// Admin views: users, virtual hosts, permissions, policies, limits, feature
+// flags and the cluster name.
+
+import { api, enc, html, fmtNum, tag, yes, props, kvTable, toast, confirmDialog, formData, argEditor, readArgs } from "./core.js";
+import { table, withLists, fetchList, listControls } from "./lists.js";
+
+const sections = [
+  ["users", "Users"],
+  ["vhosts", "Virtual Hosts"],
+  ["policies", "Policies"],
+  ["limits", "Limits"],
+  ["feature-flags", "Feature Flags"],
+  ["cluster", "Cluster"],
+];
+
+function isAdmin(ctx) {
+  return (ctx.state.whoami.tags || []).includes("administrator");
+}
+
+function adminNav(ctx, active) {
+  const visible = isAdmin(ctx) ? sections : sections.filter(([k]) => k === "policies");
+  return html`<nav class="subnav">${visible.map(([k, l]) => html`<a href="#/admin/${k}" class="${k === active ? "active" : ""}">${l}</a>`)}</nav>`;
+}
+
+const tagList = (t) => (Array.isArray(t) ? t : String(t || "").split(",").map((s) => s.trim()).filter(Boolean));
+const userLink = (n) => html`<a href="#/admin/users/${enc(n)}">${n}</a>`;
+const vhostLink = (n) => html`<a href="#/admin/vhosts/${enc(n)}">${n}</a>`;
+const userTags = ["administrator", "monitoring", "policymaker", "management", "impersonator"];
+
+function tagPicker() {
+  return html`<div class="presets">Set: ${userTags.map((t) => html`<button type="button" class="link" data-action="addTag" data-tag="${t}">${t}</button>`)}</div>`;
+}
+
+function addTag(el) {
+  const input = el.closest("form").tags;
+  const tags = tagList(input.value);
+  if (!tags.includes(el.dataset.tag)) tags.push(el.dataset.tag);
+  input.value = tags.join(", ");
+}
+
+function vhostOptions(ctx, selected) {
+  return ctx.state.vhosts.map((v) => html`<option ${v.name === selected ? "selected" : ""}>${v.name}</option>`);
+}
+
+function permissionTable(ctx, rows, first) {
+  return table(ctx, null, [
+    [first === "user" ? "User" : "Virtual host", null, (p) => (first === "user" ? userLink(p.user) : vhostLink(p.vhost))],
+    ["Configure regexp", null, (p) => html`<code>${p.configure}</code>`],
+    ["Write regexp", null, (p) => html`<code>${p.write}</code>`],
+    ["Read regexp", null, (p) => html`<code>${p.read}</code>`],
+    ["", null, (p) => html`<button class="button small ghost" data-action="clearPerm" data-user="${p.user}" data-vhost="${p.vhost}">Clear</button>`],
+  ], rows, "No permissions");
+}
+
+function topicTable(ctx, rows, first) {
+  return table(ctx, null, [
+    [first === "user" ? "User" : "Virtual host", null, (p) => (first === "user" ? userLink(p.user) : vhostLink(p.vhost))],
+    ["Exchange", null, (p) => p.exchange],
+    ["Write regexp", null, (p) => html`<code>${p.write}</code>`],
+    ["Read regexp", null, (p) => html`<code>${p.read}</code>`],
+    ["", null, (p) => html`<button class="button small ghost" data-action="clearTopic" data-user="${p.user}" data-vhost="${p.vhost}" data-exchange="${p.exchange}">Clear</button>`],
+  ], rows, "No topic permissions");
+}
+
+function permForms(ctx, fixed) {
+  const userField = fixed.user !== undefined ? html`<input type="hidden" name="user" value="${fixed.user}">` : html`<label>User <select name="user">${(fixed.users || []).map((u) => html`<option>${u.name}</option>`)}</select></label>`;
+  const vhostField = fixed.vhost !== undefined ? html`<input type="hidden" name="vhost" value="${fixed.vhost}">` : html`<label>Virtual host <select name="vhost">${vhostOptions(ctx, ctx.state.vhost || "/")}</select></label>`;
+  return html`<div class="grid2">
+    <section class="panel"><h2>Set permission</h2>
+      <form data-form="setPerm" class="form">${userField}${vhostField}
+        <label>Configure regexp <input name="configure" value=".*"></label>
+        <label>Write regexp <input name="write" value=".*"></label>
+        <label>Read regexp <input name="read" value=".*"></label>
+        <div><button class="button">Set permission</button></div></form></section>
+    <section class="panel"><h2>Set topic permission</h2>
+      <form data-form="setTopic" class="form">${userField}${vhostField}
+        <label>Exchange <input name="exchange" value="amq.topic"></label>
+        <label>Write regexp <input name="write" value=".*"></label>
+        <label>Read regexp <input name="read" value=".*"></label>
+        <div><button class="button">Set topic permission</button></div></form></section></div>`;
+}
+
+const permActions = {
+  async clearPerm(el, ctx) {
+    const { user, vhost } = el.dataset;
+    if (!(await confirmDialog(`Clear the permissions of ${user} in ${vhost}?`, "Clear"))) return;
+    await api(`permissions/${enc(vhost)}/${enc(user)}`, { method: "DELETE" }).then(() => ctx.refresh(true), (e) => toast(e.message, "err"));
+  },
+  async clearTopic(el, ctx) {
+    const { user, vhost, exchange } = el.dataset;
+    await api(`topic-permissions/${enc(vhost)}/${enc(user)}/${enc(exchange)}`, { method: "DELETE" }).then(() => ctx.refresh(true), (e) => toast(e.message, "err"));
+  },
+};
+
+const permFormHandlers = {
+  async setPerm(form, ctx) {
+    const d = formData(form);
+    await api(`permissions/${enc(d.vhost)}/${enc(d.user)}`, { method: "PUT", body: { configure: d.configure, write: d.write, read: d.read } });
+    toast("Permission set");
+    ctx.refresh(true);
+  },
+  async setTopic(form, ctx) {
+    const d = formData(form);
+    await api(`topic-permissions/${enc(d.vhost)}/${enc(d.user)}`, { method: "PUT", body: { exchange: d.exchange, write: d.write, read: d.read } });
+    toast("Topic permission set");
+    ctx.refresh(true);
+  },
+};
+
+// ---- users -----------------------------------------------------------------
+
+const users = withLists({
+  title: "Users",
+  async render(ctx) {
+    const [env, perms] = await Promise.all([fetchList(ctx, "users", "users", { scoped: false }), api("permissions")]);
+    const access = {};
+    for (const p of perms) (access[p.user] ||= []).push(p.vhost);
+    const cols = [
+      ["Name", "name", (u) => userLink(u.name)],
+      ["Tags", null, (u) => tagList(u.tags).map((t) => tag(t, t === "administrator" ? "warn" : ""))],
+      ["Can access virtual hosts", null, (u) => (access[u.name] || []).join(", ") || html`<span class="muted">No access</span>`],
+      ["Has password", null, (u) => yes(u.password_hash)],
+    ];
+    return html`${adminNav(ctx, "users")}
+      <section class="panel">${listControls(ctx, "users", env, "users")}${table(ctx, "users", cols, env.items || [])}</section>
+      <details class="panel"><summary><h2>Add a user</h2></summary>
+        <form data-form="add" class="form">
+          <label>Username <input name="name" required autocomplete="off"></label>
+          <label>Password <input name="password" type="password" autocomplete="new-password"></label>
+          <label>Confirm password <input name="confirm" type="password" autocomplete="new-password"></label>
+          <label class="check"><input type="checkbox" name="nopassword"> No password (the user can only use other authentication methods)</label>
+          <label>Tags <input name="tags" placeholder="administrator, monitoring"></label>${tagPicker()}
+          <div><button class="button">Add user</button></div></form></details>`;
+  },
+  actions: { addTag },
+  forms: {
+    async add(form, ctx) {
+      const d = formData(form);
+      if (!d.nopassword && d.password !== d.confirm) throw new Error("Passwords do not match");
+      if (!d.nopassword && !d.password) throw new Error("Please set a password or choose no password");
+      const body = { tags: tagList(d.tags).join(",") };
+      if (d.nopassword) body.password_hash = "";
+      else body.password = d.password;
+      await api(`users/${enc(d.name)}`, { method: "PUT", body });
+      toast(`User ${d.name} added`);
+      ctx.refresh(true);
+    },
+  },
+});
+
+const user = {
+  title: (ctx) => `User ${ctx.params.name}`,
+  async render(ctx) {
+    const name = ctx.params.name;
+    const [u, perms, topics, limits] = await Promise.all([
+      api(`users/${enc(name)}`),
+      api(`users/${enc(name)}/permissions`),
+      api(`users/${enc(name)}/topic-permissions`),
+      api(`user-limits/${enc(name)}`).catch(() => []),
+    ]);
+    const lim = limits[0]?.value || {};
+    return html`${adminNav(ctx, "users")}
+      <div class="crumbs"><a href="#/admin/users">Users</a> / <b>${u.name}</b></div>
+      <section class="panel"><h2>Details</h2>${props([
+        ["Tags", tagList(u.tags).map((t) => tag(t)).concat([])],
+        ["Can log in with password", yes(u.password_hash)],
+        ["Password hashing", u.hashing_algorithm],
+        ["Limits", Object.keys(lim).length ? kvTable(lim) : ""],
+      ])}</section>
+      <section class="panel"><h2>Permissions</h2>${permissionTable(ctx, perms, "vhost")}
+        <h3>Topic permissions</h3>${topicTable(ctx, topics, "vhost")}</section>
+      ${permForms(ctx, { user: name })}
+      <div class="grid2">
+        <section class="panel"><h2>Update this user</h2>
+          <form data-form="update" class="form" data-reset="false">
+            <label>Tags <input name="tags" value="${tagList(u.tags).join(", ")}"></label>${tagPicker()}
+            <label>New password <input name="password" type="password" autocomplete="new-password" placeholder="leave empty to keep it"></label>
+            <label>Confirm <input name="confirm" type="password" autocomplete="new-password"></label>
+            <label class="check"><input type="checkbox" name="nopassword"> Remove the password</label>
+            <div><button class="button">Update user</button></div></form></section>
+        <section class="panel"><h2>User limits</h2>
+          <form data-form="limit" class="form">
+            <label>Limit <select name="limit"><option value="max-connections">max-connections</option><option value="max-channels">max-channels</option></select></label>
+            <label>Value <input name="value" type="number" min="-1" required></label>
+            <div><button class="button">Set limit</button></div></form>
+          ${Object.keys(lim).map((k) => html`<button class="button small ghost" data-action="clearLimit" data-limit="${k}">Clear ${k}</button> `)}
+        </section></div>
+      ${name === ctx.state.whoami.name ? "" : html`<section class="panel"><h2>Delete this user</h2><button class="button danger" data-action="delete">Delete user</button></section>`}`;
+  },
+  actions: {
+    ...permActions,
+    addTag,
+    async delete(el, ctx) {
+      if (!(await confirmDialog(`Delete user ${ctx.params.name}?`))) return;
+      await api(`users/${enc(ctx.params.name)}`, { method: "DELETE" }).then(() => {
+        toast("User deleted");
+        ctx.go("#/admin/users");
+      }, (e) => toast(e.message, "err"));
+    },
+    async clearLimit(el, ctx) {
+      await api(`user-limits/${enc(ctx.params.name)}/${enc(el.dataset.limit)}`, { method: "DELETE" }).then(() => ctx.refresh(true), (e) => toast(e.message, "err"));
+    },
+  },
+  forms: {
+    ...permFormHandlers,
+    async update(form, ctx) {
+      const d = formData(form);
+      const u = await api(`users/${enc(ctx.params.name)}`);
+      const body = { tags: tagList(d.tags).join(",") };
+      if (d.nopassword) body.password_hash = "";
+      else if (d.password) {
+        if (d.password !== d.confirm) throw new Error("Passwords do not match");
+        body.password = d.password;
+      } else {
+        body.password_hash = u.password_hash || "";
+        if (u.hashing_algorithm) body.hashing_algorithm = u.hashing_algorithm;
+      }
+      await api(`users/${enc(ctx.params.name)}`, { method: "PUT", body });
+      toast("User updated");
+      ctx.refresh(true);
+    },
+    async limit(form, ctx) {
+      const d = formData(form);
+      await api(`user-limits/${enc(ctx.params.name)}/${enc(d.limit)}`, { method: "PUT", body: { value: d.value } });
+      toast("Limit set");
+      ctx.refresh(true);
+    },
+  },
+};
+
+// ---- virtual hosts ---------------------------------------------------------
+
+const vhosts = withLists({
+  title: "Virtual Hosts",
+  async render(ctx) {
+    const [env, perms] = await Promise.all([fetchList(ctx, "vhosts", "vhosts", { scoped: false }), api("permissions")]);
+    const users = {};
+    for (const p of perms) (users[p.vhost] ||= []).push(p.user);
+    const cols = [
+      ["Name", "name", (v) => vhostLink(v.name)],
+      ["Description", null, (v) => v.description],
+      ["Tags", null, (v) => tagList(v.tags).map((t) => tag(t))],
+      ["Default queue type", "default_queue_type", (v) => v.default_queue_type],
+      ["Users", null, (v) => (users[v.name] || []).join(", ") || html`<span class="muted">none</span>`],
+      ["State", null, (v) => Object.values(v.cluster_state || {}).map((s) => tag(s, s === "running" ? "ok" : "err"))],
+      ["Ready", "messages_ready", (v) => fmtNum(v.messages_ready), "num"],
+      ["Unacked", "messages_unacknowledged", (v) => fmtNum(v.messages_unacknowledged), "num"],
+      ["Total", "messages", (v) => fmtNum(v.messages), "num"],
+    ];
+    return html`${adminNav(ctx, "vhosts")}
+      <section class="panel">${listControls(ctx, "vhosts", env, "virtual hosts")}<div id="vh-list" data-live>${table(ctx, "vhosts", cols, env.items || [])}</div></section>
+      <details class="panel"><summary><h2>Add a new virtual host</h2></summary>
+        <form data-form="add" class="form">
+          <label>Name <input name="name" required></label>
+          <label>Description <input name="description"></label>
+          <label>Tags <input name="tags" placeholder="comma separated"></label>
+          <label>Default queue type <select name="default_queue_type"><option>classic</option><option>quorum</option><option>stream</option></select></label>
+          <div><button class="button">Add virtual host</button></div></form></details>`;
+  },
+  forms: {
+    async add(form, ctx) {
+      const d = formData(form);
+      await api(`vhosts/${enc(d.name)}`, { method: "PUT", body: { description: d.description, tags: tagList(d.tags).join(","), default_queue_type: d.default_queue_type } });
+      toast(`Virtual host ${d.name} added`);
+      ctx.refresh(true);
+    },
+  },
+});
+
+const vhost = {
+  title: (ctx) => `Virtual host ${ctx.params.name}`,
+  async render(ctx) {
+    const name = ctx.params.name;
+    const [v, perms, topics, limits, users] = await Promise.all([
+      api(`vhosts/${enc(name)}`),
+      api(`vhosts/${enc(name)}/permissions`),
+      api(`vhosts/${enc(name)}/topic-permissions`),
+      api(`vhost-limits/${enc(name)}`).catch(() => []),
+      api("users?columns=name"),
+    ]);
+    const lim = limits[0]?.value || {};
+    return html`${adminNav(ctx, "vhosts")}
+      <div class="crumbs"><a href="#/admin/vhosts">Virtual Hosts</a> / <b>${v.name}</b></div>
+      <section class="panel"><h2>Details</h2>${props([
+        ["Description", v.description],
+        ["Tags", tagList(v.tags).map((t) => tag(t))],
+        ["Default queue type", v.default_queue_type],
+        ["Messages", `${fmtNum(v.messages)} (${fmtNum(v.messages_ready)} ready, ${fmtNum(v.messages_unacknowledged)} unacked)`],
+        ["Limits", Object.keys(lim).length ? kvTable(lim) : ""],
+      ])}</section>
+      <section class="panel"><h2>Permissions</h2>${permissionTable(ctx, perms, "user")}<h3>Topic permissions</h3>${topicTable(ctx, topics, "user")}</section>
+      ${permForms(ctx, { vhost: name, users })}
+      <div class="grid2">
+        <section class="panel"><h2>Update this virtual host</h2>
+          <form data-form="update" class="form" data-reset="false">
+            <label>Description <input name="description" value="${v.description}"></label>
+            <label>Tags <input name="tags" value="${tagList(v.tags).join(", ")}"></label>
+            <label>Default queue type <select name="default_queue_type">${["classic", "quorum", "stream"].map((t) => html`<option ${t === v.default_queue_type ? "selected" : ""}>${t}</option>`)}</select></label>
+            <div><button class="button">Update</button></div></form></section>
+        <section class="panel"><h2>Virtual host limits</h2>
+          <form data-form="limit" class="form">
+            <label>Limit <select name="limit"><option value="max-connections">max-connections</option><option value="max-queues">max-queues</option></select></label>
+            <label>Value <input name="value" type="number" min="-1" required></label>
+            <div><button class="button">Set limit</button></div></form>
+          ${Object.keys(lim).map((k) => html`<button class="button small ghost" data-action="clearLimit" data-limit="${k}">Clear ${k}</button> `)}
+        </section></div>
+      <section class="panel"><h2>Delete this virtual host</h2>
+        <p class="muted">Deletes every exchange, queue, binding, permission and message in it.</p>
+        <button class="button danger" data-action="delete">Delete virtual host</button></section>`;
+  },
+  actions: {
+    ...permActions,
+    async delete(el, ctx) {
+      if (!(await confirmDialog(`Delete virtual host ${ctx.params.name} and everything in it?`))) return;
+      await api(`vhosts/${enc(ctx.params.name)}`, { method: "DELETE" }).then(() => {
+        toast("Virtual host deleted");
+        ctx.go("#/admin/vhosts");
+      }, (e) => toast(e.message, "err"));
+    },
+    async clearLimit(el, ctx) {
+      await api(`vhost-limits/${enc(ctx.params.name)}/${enc(el.dataset.limit)}`, { method: "DELETE" }).then(() => ctx.refresh(true), (e) => toast(e.message, "err"));
+    },
+  },
+  forms: {
+    ...permFormHandlers,
+    async update(form, ctx) {
+      const d = formData(form);
+      await api(`vhosts/${enc(ctx.params.name)}`, { method: "PUT", body: { description: d.description, tags: tagList(d.tags).join(","), default_queue_type: d.default_queue_type } });
+      toast("Virtual host updated");
+      ctx.refresh(true);
+    },
+    async limit(form, ctx) {
+      const d = formData(form);
+      await api(`vhost-limits/${enc(ctx.params.name)}/${enc(d.limit)}`, { method: "PUT", body: { value: d.value } });
+      toast("Limit set");
+      ctx.refresh(true);
+    },
+  },
+};
+
+// ---- policies --------------------------------------------------------------
+
+const policyKeys = {
+  queues: [
+    ["max-length", "number"], ["max-length-bytes", "number"], ["overflow", "string"], ["expires", "number"], ["message-ttl", "number"],
+    ["dead-letter-exchange", "string"], ["dead-letter-routing-key", "string"], ["delivery-limit", "number"], ["max-age", "string"],
+    ["stream-max-segment-size-bytes", "number"], ["queue-mode", "string"], ["single-active-consumer", "boolean"],
+  ],
+  exchanges: [["alternate-exchange", "string"]],
+};
+
+const policies = withLists({
+  title: "Policies",
+  async render(ctx) {
+    const env = await fetchList(ctx, "policies", "policies");
+    const cols = [
+      ["Virtual host", "vhost", (p) => p.vhost],
+      ["Name", "name", (p) => p.name],
+      ["Pattern", "pattern", (p) => html`<code>${p.pattern}</code>`],
+      ["Apply to", "apply-to", (p) => p["apply-to"]],
+      ["Definition", null, (p) => Object.entries(p.definition || {}).map(([k, v]) => html`<span class="arg">${k}: ${typeof v === "object" ? JSON.stringify(v) : String(v)}</span>`)],
+      ["Priority", "priority", (p) => p.priority, "num"],
+      ["", null, (p) => html`<button class="button small ghost" data-action="edit" data-policy="${JSON.stringify(p)}">Edit</button>
+        <button class="button small ghost" data-action="delete" data-vhost="${p.vhost}" data-name="${p.name}">Delete</button>`],
+    ];
+    return html`${adminNav(ctx, "policies")}
+      <section class="panel"><h2>User policies</h2>${listControls(ctx, "policies", env, "policies")}<div id="pol-list" data-live>${table(ctx, "policies", cols, env.items || [], "No policies")}</div></section>
+      <details class="panel" id="policy-form-box"><summary><h2>Add / update a policy</h2></summary>
+        <form data-form="save" class="form">
+          <label>Virtual host <select name="vhost">${vhostOptions(ctx, ctx.state.vhost || "/")}</select></label>
+          <label>Name <input name="name" required></label>
+          <label>Pattern <input name="pattern" required placeholder="^amq\\."></label>
+          <label>Apply to <select name="apply_to">
+            <option value="all">Exchanges and queues</option><option value="exchanges">Exchanges</option><option value="queues">Queues [All types]</option>
+            <option value="classic_queues">Queues [Classic]</option><option value="quorum_queues">Queues [Quorum]</option><option value="streams">Streams</option></select></label>
+          <label>Priority <input name="priority" type="number" value="0"></label>
+          <div class="field"><span>Definition</span>${argEditor("def", [...policyKeys.queues, ...policyKeys.exchanges])}</div>
+          <div><button class="button">Add / update policy</button></div></form></details>
+      <section class="panel"><h2>Operator policies</h2><p class="muted">Operator policies are not supported by BunnyMQ; user policies cover the same keys.</p></section>`;
+  },
+  actions: {
+    async delete(el, ctx) {
+      const { vhost, name } = el.dataset;
+      if (!(await confirmDialog(`Delete policy ${name}?`))) return;
+      await api(`policies/${enc(vhost)}/${enc(name)}`, { method: "DELETE" }).then(() => {
+        toast("Policy deleted");
+        ctx.refresh(true);
+      }, (e) => toast(e.message, "err"));
+    },
+    edit(el) {
+      const p = JSON.parse(el.dataset.policy);
+      const box = document.getElementById("policy-form-box");
+      box.open = true;
+      const f = box.querySelector("form");
+      f.vhost.value = p.vhost;
+      f.name.value = p.name;
+      f.pattern.value = p.pattern;
+      f.apply_to.value = p["apply-to"];
+      f.priority.value = p.priority;
+      const rows = f.querySelectorAll(".argrow");
+      rows.forEach((r, i) => i && r.remove());
+      const args = f.querySelector(".args");
+      Object.entries(p.definition || {}).forEach(([k, v]) => {
+        const last = [...args.querySelectorAll(".argrow")].pop();
+        last.querySelector(".k").value = k;
+        last.querySelector(".v").value = Array.isArray(v) ? v.join(",") : String(v);
+        last.querySelector(".t").value = typeof v === "number" ? "number" : typeof v === "boolean" ? "boolean" : Array.isArray(v) ? "list" : "string";
+        args.dispatchEvent(new Event("input"));
+      });
+      box.scrollIntoView({ behavior: "smooth" });
+    },
+  },
+  forms: {
+    async save(form, ctx) {
+      const d = formData(form);
+      const definition = readArgs(form, "def");
+      if (!Object.keys(definition).length) throw new Error("A policy needs at least one definition key");
+      await api(`policies/${enc(d.vhost)}/${enc(d.name)}`, { method: "PUT", body: { pattern: d.pattern, definition, priority: d.priority || 0, "apply-to": d.apply_to } });
+      toast(`Policy ${d.name} saved`);
+      ctx.refresh(true);
+    },
+  },
+});
+
+// ---- limits ----------------------------------------------------------------
+
+const limits = {
+  title: "Limits",
+  async render(ctx) {
+    const [vl, ul, users] = await Promise.all([api("vhost-limits"), api("user-limits"), api("users?columns=name")]);
+    const flat = (rows, key) => rows.flatMap((r) => Object.entries(r.value || {}).map(([limit, value]) => ({ owner: r[key], limit, value })));
+    return html`${adminNav(ctx, "limits")}
+      <div class="grid2">
+        <section class="panel"><h2>Virtual host limits</h2>${table(ctx, null, [
+          ["Virtual host", null, (r) => vhostLink(r.owner)], ["Limit", null, (r) => r.limit], ["Value", null, (r) => fmtNum(r.value), "num"],
+          ["", null, (r) => html`<button class="button small ghost" data-action="clear" data-kind="vhost" data-owner="${r.owner}" data-limit="${r.limit}">Clear</button>`],
+        ], flat(vl, "vhost"), "No virtual host limits")}
+          <form data-form="set" class="form"><input type="hidden" name="kind" value="vhost">
+            <label>Virtual host <select name="owner">${vhostOptions(ctx, ctx.state.vhost || "/")}</select></label>
+            <label>Limit <select name="limit"><option>max-connections</option><option>max-queues</option></select></label>
+            <label>Value <input name="value" type="number" min="-1" required></label>
+            <div><button class="button">Set / update limit</button></div></form></section>
+        <section class="panel"><h2>User limits</h2>${table(ctx, null, [
+          ["User", null, (r) => userLink(r.owner)], ["Limit", null, (r) => r.limit], ["Value", null, (r) => fmtNum(r.value), "num"],
+          ["", null, (r) => html`<button class="button small ghost" data-action="clear" data-kind="user" data-owner="${r.owner}" data-limit="${r.limit}">Clear</button>`],
+        ], flat(ul, "user"), "No user limits")}
+          <form data-form="set" class="form"><input type="hidden" name="kind" value="user">
+            <label>User <select name="owner">${users.map((u) => html`<option>${u.name}</option>`)}</select></label>
+            <label>Limit <select name="limit"><option>max-connections</option><option>max-channels</option></select></label>
+            <label>Value <input name="value" type="number" min="-1" required></label>
+            <div><button class="button">Set / update limit</button></div></form></section>
+      </div>`;
+  },
+  actions: {
+    async clear(el, ctx) {
+      const { kind, owner, limit } = el.dataset;
+      await api(`${kind}-limits/${enc(owner)}/${enc(limit)}`, { method: "DELETE" }).then(() => ctx.refresh(true), (e) => toast(e.message, "err"));
+    },
+  },
+  forms: {
+    async set(form, ctx) {
+      const d = formData(form);
+      await api(`${d.kind}-limits/${enc(d.owner)}/${enc(d.limit)}`, { method: "PUT", body: { value: d.value } });
+      toast("Limit set");
+      ctx.refresh(true);
+    },
+  },
+};
+
+// ---- feature flags and cluster ---------------------------------------------
+
+const featureFlags = {
+  title: "Feature Flags",
+  async render(ctx) {
+    const flags = await api("feature-flags");
+    return html`${adminNav(ctx, "feature-flags")}
+      <section class="panel">${table(ctx, null, [
+        ["Name", null, (f) => html`<code>${f.name}</code>`],
+        ["State", null, (f) => (f.state === "enabled" ? tag("enabled", "ok") : html`${tag(f.state, "muted")} <button class="button small" data-action="enable" data-name="${f.name}">Enable</button>`)],
+        ["Stability", null, (f) => tag(f.stability || "stable", f.stability === "experimental" ? "warn" : "")],
+        ["Description", null, (f) => html`${f.desc}${f.doc_url ? html` <a href="${f.doc_url}" target="_blank" rel="noopener">docs</a>` : ""}`],
+        ["Provided by", null, (f) => f.provided_by],
+      ], flags, "No feature flags")}</section>`;
+  },
+  actions: {
+    async enable(el, ctx) {
+      await api(`feature-flags/${enc(el.dataset.name)}/enable`, { method: "PUT", body: {} }).then(() => {
+        toast("Feature flag enabled");
+        ctx.refresh(true);
+      }, (e) => toast(e.message, "err"));
+    },
+  },
+};
+
+const cluster = {
+  title: "Cluster",
+  async render(ctx) {
+    const [name, nodes] = await Promise.all([api("cluster-name"), api("nodes").catch(() => [])]);
+    return html`${adminNav(ctx, "cluster")}
+      <section class="panel"><h2>Cluster name</h2>
+        <form data-form="rename" class="row" data-reset="false"><input name="name" value="${name.name}" size="40" required>
+        <button class="button">Change name</button></form>
+        <p class="muted">BunnyMQ runs as a single node; the name is what clients and tools see as the cluster name.</p></section>
+      <section class="panel"><h2>Nodes</h2>${table(ctx, null, [
+        ["Name", null, (n) => n.name], ["Type", null, (n) => n.type], ["Running", null, (n) => yes(n.running)],
+        ["Enabled plugins", null, (n) => (n.enabled_plugins || []).map((p) => tag(p))],
+      ], nodes)}</section>`;
+  },
+  forms: {
+    async rename(form, ctx) {
+      await api("cluster-name", { method: "PUT", body: { name: form.name.value } });
+      toast("Cluster name changed");
+      ctx.refresh(true);
+    },
+  },
+};
+
+const adminIndex = {
+  title: "Admin",
+  async render(ctx) {
+    ctx.go(isAdmin(ctx) ? "#/admin/users" : "#/admin/policies");
+    return html``;
+  },
+};
+
+export const adminRoutes = [
+  { path: ["admin"], view: adminIndex },
+  { path: ["admin", "users"], view: users, tab: "admin" },
+  { path: ["admin", "users", ":name"], view: user, tab: "admin" },
+  { path: ["admin", "vhosts"], view: vhosts, tab: "admin" },
+  { path: ["admin", "vhosts", ":name"], view: vhost, tab: "admin" },
+  { path: ["admin", "policies"], view: policies, tab: "admin" },
+  { path: ["admin", "limits"], view: limits, tab: "admin" },
+  { path: ["admin", "feature-flags"], view: featureFlags, tab: "admin" },
+  { path: ["admin", "cluster"], view: cluster, tab: "admin" },
+];
+
+export { readArgs };

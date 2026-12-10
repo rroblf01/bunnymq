@@ -102,3 +102,38 @@ func TestDeleteQueueRemovesLog(t *testing.T) {
 		t.Fatal("queue should have been deleted")
 	}
 }
+
+// TestRedeclareAfterRestart checks that integer arguments keep their type
+// across a restart: clients redeclare their queues on every start with the
+// same arguments, which must stay equivalent, and headers bindings must keep
+// matching integer header values.
+func TestRedeclareAfterRestart(t *testing.T) {
+	dir := t.TempDir()
+	b := openTestBroker(t, dir)
+	v, _ := b.VHost("/")
+	args := model.Table{"x-max-length": int32(100), "x-message-ttl": int64(60000), "x-overflow": "reject-publish"}
+	if _, err := v.DeclareQueue("q", false, true, false, false, args, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.DeclareExchange("h", "headers", false, true, false, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.BindQueue("q", "h", "", model.Table{"x-match": "all", "n": int32(7)}); err != nil {
+		t.Fatal(err)
+	}
+	b.Close()
+
+	b2 := openTestBroker(t, dir)
+	defer b2.Close()
+	v2, _ := b2.VHost("/")
+	if _, err := v2.DeclareQueue("q", false, true, false, false, args, ""); err != nil {
+		t.Fatalf("redeclare after restart: %v", err)
+	}
+	n, err := v2.Publish("h", "", &model.Message{Properties: model.Properties{Headers: model.Table{"n": int32(7)}}, Body: []byte("x")})
+	if err != nil || n != 1 {
+		t.Fatalf("headers routing after restart: routed=%d err=%v", n, err)
+	}
+	if err := v2.UnbindQueue("q", "h", "", model.Table{"x-match": "all", "n": int32(7)}); err != nil {
+		t.Fatalf("unbind after restart: %v", err)
+	}
+}

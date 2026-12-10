@@ -25,10 +25,16 @@ func (s *Server) vhostJSON(v *broker.VHost) map[string]any {
 		tags = []string{}
 	}
 	ready, unacked := 0, 0
+	var st broker.QueueStats
 	for _, q := range v.Queues() {
 		a, u := q.Depth()
 		ready += a
 		unacked += u
+		qs := q.Info().Stats
+		st.Publish += qs.Publish
+		st.Deliver += qs.Deliver
+		st.Ack += qs.Ack
+		st.Redeliver += qs.Redeliver
 	}
 	dqt := meta.DefaultQueueType
 	if dqt == "" {
@@ -43,6 +49,10 @@ func (s *Server) vhostJSON(v *broker.VHost) map[string]any {
 		"messages_details":                map[string]any{"rate": s.rates.rate("v/"+v.Name+"/messages", uint64(ready+unacked))},
 		"messages_ready_details":          map[string]any{"rate": s.rates.rate("v/"+v.Name+"/ready", uint64(ready))},
 		"messages_unacknowledged_details": map[string]any{"rate": s.rates.rate("v/"+v.Name+"/unacked", uint64(unacked))},
+		"message_stats": s.stats("v/"+v.Name, map[string]uint64{
+			"publish": st.Publish, "deliver_get": st.Deliver, "deliver": st.Deliver,
+			"ack": st.Ack, "redeliver": st.Redeliver,
+		}),
 	}
 }
 
@@ -134,6 +144,9 @@ func (s *Server) exchangeJSON(v *broker.VHost, e *broker.Exchange) map[string]an
 	}
 	if p := e.Policy(); p != "" {
 		out["policy"] = p
+	}
+	if in, routed := e.PublishStats(); in > 0 || routed > 0 {
+		out["message_stats"] = s.stats("x/"+v.Name+"/"+e.Name, map[string]uint64{"publish_in": in, "publish_out": routed})
 	}
 	if e.Type == broker.DelayedExchangeType {
 		out["messages_delayed"] = e.DelayedMessages()

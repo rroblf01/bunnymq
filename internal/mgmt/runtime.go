@@ -145,9 +145,16 @@ func (s *Server) connectionJSON(c broker.ConnectionInfo) map[string]any {
 		"peer_host": peerHost, "peer_port": peerPort, "host": host, "port": port,
 		"ssl": c.TLS, "timeout": c.Heartbeat, "frame_max": c.FrameMax, "channel_max": c.ChannelMax,
 		"client_properties": nonNilTable(c.ClientProperties),
-		"recv_oct":          0, "send_oct": 0, "recv_cnt": 0, "send_cnt": 0,
-		"details": nonNilMap(c.Details),
+		"details":           nonNilMap(c.Details),
 	}
+	var io broker.IOStats
+	if c.Stats != nil {
+		io = c.Stats()
+	}
+	key := "c/" + c.Name()
+	out["recv_oct"], out["send_oct"], out["recv_cnt"], out["send_cnt"] = io.RecvOct, io.SendOct, io.RecvCnt, io.SendCnt
+	out["recv_oct_details"] = map[string]any{"rate": s.rates.rate(key+"/recv_oct", io.RecvOct)}
+	out["send_oct_details"] = map[string]any{"rate": s.rates.rate(key+"/send_oct", io.SendOct)}
 	if name, ok := c.ClientProperties["connection_name"].(string); ok {
 		out["user_provided_name"] = name
 	}

@@ -303,6 +303,7 @@ func (c *conn) connect() bool {
 	// Like RabbitMQ, the vhost and user connection limits are checked
 	// before the session is touched, and refused with "quota exceeded".
 	id, lerr := c.srv.Broker.AdmitConnection(broker.ConnectionInfo{
+		Stats:    broker.StatsOf(c.nc),
 		Protocol: "MQTT " + versionString(level), Remote: c.nc.RemoteAddr().String(),
 		User: username, VHost: vhost, State: "running", Blocked: c.throttle.Blocked,
 		Local: c.nc.LocalAddr().String(), Close: func(string) { c.throttle.Kill(); _ = c.nc.Close() },

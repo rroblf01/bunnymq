@@ -550,6 +550,7 @@ func (v *VHost) publishDeadLetter(exchangeName, routingKey string, msg *model.Me
 func (v *VHost) publish(exchangeName, routingKey string, msg *model.Message, d *durability, accept func(*Queue) bool, redelivered bool) (PublishResult, *Error) {
 	var res PublishResult
 	var queues []*Queue
+	var source *Exchange
 	if exchangeName == "" && strings.HasPrefix(routingKey, replyToPrefix) {
 		// Direct reply-to: the reply goes straight to the consumer and is
 		// neither queued nor persisted.
@@ -576,6 +577,7 @@ func (v *VHost) publish(exchangeName, routingKey string, msg *model.Message, d *
 		if ex.Internal {
 			return res, errf(CodeAccessRefused, "cannot publish to internal exchange '%s' in vhost '%s'", exchangeName, v.Name)
 		}
+		source = ex
 		seen := map[*Exchange]bool{}
 		if delay, ok := delayOf(ex, msg); ok {
 			// The message waits in the vhost: this publish routes nowhere.
@@ -607,6 +609,10 @@ func (v *VHost) publish(exchangeName, routingKey string, msg *model.Message, d *
 			v.broker.stats.Unroutable.Add(1)
 		} else {
 			v.broker.stats.Routed.Add(1)
+		}
+		if source != nil {
+			source.publishIn.Add(1)
+			source.publishOut.Add(uint64(len(queues)))
 		}
 	}
 	for _, q := range queues {

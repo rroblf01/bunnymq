@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/rroblf01/bunnymq/internal/model"
 )
@@ -21,6 +22,10 @@ type Exchange struct {
 	// kind is the type that routes messages: Type, or the x-delayed-type of
 	// a delayed message exchange.
 	kind string
+
+	// publishIn and publishOut count client publishes into the exchange and
+	// the copies it routed to queues, for the management API.
+	publishIn, publishOut atomic.Uint64
 
 	mu       sync.RWMutex
 	bindings []*Binding // in creation order, for listings and fanout/headers routing
@@ -303,4 +308,10 @@ func (e *Exchange) Policy() string {
 // routing key, as routing does.
 func TopicMatches(pattern, key string) bool {
 	return topicMatch(pattern, key)
+}
+
+// PublishStats returns the messages published into the exchange and the
+// copies it routed to queues.
+func (e *Exchange) PublishStats() (in, out uint64) {
+	return e.publishIn.Load(), e.publishOut.Load()
 }

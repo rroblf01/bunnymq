@@ -12,6 +12,13 @@ the image itself with the drop-in test.
 
 ### Fixed
 
+- Integer arguments of durable queues, exchanges, bindings and policies keep
+  their type across a restart. They came back as floating point numbers, so a
+  client redeclaring its queue with the same `x-max-length` after a broker
+  restart got `PRECONDITION_FAILED`, and headers bindings on integer values
+  stopped matching.
+- The management UI's static files are served without credentials, like
+  RabbitMQ's; the API still requires them.
 - `x-stream-max-segment-size-bytes` below 4096 or above 3000000000 is refused
   with RabbitMQ's errors.
 - Messages published to a stream without a delivery mode read back with
@@ -235,6 +242,16 @@ the image itself with the drop-in test.
 
 ### Added
 
+- A new management UI on port 15672 that covers what RabbitMQ's does for a
+  single node: overview charts, node resources, connections, channels,
+  exchanges, queues and streams (declare, bind, publish, get, purge, delete),
+  users, virtual hosts, permissions, policies, limits, feature flags and
+  definitions export/import. It logs in through the API like RabbitMQ's UI,
+  refreshes live without resetting forms and has a dark mode.
+- The management API reports connection traffic (`recv_oct`, `send_oct`,
+  `recv_cnt`, `send_cnt` and rates), `message_stats` per vhost and
+  `publish_in`/`publish_out` per exchange; the counters were always 0 or
+  missing.
 - The RabbitMQ stream protocol (the `rabbitmq_stream` plugin, port 5552 and
   5551 with TLS): publishing with confirms and deduplication of named
   publishers, chunk-based subscriptions with credit, offset specifications and

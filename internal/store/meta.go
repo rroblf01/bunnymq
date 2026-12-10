@@ -3,6 +3,7 @@
 package store
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -72,10 +73,14 @@ func (s *Store) SaveJSON(name string, v any) error {
 }
 
 // LoadJSON loads a JSON snapshot. It returns os.ErrNotExist when absent.
+// Numbers in untyped values are kept as json.Number, so the caller can
+// restore integers exactly (see model.FromJSON).
 func (s *Store) LoadJSON(name string, v any) error {
 	b, err := os.ReadFile(filepath.Join(s.dir, name))
 	if err != nil {
 		return err
 	}
-	return json.Unmarshal(b, v)
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.UseNumber()
+	return dec.Decode(v)
 }

@@ -292,6 +292,7 @@ func (c *amqpConn) handshake() error {
 	c.out = make(chan [][]byte, 128)
 	_, isTLS := c.nc.(*tls.Conn)
 	id, lerr := c.srv.Broker.AdmitConnection(broker.ConnectionInfo{
+		Stats:            broker.StatsOf(c.nc),
 		Protocol:         "AMQP 0-9-1",
 		Remote:           c.nc.RemoteAddr().String(),
 		Local:            c.nc.LocalAddr().String(),

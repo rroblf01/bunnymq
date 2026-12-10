@@ -4,37 +4,13 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>BunnyMQ Management</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/js/app.js"></script>
 </head>
 <body>
-  <header class="topbar">
-    <div class="brand"><span class="logo">B</span> BunnyMQ</div>
-    <div class="node" id="node">connecting…</div>
-  </header>
-  <div class="layout">
-    <nav class="sidebar">
-      <button class="nav active" data-view="overview">Overview</button>
-      <button class="nav" data-view="connections">Connections</button>
-      <button class="nav" data-view="channels">Channels</button>
-      <button class="nav" data-view="mqtt">MQTT</button>
-      <button class="nav" data-view="stomp">STOMP</button>
-      <button class="nav" data-view="amqp10">AMQP 1.0</button>
-      <button class="nav" data-view="exchanges">Exchanges</button>
-      <button class="nav" data-view="queues">Queues</button>
-      <button class="nav" data-view="bindings">Bindings</button>
-      <button class="nav" data-view="users">Users</button>
-    </nav>
-    <main class="content">
-      <div class="titlebar">
-        <h1 id="title">Overview</h1>
-        <div class="actions">
-          <button id="refresh" class="button">Refresh</button>
-          <a class="button ghost" href="/api/definitions" target="_blank">Definitions</a>
-        </div>
-      </div>
-      <section id="view" class="view"></section>
-    </main>
-  </div>
-  <script src="/app.js"></script>
+  <div id="app"><div class="loading">Loading…</div></div>
+  <div id="toasts" aria-live="polite"></div>
+  <noscript>The management UI needs JavaScript. The HTTP API is available under /api/.</noscript>
 </body>
 </html>
