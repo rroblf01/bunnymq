@@ -55,7 +55,8 @@ docker compose -f test/compat/differential/compose.yaml down -v
 
 Both brokers read the same `rabbitmq/rabbitmq.conf` and `enabled_plugins`.
 `http-diff` exercises the management API (vhosts, exchanges, queues, bindings,
-publish/get, users, permissions, health checks, definitions) and compares the
+publish/get, users, permissions, policies and operator policies, deprecated
+features, health checks, definitions) and compares the
 status code and the normalized body of every response. `amqp10-diff` uses
 RabbitMQ's AMQP 1.0 Python client (`rabbitmq-amqp-python-client`) for the
 `/management` node, v2 addresses, publish and consumer outcomes, large and
@@ -73,7 +74,8 @@ operations, offsets, credit, filtering, retention and management.
 the handshake and errors, `Create`/`Delete` and their arguments, publishing,
 confirms and deduplication, subscriptions (offset specifications, credit,
 `Deliver` v2, metadata updates), stored offsets and statistics, filtering,
-conversion to and from AMQP 0-9-1, single active consumers and super streams.
+conversion to and from AMQP 0-9-1, single active consumers, super streams
+and the stream management API (connections, publishers and consumers).
 `stomp-diff` sends raw frames and compares MESSAGE headers, SEND conversion
 to AMQP 0-9-1 properties, refused SENDs and destinations. `delayed-diff` compares
 the delayed message exchange against `rabbitmq-delayed`: RabbitMQ 4.2 with the

@@ -28,17 +28,20 @@ const (
 	PluginWebMQTT    = "rabbitmq_web_mqtt"
 	PluginWebSTOMP   = "rabbitmq_web_stomp"
 	PluginStream     = "rabbitmq_stream"
+	// PluginStreamManagement adds the stream pages and /api/stream endpoints
+	// to the management plugin.
+	PluginStreamManagement = "rabbitmq_stream_management"
 )
 
 // DefaultPlugins is the plugin set used when no enabled_plugins file or
 // RABBITMQ_ENABLED_PLUGINS variable says otherwise: every protocol BunnyMQ
 // implements is enabled.
-var DefaultPlugins = []string{PluginManagement, PluginPrometheus, PluginMQTT, PluginSTOMP, PluginWebMQTT, PluginWebSTOMP, PluginStream}
+var DefaultPlugins = []string{PluginManagement, PluginPrometheus, PluginMQTT, PluginSTOMP, PluginWebMQTT, PluginWebSTOMP, PluginStream, PluginStreamManagement}
 
 // supportedPlugins also lists plugins whose functionality is built in.
 var supportedPlugins = map[string]bool{
 	PluginManagement: true, PluginPrometheus: true, PluginMQTT: true, PluginSTOMP: true,
-	PluginWebMQTT: true, PluginWebSTOMP: true, PluginStream: true,
+	PluginWebMQTT: true, PluginWebSTOMP: true, PluginStream: true, PluginStreamManagement: true,
 	"rabbitmq_management_agent": true, "rabbitmq_amqp1_0": true, "rabbitmq_web_dispatch": true,
 }
 
@@ -496,9 +499,13 @@ func applyPlugins(cfg *Config, plugins []string) {
 			cfg.warn("plugin %s is not supported by BunnyMQ and is ignored", p)
 		}
 	}
-	// Web plugins depend on their protocol plugin, as in RabbitMQ.
+	// Web plugins depend on their protocol plugin, and stream management on
+	// the stream and management plugins, as in RabbitMQ.
 	mqtt := enabled[PluginMQTT] || enabled[PluginWebMQTT]
 	stomp := enabled[PluginSTOMP] || enabled[PluginWebSTOMP]
+	if enabled[PluginStreamManagement] {
+		enabled[PluginStream], enabled[PluginManagement] = true, true
+	}
 	if !enabled[PluginManagement] {
 		cfg.MGMTListen = ""
 	}

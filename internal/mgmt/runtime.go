@@ -648,6 +648,63 @@ func (s *Server) handleFeatureFlagEnable(w http.ResponseWriter, r *http.Request)
 	badRequest(w, "unknown feature flag "+r.PathValue("name"))
 }
 
+// deprecatedFeature is an entry of RabbitMQ 4.3's deprecated features. The
+// phase is RabbitMQ's; the state says what BunnyMQ does, which for global
+// QoS, transient non-exclusive queues and the queue master locator is to
+// allow them (RabbitMQ 4.3 denies them by default).
+type deprecatedFeature struct {
+	name, phase, docURL, provider string
+	permitted                     func(s *Server) bool
+}
+
+var deprecatedFeatures = []deprecatedFeature{
+	{"queue_master_locator", "denied_by_default", "", "rabbit", func(*Server) bool { return true }},
+	{"global_qos", "denied_by_default", "https://blog.rabbitmq.com/posts/2021/08/4.0-deprecation-announcements/#removal-of-global-qos", "rabbit", func(*Server) bool { return true }},
+	{"transient_nonexcl_queues", "denied_by_default", "https://blog.rabbitmq.com/posts/2021/08/4.0-deprecation-announcements/#removal-of-transient-non-exclusive-queues", "rabbit", func(*Server) bool { return true }},
+	{"amqp_filter_set_bug", "denied_by_default", "https://docs.oasis-open.org/amqp/core/v1.0/os/amqp-core-messaging-v1.0-os.html#type-filter-set", "rabbit", func(*Server) bool { return false }},
+	{"amqp_address_v1", "denied_by_default", "https://www.rabbitmq.com/docs/amqp#addresses", "rabbit", func(s *Server) bool { return s.Config != nil && s.Config.PermitAMQPAddressV1 }},
+	{"management_metrics_collection", "permitted_by_default", "https://blog.rabbitmq.com/posts/2021/08/4.0-deprecation-announcements/#disable-metrics-delivery-via-the-management-api--ui", "rabbitmq_management_agent", func(*Server) bool { return true }},
+	{"classic_queue_mirroring", "removed", "https://blog.rabbitmq.com/posts/2021/08/4.0-deprecation-announcements/#removal-of-classic-queue-mirroring", "rabbit", func(*Server) bool { return false }},
+	{"ram_node_type", "removed", "https://blog.rabbitmq.com/posts/2021/08/4.0-deprecation-announcements/#removal-of-ram-nodes", "rabbit", func(*Server) bool { return false }},
+}
+
+func (s *Server) deprecatedFeatureJSON(f deprecatedFeature) map[string]any {
+	state := "denied"
+	if f.permitted(s) {
+		state = "permitted"
+	}
+	return map[string]any{"name": f.name, "state": state, "desc": "", "deprecation_phase": f.phase,
+		"doc_url": f.docURL, "provided_by": f.provider}
+}
+
+func (s *Server) handleDeprecatedFeatures(w http.ResponseWriter, r *http.Request) {
+	out := make([]map[string]any, 0, len(deprecatedFeatures))
+	for _, f := range deprecatedFeatures {
+		out = append(out, s.deprecatedFeatureJSON(f))
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// handleDeprecatedFeaturesUsed lists the deprecated features in use: BunnyMQ
+// tracks transient non-exclusive queues.
+func (s *Server) handleDeprecatedFeaturesUsed(w http.ResponseWriter, r *http.Request) {
+	out := []map[string]any{}
+	used := false
+	for _, v := range s.Broker.VHosts() {
+		for _, q := range v.Queues() {
+			used = used || (!q.Durable && !q.Exclusive)
+		}
+	}
+	if used {
+		for _, f := range deprecatedFeatures {
+			if f.name == "transient_nonexcl_queues" {
+				out = append(out, s.deprecatedFeatureJSON(f))
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
 func emptyList(w http.ResponseWriter, r *http.Request) { writeJSON(w, http.StatusOK, []any{}) }
 
 func notFoundHandler(w http.ResponseWriter, r *http.Request) { notFound(w) }

@@ -90,6 +90,28 @@ type ConnectionInfo struct {
 	Blocked func() bool `json:"-"`
 	// Stats, when set, reports the socket's traffic counters.
 	Stats func() IOStats `json:"-"`
+	// StreamClients, when set, reports a stream protocol connection's
+	// publishers and consumers.
+	StreamClients func() ([]StreamPublisherInfo, []StreamConsumerInfo) `json:"-"`
+}
+
+// StreamPublisherInfo describes a publisher of a stream protocol connection.
+type StreamPublisherInfo struct {
+	ID                            uint8
+	Reference, Stream             string
+	Published, Confirmed, Errored uint64
+}
+
+// StreamConsumerInfo describes a subscription of a stream protocol
+// connection. Offset is the last offset delivered (valid when Consumed > 0).
+type StreamConsumerInfo struct {
+	ID                   uint8
+	Stream               string
+	Offset, OffsetLag    uint64
+	Consumed             uint64
+	Credits              int
+	Active, SingleActive bool
+	Properties           map[string]string
 }
 
 // IOStats are a connection's socket counters: octets and read or write calls.
@@ -485,6 +507,11 @@ func (b *Broker) Import(snap Snapshot) error {
 				return err
 			}
 		}
+		for _, p := range vs.OperatorPolicies {
+			if err := v.SetOperatorPolicy(p); err != nil {
+				return err
+			}
+		}
 		for _, es := range vs.Exchanges {
 			if es.Name == "" {
 				continue
@@ -537,12 +564,15 @@ type Snapshot struct {
 
 // VHostSnapshot is the persisted metadata for one vhost.
 type VHostSnapshot struct {
-	Name      string             `json:"name"`
-	Metadata  VHostMetadata      `json:"metadata,omitempty"`
-	Policies  []Policy           `json:"policies,omitempty"`
-	Limits    map[string]int64   `json:"limits,omitempty"`
-	Exchanges []ExchangeSnapshot `json:"exchanges"`
-	Queues    []QueueSnapshot    `json:"queues"`
+	Name     string        `json:"name"`
+	Metadata VHostMetadata `json:"metadata,omitempty"`
+	Policies []Policy      `json:"policies,omitempty"`
+	// OperatorPolicies are kept with the vhost but, as in RabbitMQ, not
+	// exported in definitions.
+	OperatorPolicies []Policy           `json:"operator_policies,omitempty"`
+	Limits           map[string]int64   `json:"limits,omitempty"`
+	Exchanges        []ExchangeSnapshot `json:"exchanges"`
+	Queues           []QueueSnapshot    `json:"queues"`
 }
 
 // ExchangeSnapshot is the persisted metadata for one exchange.
@@ -577,7 +607,8 @@ func (b *Broker) snapshot() Snapshot {
 	snap := Snapshot{Version: 1, ClusterName: b.clusterName}
 	b.mu.RUnlock()
 	for _, v := range b.VHosts() {
-		vs := VHostSnapshot{Name: v.Name, Metadata: v.Metadata(), Policies: v.Policies(), Limits: v.Limits()}
+		vs := VHostSnapshot{Name: v.Name, Metadata: v.Metadata(), Policies: v.Policies(),
+			OperatorPolicies: v.OperatorPolicies(), Limits: v.Limits()}
 		for _, q := range v.Queues() {
 			// Like RabbitMQ, only durable, non-exclusive queues survive a
 			// restart.
@@ -629,6 +660,11 @@ func (b *Broker) restore(snap Snapshot) error {
 			p := p
 			p.Definition = model.TableFromJSON(p.Definition)
 			v.policies[p.Name] = &p
+		}
+		for _, p := range vs.OperatorPolicies {
+			p := p
+			p.Definition = model.TableFromJSON(p.Definition)
+			v.opPolicies[p.Name] = &p
 		}
 		b.vhosts[vs.Name] = v
 		// Exchanges first.

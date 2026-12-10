@@ -1,5 +1,5 @@
-// Admin views: users, virtual hosts, permissions, policies, limits, feature
-// flags and the cluster name.
+// Admin views: users, virtual hosts, permissions, policies and operator
+// policies, limits, feature flags, deprecated features and the cluster name.
 
 import { api, enc, html, fmtNum, tag, yes, props, kvTable, toast, confirmDialog, formData, argEditor, readArgs } from "./core.js";
 import { table, withLists, fetchList, listControls } from "./lists.js";
@@ -10,6 +10,7 @@ const sections = [
   ["policies", "Policies"],
   ["limits", "Limits"],
   ["feature-flags", "Feature Flags"],
+  ["deprecated-features", "Deprecated Features"],
   ["cluster", "Cluster"],
 ];
 
@@ -349,47 +350,73 @@ const policyKeys = {
   exchanges: [["alternate-exchange", "string"]],
 };
 
+// The keys an operator policy may set, as in RabbitMQ.
+const operatorKeys = [
+  ["max-length", "number"], ["max-length-bytes", "number"], ["message-ttl", "number"], ["expires", "number"],
+  ["delivery-limit", "number"], ["overflow", "string"], ["max-in-memory-length", "number"], ["max-in-memory-bytes", "number"],
+  ["queue-version", "number"], ["target-group-size", "number"],
+];
+
+function policyColumns(kind) {
+  return [
+    ["Virtual host", "vhost", (p) => p.vhost],
+    ["Name", "name", (p) => p.name],
+    ["Pattern", "pattern", (p) => html`<code>${p.pattern}</code>`],
+    ["Apply to", "apply-to", (p) => p["apply-to"]],
+    ["Definition", null, (p) => Object.entries(p.definition || {}).map(([k, v]) => html`<span class="arg">${k}: ${typeof v === "object" ? JSON.stringify(v) : String(v)}</span>`)],
+    ["Priority", "priority", (p) => p.priority, "num"],
+    ["", null, (p) => html`<button class="button small ghost" data-action="edit" data-kind="${kind}" data-policy="${JSON.stringify(p)}">Edit</button>
+      <button class="button small ghost" data-action="delete" data-kind="${kind}" data-vhost="${p.vhost}" data-name="${p.name}">Delete</button>`],
+  ];
+}
+
+function policyForm(ctx, kind) {
+  const op = kind === "operator";
+  return html`<details class="panel" id="${kind}-form-box"><summary><h2>Add / update ${op ? "an operator policy" : "a policy"}</h2></summary>
+    <form data-form="save" class="form"><input type="hidden" name="kind" value="${kind}">
+      <label>Virtual host <select name="vhost">${vhostOptions(ctx, ctx.state.vhost || "/")}</select></label>
+      <label>Name <input name="name" required></label>
+      <label>Pattern <input name="pattern" required placeholder="^amq\\."></label>
+      <label>Apply to <select name="apply_to">${op
+        ? html`<option value="queues">Queues [All types]</option><option value="classic_queues">Queues [Classic]</option>
+          <option value="quorum_queues">Queues [Quorum]</option><option value="streams">Streams</option>`
+        : html`<option value="all">Exchanges and queues</option><option value="exchanges">Exchanges</option><option value="queues">Queues [All types]</option>
+          <option value="classic_queues">Queues [Classic]</option><option value="quorum_queues">Queues [Quorum]</option><option value="streams">Streams</option>`}</select></label>
+      <label>Priority <input name="priority" type="number" value="0"></label>
+      <div class="field"><span>Definition</span>${argEditor(`def-${kind}`, op ? operatorKeys : [...policyKeys.queues, ...policyKeys.exchanges])}</div>
+      ${op ? html`<p class="muted small">Operator policies cap queue limits: for each limit the lower of the user policy, operator policy and queue argument applies.</p>` : ""}
+      <div><button class="button">Add / update ${op ? "operator policy" : "policy"}</button></div></form></details>`;
+}
+
 const policies = withLists({
   title: "Policies",
   async render(ctx) {
-    const env = await fetchList(ctx, "policies", "policies");
-    const cols = [
-      ["Virtual host", "vhost", (p) => p.vhost],
-      ["Name", "name", (p) => p.name],
-      ["Pattern", "pattern", (p) => html`<code>${p.pattern}</code>`],
-      ["Apply to", "apply-to", (p) => p["apply-to"]],
-      ["Definition", null, (p) => Object.entries(p.definition || {}).map(([k, v]) => html`<span class="arg">${k}: ${typeof v === "object" ? JSON.stringify(v) : String(v)}</span>`)],
-      ["Priority", "priority", (p) => p.priority, "num"],
-      ["", null, (p) => html`<button class="button small ghost" data-action="edit" data-policy="${JSON.stringify(p)}">Edit</button>
-        <button class="button small ghost" data-action="delete" data-vhost="${p.vhost}" data-name="${p.name}">Delete</button>`],
-    ];
+    const admin = isAdmin(ctx);
+    const [env, openv] = await Promise.all([
+      fetchList(ctx, "policies", "policies"),
+      admin ? fetchList(ctx, "oppolicies", "operator-policies") : null,
+    ]);
     return html`${adminNav(ctx, "policies")}
-      <section class="panel"><h2>User policies</h2>${listControls(ctx, "policies", env, "policies")}<div id="pol-list" data-live>${table(ctx, "policies", cols, env.items || [], "No policies")}</div></section>
-      <details class="panel" id="policy-form-box"><summary><h2>Add / update a policy</h2></summary>
-        <form data-form="save" class="form">
-          <label>Virtual host <select name="vhost">${vhostOptions(ctx, ctx.state.vhost || "/")}</select></label>
-          <label>Name <input name="name" required></label>
-          <label>Pattern <input name="pattern" required placeholder="^amq\\."></label>
-          <label>Apply to <select name="apply_to">
-            <option value="all">Exchanges and queues</option><option value="exchanges">Exchanges</option><option value="queues">Queues [All types]</option>
-            <option value="classic_queues">Queues [Classic]</option><option value="quorum_queues">Queues [Quorum]</option><option value="streams">Streams</option></select></label>
-          <label>Priority <input name="priority" type="number" value="0"></label>
-          <div class="field"><span>Definition</span>${argEditor("def", [...policyKeys.queues, ...policyKeys.exchanges])}</div>
-          <div><button class="button">Add / update policy</button></div></form></details>
-      <section class="panel"><h2>Operator policies</h2><p class="muted">Operator policies are not supported by BunnyMQ; user policies cover the same keys.</p></section>`;
+      <section class="panel"><h2>User policies</h2>${listControls(ctx, "policies", env, "policies")}<div id="pol-list" data-live>${table(ctx, "policies", policyColumns("user"), env.items || [], "No policies")}</div></section>
+      ${policyForm(ctx, "user")}
+      ${admin
+        ? html`<section class="panel"><h2>Operator policies</h2>${listControls(ctx, "oppolicies", openv, "operator policies")}<div id="oppol-list" data-live>${table(ctx, "oppolicies", policyColumns("operator"), openv.items || [], "No operator policies")}</div></section>
+          ${policyForm(ctx, "operator")}`
+        : ""}`;
   },
   actions: {
     async delete(el, ctx) {
-      const { vhost, name } = el.dataset;
-      if (!(await confirmDialog(`Delete policy ${name}?`))) return;
-      await api(`policies/${enc(vhost)}/${enc(name)}`, { method: "DELETE" }).then(() => {
-        toast("Policy deleted");
+      const { vhost, name, kind } = el.dataset;
+      const op = kind === "operator";
+      if (!(await confirmDialog(`Delete ${op ? "operator policy" : "policy"} ${name}?`))) return;
+      await api(`${op ? "operator-policies" : "policies"}/${enc(vhost)}/${enc(name)}`, { method: "DELETE" }).then(() => {
+        toast(op ? "Operator policy deleted" : "Policy deleted");
         ctx.refresh(true);
       }, (e) => toast(e.message, "err"));
     },
     edit(el) {
       const p = JSON.parse(el.dataset.policy);
-      const box = document.getElementById("policy-form-box");
+      const box = document.getElementById(`${el.dataset.kind}-form-box`);
       box.open = true;
       const f = box.querySelector("form");
       f.vhost.value = p.vhost;
@@ -413,10 +440,13 @@ const policies = withLists({
   forms: {
     async save(form, ctx) {
       const d = formData(form);
-      const definition = readArgs(form, "def");
+      const op = d.kind === "operator";
+      const definition = readArgs(form, `def-${d.kind}`);
       if (!Object.keys(definition).length) throw new Error("A policy needs at least one definition key");
-      await api(`policies/${enc(d.vhost)}/${enc(d.name)}`, { method: "PUT", body: { pattern: d.pattern, definition, priority: d.priority || 0, "apply-to": d.apply_to } });
-      toast(`Policy ${d.name} saved`);
+      await api(`${op ? "operator-policies" : "policies"}/${enc(d.vhost)}/${enc(d.name)}`, {
+        method: "PUT", body: { pattern: d.pattern, definition, priority: d.priority || 0, "apply-to": d.apply_to },
+      });
+      toast(`${op ? "Operator policy" : "Policy"} ${d.name} saved`);
       ctx.refresh(true);
     },
   },
@@ -492,6 +522,23 @@ const featureFlags = {
   },
 };
 
+const deprecatedFeatures = {
+  title: "Deprecated Features",
+  async render(ctx) {
+    const [all, used] = await Promise.all([api("deprecated-features"), api("deprecated-features/used").catch(() => [])]);
+    const inUse = new Set(used.map((f) => f.name));
+    return html`${adminNav(ctx, "deprecated-features")}
+      ${used.length ? html`<div class="notice warn">Deprecated features in use: ${used.map((f) => html`<code>${f.name}</code> `)}</div>` : ""}
+      <section class="panel">${table(ctx, null, [
+        ["Name", null, (f) => html`<code>${f.name}</code>${inUse.has(f.name) ? html` ${tag("in use", "warn")}` : ""}`],
+        ["State", null, (f) => tag(f.state, f.state === "permitted" ? "ok" : "muted")],
+        ["Deprecation phase", null, (f) => f.deprecation_phase.replaceAll("_", " ")],
+        ["Description", null, (f) => html`${f.desc}${f.doc_url ? html` <a href="${f.doc_url}" target="_blank" rel="noopener">docs</a>` : ""}`],
+        ["Provided by", null, (f) => f.provided_by],
+      ], all, "No deprecated features")}</section>`;
+  },
+};
+
 const cluster = {
   title: "Cluster",
   async render(ctx) {
@@ -532,6 +579,7 @@ export const adminRoutes = [
   { path: ["admin", "policies"], view: policies, tab: "admin" },
   { path: ["admin", "limits"], view: limits, tab: "admin" },
   { path: ["admin", "feature-flags"], view: featureFlags, tab: "admin" },
+  { path: ["admin", "deprecated-features"], view: deprecatedFeatures, tab: "admin" },
   { path: ["admin", "cluster"], view: cluster, tab: "admin" },
 ];
 

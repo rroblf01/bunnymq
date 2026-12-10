@@ -140,6 +140,22 @@ func newCLI(tool string, argv []string) *cli {
 	return &cli{o: o, cfg: cfg, c: newCtlClient(cfg, o.timeout), node: node}
 }
 
+// doPolicy calls a policy endpoint and exits like rabbitmqctl's policy
+// commands: a refused policy or a missing one is an "unavailable" error.
+func (x *cli) doPolicy(method, path string, body any) {
+	err := x.c.call(method, path, body, nil)
+	var ae *apiError
+	switch {
+	case err == nil:
+	case errors.As(err, &ae) && ae.status == http.StatusBadRequest:
+		fail(exitUnavailable, "%s", ae.reason)
+	case errors.As(err, &ae) && ae.status == http.StatusNotFound && method == http.MethodDelete:
+		fail(exitUnavailable, "Parameter does not exist")
+	default:
+		x.exitErr(err)
+	}
+}
+
 // do calls the management API and exits with RabbitMQ-style errors.
 func (x *cli) do(method, path string, body, out any) {
 	if err := x.c.call(method, path, body, out); err != nil {
@@ -381,8 +397,20 @@ func runRabbitmqctl(argv []string) {
 		if x.arg(1) != "all" {
 			x.do(http.MethodPut, "/api/feature-flags/"+esc(x.arg(1))+"/enable", map[string]any{}, nil)
 		}
-	case "list_parameters", "list_operator_policies":
+	case "list_parameters":
 		x.table([]string{"name"}, nil)
+	case "list_operator_policies":
+		x.o.info("Listing operator policy overrides for vhost \"%s\" ...", vh)
+		x.table([]string{"vhost", "name", "pattern", "apply-to", "definition", "priority"}, x.list("/api/operator-policies/"+esc(vh)))
+	case "list_deprecated_features":
+		path := "/api/deprecated-features"
+		if x.o.flags["used"] == "true" {
+			x.o.info("Listing deprecated features in use ...")
+			path += "/used"
+		} else {
+			x.o.info("Listing deprecated features ...")
+		}
+		x.table([]string{"name", "deprecation_phase", "state"}, x.list(path))
 	case "list_vhost_limits":
 		if x.o.flags["global"] == "true" {
 			x.o.info("Listing limits for all vhosts ...")
@@ -553,13 +581,35 @@ func runRabbitmqctl(argv []string) {
 			fail(exitDataErr, "Could not parse JSON document: %v", err)
 		}
 		x.o.info("Setting policy \"%s\" for pattern \"%s\" to \"%s\" with priority \"%d\" for vhost \"%s\" ...", x.arg(1), x.arg(2), x.arg(3), priority, vh)
-		x.do(http.MethodPut, "/api/policies/"+esc(vh)+"/"+esc(x.arg(1)), map[string]any{
+		x.doPolicy(http.MethodPut, "/api/policies/"+esc(vh)+"/"+esc(x.arg(1)), map[string]any{
 			"pattern": x.arg(2), "definition": def, "priority": priority, "apply-to": applyTo,
-		}, nil)
+		})
 	case "clear_policy":
 		x.need(1, "clear_policy [-p <vhost>] <name>")
 		x.o.info("Clearing policy \"%s\" on vhost \"%s\" ...", x.arg(1), vh)
-		x.do(http.MethodDelete, "/api/policies/"+esc(vh)+"/"+esc(x.arg(1)), nil, nil)
+		x.doPolicy(http.MethodDelete, "/api/policies/"+esc(vh)+"/"+esc(x.arg(1)), nil)
+	case "set_operator_policy":
+		x.need(3, "set_operator_policy [-p <vhost>] [--priority <n>] [--apply-to <kind>] <name> <pattern> <definition>")
+		priority := 0
+		if p := x.o.flags["priority"]; p != "" {
+			priority, _ = strconv.Atoi(p)
+		}
+		applyTo := x.o.flags["apply-to"]
+		if applyTo == "" {
+			applyTo = "all"
+		}
+		var def map[string]any
+		if err := json.Unmarshal([]byte(x.arg(3)), &def); err != nil {
+			fail(exitDataErr, "Could not parse JSON document: %v", err)
+		}
+		x.o.info("Setting operator policy override \"%s\" for pattern \"%s\" to \"%s\" with priority \"%d\" for vhost \"%s\" ...", x.arg(1), x.arg(2), x.arg(3), priority, vh)
+		x.doPolicy(http.MethodPut, "/api/operator-policies/"+esc(vh)+"/"+esc(x.arg(1)), map[string]any{
+			"pattern": x.arg(2), "definition": def, "priority": priority, "apply-to": applyTo,
+		})
+	case "clear_operator_policy":
+		x.need(1, "clear_operator_policy [-p <vhost>] <name>")
+		x.o.info("Clearing operator policy \"%s\" on vhost \"%s\" ...", x.arg(1), vh)
+		x.doPolicy(http.MethodDelete, "/api/operator-policies/"+esc(vh)+"/"+esc(x.arg(1)), nil)
 	case "purge_queue":
 		x.need(1, "purge_queue [-p <vhost>] <queue>")
 		x.o.info("Purging queue '%s' in vhost '%s' ...", x.arg(1), vh)

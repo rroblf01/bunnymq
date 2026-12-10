@@ -317,6 +317,24 @@ func (s *Server) queueJSON(v *broker.VHost, q *broker.Queue) map[string]any {
 			exclusiveTag = c.Tag
 		}
 	}
+	var streamFields map[string]any
+	if q.Type() == "stream" {
+		// Stream protocol subscriptions are consumers too.
+		sc := s.streamQueueConsumers(v.Name, q.Name)
+		details = append(details, sc...)
+		info.Consumers += len(sc)
+		node := s.node()
+		streamFields = map[string]any{
+			"leader": node, "members": []string{node}, "online": []string{node},
+			"readers": map[string]any{node: info.Consumers},
+		}
+		if log := q.StreamLog(); log != nil {
+			streamFields["segments"] = log.Segments()
+			if ts := log.FirstTimestamp(); ts > 0 {
+				streamFields["first_timestamp"] = ts
+			}
+		}
+	}
 	qt := q.Type()
 	util := 0.0
 	if info.Consumers > 0 {
@@ -364,11 +382,15 @@ func (s *Server) queueJSON(v *broker.VHost, q *broker.Queue) map[string]any {
 	}
 	if info.Policy != "" {
 		out["policy"] = info.Policy
-		for _, p := range v.Policies() {
-			if p.Name == info.Policy {
-				out["effective_policy_definition"] = nonNilTable(p.Definition)
-			}
-		}
+	}
+	if info.OperatorPolicy != "" {
+		out["operator_policy"] = info.OperatorPolicy
+	}
+	if info.PolicyDefinition != nil {
+		out["effective_policy_definition"] = nonNilTable(info.PolicyDefinition)
+	}
+	for k, val := range streamFields {
+		out[k] = val
 	}
 	if info.IdleSince.IsZero() {
 		delete(out, "idle_since")

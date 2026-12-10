@@ -57,6 +57,8 @@ h3 { font-size: 14px; margin-top: 16px; color: var(--muted); }
 .loading, .empty { padding: 24px; color: var(--muted); text-align: center; }
 .empty.small { padding: 12px; }
 .error { background: var(--err-bg); color: var(--err); padding: 10px 14px; border-radius: var(--radius); margin: 12px 0; }
+.notice { padding: 10px 14px; border-radius: var(--radius); margin: 12px 0; }
+.notice.warn { background: var(--warn-bg); color: var(--warn); }
 
 /* top bar and navigation */
 .topbar {

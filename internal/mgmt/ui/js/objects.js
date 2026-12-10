@@ -6,7 +6,7 @@ import {
   toast, confirmDialog, formData, bindArgEditors,
 } from "./core.js";
 import { fetchList, listControls, table, withLists, rate } from "./lists.js";
-import { queueLink, exchangeLink, chanLink, connLink, rateChart, queuedChart, stateTag } from "./views.js";
+import { queueLink, exchangeLink, chanLink, connLink, rateChart, queuedChart, stateTag, publishersTable, streamConsumersTable } from "./views.js";
 import { fmtRate } from "./core.js";
 
 const urlName = (n) => enc(n || "amq.default");
@@ -290,6 +290,14 @@ export const queueView = {
     const base = `queues/${enc(vhost)}/${enc(name)}`;
     const [q, bindings] = await Promise.all([api(base), api(`${base}/bindings`)]);
     const stream = q.type === "stream";
+    const streamMgmt = stream && ctx.state.streamMgmt;
+    let pubs = [], scons = [];
+    if (streamMgmt) {
+      [pubs, scons] = await Promise.all([
+        api(`stream/publishers/${enc(vhost)}/${enc(name)}`).catch(() => []),
+        api(`stream/consumers/${enc(vhost)}/${enc(name)}`).catch(() => []),
+      ]);
+    }
     const consumers = q.consumer_details || [];
     return html`
       <div class="crumbs"><a href="#/queues">Queues and Streams</a> / <span class="muted">virtual host</span> <code>${vhost}</code> / <b>${q.name}</b> ${tag(q.type || "classic", q.type || "classic")}</div>
@@ -297,6 +305,7 @@ export const queueView = {
         <section class="panel" id="q-props" data-live><h2>Details</h2>${props([
           ["Features", features(q)],
           ["Policy", q.policy],
+          ["Operator policy", q.operator_policy],
           ["Effective policy definition", Object.keys(q.effective_policy_definition || {}).length ? kvTable(q.effective_policy_definition) : ""],
           ["State", stateTag(q.state)],
           ["Node", q.node],
@@ -304,6 +313,8 @@ export const queueView = {
           ["Consumer capacity", q.consumers ? `${Math.round((q.consumer_capacity || 0) * 100)}%` : ""],
           ["Exclusive consumer", q.exclusive_consumer_tag],
           ["Idle since", fmtTime(q.idle_since)],
+          ...(stream ? [["Segments", q.segments !== undefined ? fmtNum(q.segments) : ""], ["First message", fmtTime(q.first_timestamp)],
+            ["Leader", q.leader]] : []),
           ["Arguments", Object.keys(q.arguments || {}).length ? kvTable(q.arguments) : ""],
         ])}</section>
         <section class="panel" id="q-counts" data-live><h2>Messages</h2>
@@ -329,6 +340,8 @@ export const queueView = {
         ["Active", null, (c) => stateTag(c.activity_status || (c.active ? "up" : "waiting"))],
         ["Arguments", null, (c) => (Object.keys(c.arguments || {}).length ? html`<code>${JSON.stringify(c.arguments)}</code>` : "")],
       ], consumers, "No consumers")}</section>
+      ${streamMgmt ? html`<section class="panel" id="q-publishers" data-live><h2>Stream publishers</h2>${publishersTable(ctx, pubs, { withStream: false })}</section>
+        <section class="panel" id="q-stream-consumers" data-live><h2>Stream consumers</h2>${streamConsumersTable(ctx, scons, { withStream: false })}</section>` : ""}
       <section class="panel" id="q-bindings" data-live><h2>Bindings</h2>${table(ctx, null, [
         ["From", null, (b) => (b.source === "" ? html`<span class="muted">(Default exchange binding)</span>` : exchangeLink(b.vhost, b.source))],
         ["Routing key", null, (b) => html`<code>${b.routing_key}</code>`],

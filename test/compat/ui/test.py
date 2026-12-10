@@ -75,15 +75,39 @@ with sync_playwright() as p:
     page.click("button[data-action=delete]"); page.click("dialog button[value=ok]"); page.wait_for_url("**/admin/vhosts")
     go("admin/policies", "18-policies")
     page.click("text=Add / update a policy")
-    page.fill("form[data-form=save] input[name=name]", "ui-pol"); page.fill("form[data-form=save] input[name=pattern]", "^ui\\.")
-    page.select_option("form[data-form=save] select[name=apply_to]", "queues")
-    page.click("form[data-form=save] button.link[data-arg=max-length]"); page.locator("form[data-form=save] .argrow .v").first.fill("50")
-    page.click("form[data-form=save] button:has-text('Add / update policy')"); page.wait_for_selector("text=ui-pol"); shot("19-policy")
-    page.click("button[data-action=edit]"); shot("19b-policy-edit")
+    uf = "#user-form-box form"
+    page.fill(f"{uf} input[name=name]", "ui-pol"); page.fill(f"{uf} input[name=pattern]", "^ui\\.")
+    page.select_option(f"{uf} select[name=apply_to]", "queues")
+    page.click(f"{uf} button.link[data-arg=max-length]"); page.locator(f"{uf} .argrow .v").first.fill("50")
+    page.click(f"{uf} button:has-text('Add / update policy')"); page.wait_for_selector("text=ui-pol"); shot("19-policy")
+    page.click("#pol-list button[data-action=edit]"); shot("19b-policy-edit")
+    # An operator policy caps the user policy's max-length.
+    page.click("text=Add / update an operator policy")
+    of = "#operator-form-box form"
+    page.fill(f"{of} input[name=name]", "ui-oppol"); page.fill(f"{of} input[name=pattern]", "^ui\\.")
+    page.click(f"{of} button.link[data-arg=max-length]"); page.locator(f"{of} .argrow .v").first.fill("20")
+    page.click(f"{of} button:has-text('Add / update operator policy')"); page.wait_for_selector("#oppol-list >> text=ui-oppol"); shot("19c-operator-policy")
     go("queues/%2F/ui.test.q", "20-queue-with-policy")
-    go("admin/policies", "x"); page.click("button[data-action=delete]"); page.click("dialog button[value=ok]"); time.sleep(0.5)
+    page.wait_for_selector("#q-props >> text=ui-oppol")
+    eff = page.inner_text("#q-props")
+    assert "max-length" in eff and "20" in eff, f"effective policy definition: {eff}"
+    go("admin/policies", "x")
+    page.click("#oppol-list button[data-action=delete]"); page.click("dialog button[value=ok]"); time.sleep(0.5)
+    page.click("#pol-list button[data-action=delete]"); page.click("dialog button[value=ok]"); time.sleep(0.5)
     go("admin/limits", "21-limits")
     go("admin/feature-flags", "22-ff")
+    go("admin/deprecated-features", "22b-deprecated")
+    page.wait_for_selector("text=transient_nonexcl_queues")
+    # Stream pages (rabbitmq_stream_management): the tab, and a stream's
+    # publishers and consumers.
+    go("stream-connections", "22c-stream-connections")
+    page.wait_for_selector("#tabs >> text=Stream Connections")
+    st = page.evaluate("""fetch('/api/queues/%2F/ui.test.stream', {method: 'PUT', headers: {Authorization: 'Basic ' + btoa('guest:guest'),
+        'Content-Type': 'application/json'}, body: JSON.stringify({durable: true, arguments: {'x-queue-type': 'stream'}})}).then(r => r.status)""")
+    assert st in (201, 204), f"declare stream: {st}"
+    go("queues/%2F/ui.test.stream", "22d-stream")
+    page.wait_for_selector("text=Stream publishers"); page.wait_for_selector("text=Segments")
+    page.evaluate("fetch('/api/queues/%2F/ui.test.stream', {method: 'DELETE', headers: {Authorization: 'Basic ' + btoa('guest:guest')}})")
     go("admin/cluster", "23-cluster")
     # live refresh works without losing a form value
     page.select_option("#interval", "5000")

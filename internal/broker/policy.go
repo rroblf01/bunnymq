@@ -2,6 +2,7 @@ package broker
 
 import (
 	"regexp"
+	"sort"
 
 	"github.com/rroblf01/bunnymq/internal/model"
 )
@@ -67,13 +68,12 @@ func policyApplies(applyTo, kind, queueType string) bool {
 	return false
 }
 
-// policyDefinition returns the definition of the single policy that applies to
-// an object: like RabbitMQ, the matching policy with the highest priority wins
-// and policies are never merged. Ties are broken by name.
-func (v *VHost) policyDefinition(kind, name, queueType string) (string, model.Table) {
-	v.mu.RLock()
+// bestPolicy returns the policy of m that applies to an object: like
+// RabbitMQ, the matching policy with the highest priority wins and policies
+// are never merged. Ties are broken by name. The caller holds v.mu.
+func bestPolicy(m map[string]*Policy, kind, name, queueType string) *Policy {
 	var best *Policy
-	for _, p := range v.policies {
+	for _, p := range m {
 		if !policyApplies(p.ApplyTo, kind, queueType) {
 			continue
 		}
@@ -85,17 +85,63 @@ func (v *VHost) policyDefinition(kind, name, queueType string) (string, model.Ta
 			best = p
 		}
 	}
-	v.mu.RUnlock()
+	return best
+}
+
+// policyArgs maps a policy definition to the queue arguments it sets.
+func policyArgs(p *Policy) model.Table {
 	out := model.Table{}
-	if best == nil {
-		return "", out
-	}
-	for k, val := range best.Definition {
-		if mapped := policyKey(k); mapped != "" {
-			out[mapped] = val
+	if p != nil {
+		for k, val := range p.Definition {
+			if mapped := policyKey(k); mapped != "" {
+				out[mapped] = val
+			}
 		}
 	}
-	return best.Name, out
+	return out
+}
+
+// appliedPolicies are the user and operator policies that apply to an
+// object, with the arguments they set and their effective definition.
+type appliedPolicies struct {
+	user, operator         string
+	userArgs, operatorArgs model.Table
+	effective              model.Table
+}
+
+// operatorMinKeys are the operator policy keys for which, as in RabbitMQ, the
+// lower of the user and operator policy values is effective; for the other
+// keys the operator policy's value is.
+var operatorMinKeys = map[string]bool{
+	"expires": true, "message-ttl": true, "max-length": true, "max-length-bytes": true,
+	"max-in-memory-length": true, "max-in-memory-bytes": true, "delivery-limit": true,
+}
+
+func (v *VHost) policiesFor(kind, name, queueType string) appliedPolicies {
+	v.mu.RLock()
+	user := bestPolicy(v.policies, kind, name, queueType)
+	var op *Policy
+	if kind == "queues" { // operator policies cover only queues
+		op = bestPolicy(v.opPolicies, kind, name, queueType)
+	}
+	v.mu.RUnlock()
+	ap := appliedPolicies{userArgs: policyArgs(user), operatorArgs: policyArgs(op), effective: model.Table{}}
+	if user != nil {
+		ap.user = user.Name
+		for k, val := range user.Definition {
+			ap.effective[k] = val
+		}
+	}
+	if op != nil {
+		ap.operator = op.Name
+		for k, val := range op.Definition {
+			if cur, ok := ap.effective[k]; ok && operatorMinKeys[k] && intArg(cur) <= intArg(val) {
+				continue
+			}
+			ap.effective[k] = val
+		}
+	}
+	return ap
 }
 
 var validApplyTo = map[string]bool{
@@ -104,12 +150,17 @@ var validApplyTo = map[string]bool{
 }
 
 // SetPolicy creates or replaces a policy and re-applies it to existing queues.
-func (v *VHost) SetPolicy(p Policy) *Error {
+func (v *VHost) SetPolicy(p Policy) *Error { return v.setPolicy(p, false) }
+
+// SetOperatorPolicy creates or replaces an operator policy.
+func (v *VHost) SetOperatorPolicy(p Policy) *Error { return v.setPolicy(p, true) }
+
+func (v *VHost) setPolicy(p Policy, operator bool) *Error {
 	if p.Name == "" {
 		return errf(CodePreconditionFail, "policy name is required")
 	}
 	if p.ApplyTo == "" {
-		p.ApplyTo = "queues"
+		p.ApplyTo = "all" // RabbitMQ's default
 	}
 	if !validApplyTo[p.ApplyTo] {
 		return errf(CodePreconditionFail, "invalid apply-to %q", p.ApplyTo)
@@ -118,10 +169,11 @@ func (v *VHost) SetPolicy(p Policy) *Error {
 		return errf(CodePreconditionFail, "invalid policy pattern: %v", err)
 	}
 	v.mu.Lock()
-	if v.policies == nil {
-		v.policies = make(map[string]*Policy)
+	if operator {
+		v.opPolicies[p.Name] = &p
+	} else {
+		v.policies[p.Name] = &p
 	}
-	v.policies[p.Name] = &p
 	v.mu.Unlock()
 	v.reapplyPolicies()
 	v.broker.save()
@@ -129,13 +181,22 @@ func (v *VHost) SetPolicy(p Policy) *Error {
 }
 
 // DeletePolicy removes a policy and re-applies the remaining policies.
-func (v *VHost) DeletePolicy(name string) *Error {
+func (v *VHost) DeletePolicy(name string) *Error { return v.deletePolicy(name, false) }
+
+// DeleteOperatorPolicy removes an operator policy.
+func (v *VHost) DeleteOperatorPolicy(name string) *Error { return v.deletePolicy(name, true) }
+
+func (v *VHost) deletePolicy(name string, operator bool) *Error {
+	m := v.policies
+	if operator {
+		m = v.opPolicies
+	}
 	v.mu.Lock()
-	if _, ok := v.policies[name]; !ok {
+	if _, ok := m[name]; !ok {
 		v.mu.Unlock()
 		return errf(CodeNotFound, "policy %q not found", name)
 	}
-	delete(v.policies, name)
+	delete(m, name)
 	v.mu.Unlock()
 	v.reapplyPolicies()
 	v.broker.save()
@@ -143,13 +204,19 @@ func (v *VHost) DeletePolicy(name string) *Error {
 }
 
 // Policies returns all policies in the vhost.
-func (v *VHost) Policies() []Policy {
+func (v *VHost) Policies() []Policy { return v.policyList(v.policies) }
+
+// OperatorPolicies returns all operator policies in the vhost.
+func (v *VHost) OperatorPolicies() []Policy { return v.policyList(v.opPolicies) }
+
+func (v *VHost) policyList(m map[string]*Policy) []Policy {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
-	out := make([]Policy, 0, len(v.policies))
-	for _, p := range v.policies {
+	out := make([]Policy, 0, len(m))
+	for _, p := range m {
 		out = append(out, *p)
 	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
 }
 
@@ -167,14 +234,13 @@ func (v *VHost) applyQueuePolicy(q *Queue) {
 	if queueType == "" {
 		queueType = "classic"
 	}
-	name, def := v.policyDefinition("queues", q.Name, queueType)
-	q.applyPolicyArgs(name, def)
+	q.applyPolicyArgs(v.policiesFor("queues", q.Name, queueType))
 }
 
 func (v *VHost) applyExchangePolicy(e *Exchange) {
-	name, def := v.policyDefinition("exchanges", e.Name, "")
+	ap := v.policiesFor("exchanges", e.Name, "")
 	e.mu.Lock()
-	e.policyName = name
-	e.policyArgs = def
+	e.policyName = ap.user
+	e.policyArgs = ap.userArgs
 	e.mu.Unlock()
 }

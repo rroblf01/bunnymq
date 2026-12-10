@@ -704,6 +704,47 @@ def scenario_super_stream(host):
     return out
 
 
+def scenario_management(host):
+    """The rabbitmq_stream_management endpoints: publishers, consumers and
+    connections, and stream subscriptions as queue consumers."""
+    pub, sub = connect(host), connect(host)
+    s = name("mgmt")
+    create(pub, s)
+    declare_publisher(pub, 1, "ref-a", s)
+    declare_publisher(pub, 2, "", s)
+    publish_each(pub, 1, [(i, data(f"m{i}")) for i in range(3)])
+    subscribe(sub, 3, s, (1,), 10, {"x": "y"})
+    subscribe(sub, 4, s, (1,), 5, {"single-active-consumer": "true", "name": "g"})
+    subscribe(sub, 5, s, (1,), 5, {"single-active-consumer": "true", "name": "g"})
+    answer_all = updates(sub)
+    respond_updates(sub, answer_all, (1,))
+    deliveries(sub, 1)
+    time.sleep(6)  # RabbitMQ's management database refreshes every 5 seconds
+    pubs = [p for p in api(host, "/stream/publishers/%2F") if p["queue"]["name"] == s]
+    cons = [c for c in api(host, "/stream/consumers/%2F") if c["queue"]["name"] == s]
+    out = {
+        "publishers": sorted([[p["publisher_id"], p["reference"], p["published"], p["confirmed"], p["errored"],
+                               p["queue"]["vhost"], sorted(p["connection_details"])] for p in pubs]),
+        "consumers": sorted([[c["subscription_id"], c["consumed"], c["offset"], c["offset_lag"], c["active"],
+                              c["activity_status"], c["properties"], sorted(c["connection_details"])] for c in cons]),
+        "by_stream": len(api(host, "/stream/publishers/%2F/" + urllib.request.quote(s, safe=""))),
+    }
+    conn = urllib.request.quote(pubs[0]["connection_details"]["name"], safe="") if pubs else "none"
+    info = api(host, "/stream/connections/%2F/" + conn)
+    out["connection"] = [info.get("protocol"), info.get("user"), info.get("vhost")]
+    out["connection_publishers"] = len(api(host, f"/stream/connections/%2F/{conn}/publishers"))
+    out["connection_consumers"] = len(api(host, f"/stream/connections/%2F/{conn}/consumers"))
+    q = api(host, qpath(s))
+    out["queue"] = [q["consumers"], sorted([[d["consumer_tag"], d["active"], d["activity_status"], d["ack_required"],
+                                             d["prefetch_count"]] for d in q["consumer_details"]]),
+                    q["leader"] == q["node"], q["members"] == [q["node"]], q["segments"]]
+    out["listed"] = any(c["name"] == pubs[0]["connection_details"]["name"] for c in api(host, "/stream/connections")) if pubs else None
+    pub.code(0x0e, s16(s))
+    pub.close()
+    sub.close()
+    return out
+
+
 def answer(c, f, active, spec=(3,)):
     corr = f[2].u32()
     off = struct.pack(">H", spec[0]) + (struct.pack(">Q", spec[1]) if spec[0] == 4 else b"")

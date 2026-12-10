@@ -186,6 +186,58 @@ const connections = withLists({
   },
 });
 
+// ---- stream connections (rabbitmq_stream_management) ----------------------
+
+const streamConnections = withLists({
+  title: "Stream Connections",
+  async render(ctx) {
+    const env = await fetchList(ctx, "sconns", "stream/connections");
+    const cols = [
+      ["Name", "name", (c) => html`${connLink(c.name)}${c.user_provided_name ? html`<div class="muted small">${c.user_provided_name}</div>` : ""}`],
+      ["Virtual host", "vhost", (c) => c.vhost],
+      ["User", "user", (c) => c.user],
+      ["State", "state", (c) => stateTag(c.state)],
+      ["TLS", "ssl", (c) => yes(c.ssl)],
+      ["Client", null, (c) => clientName(c)],
+      ["From client", "recv_oct", (c) => rateBytes(c, "recv_oct"), "num"],
+      ["To client", "send_oct", (c) => rateBytes(c, "send_oct"), "num"],
+      ["Connected", "connected_at", (c) => fmtTime(c.connected_at)],
+    ];
+    return html`<section class="panel">
+      ${listControls(ctx, "sconns", env, "stream connections")}
+      <div id="sconn-list" data-live>${table(ctx, "sconns", cols, env.items || [], "No stream connections")}</div></section>`;
+  },
+});
+
+// publishersTable and streamConsumersTable render the stream protocol
+// publishers and consumers of a connection or a stream; withStream adds the
+// stream column, withConnection the connection column.
+export function publishersTable(ctx, rows, { withStream = true, withConnection = true } = {}) {
+  return table(ctx, null, [
+    ...(withConnection ? [["Connection", null, (p) => connLink(p.connection_details?.name || "")]] : []),
+    ["Publisher id", null, (p) => p.publisher_id, "num"],
+    ...(withStream ? [["Stream", null, (p) => queueLink(p.queue.vhost, p.queue.name)]] : []),
+    ["Reference", null, (p) => (p.reference ? html`<code>${p.reference}</code>` : "")],
+    ["Published", null, (p) => fmtNum(p.published), "num"],
+    ["Confirmed", null, (p) => fmtNum(p.confirmed), "num"],
+    ["Errored", null, (p) => fmtNum(p.errored), "num"],
+  ], rows, "No publishers");
+}
+
+export function streamConsumersTable(ctx, rows, { withStream = true, withConnection = true } = {}) {
+  return table(ctx, null, [
+    ...(withConnection ? [["Connection", null, (c) => connLink(c.connection_details?.name || "")]] : []),
+    ["Subscription id", null, (c) => c.subscription_id, "num"],
+    ...(withStream ? [["Stream", null, (c) => queueLink(c.queue.vhost, c.queue.name)]] : []),
+    ["Active", null, (c) => stateTag(c.activity_status || (c.active ? "up" : "waiting"))],
+    ["Credits", null, (c) => fmtNum(c.credits), "num"],
+    ["Consumed", null, (c) => fmtNum(c.consumed), "num"],
+    ["Offset", null, (c) => fmtNum(c.offset), "num"],
+    ["Offset lag", null, (c) => fmtNum(c.offset_lag), "num"],
+    ["Properties", null, (c) => (Object.keys(c.properties || {}).length ? html`<code>${JSON.stringify(c.properties)}</code>` : "")],
+  ], rows, "No consumers");
+}
+
 function rateBytes(obj, key) {
   const r = rate(obj, key);
   return html`${r !== null ? `${fmtBytes(r)}/s` : ""}<div class="muted small">${fmtBytes(obj[key])}</div>`;
@@ -203,6 +255,12 @@ const connection = {
     const name = ctx.params.name;
     const [c, channels] = await Promise.all([api(`connections/${enc(name)}`), api(`connections/${enc(name)}/channels`).catch(() => [])]);
     const p = c.client_properties || {};
+    const stream = c.protocol === "stream" && ctx.state.streamMgmt;
+    let pubs = [], cons = [];
+    if (stream) {
+      const sbase = `stream/connections/${enc(c.vhost)}/${enc(name)}`;
+      [pubs, cons] = await Promise.all([api(`${sbase}/publishers`).catch(() => []), api(`${sbase}/consumers`).catch(() => [])]);
+    }
     return html`
       <div class="crumbs"><a href="#/connections">Connections</a> / <b>${name}</b></div>
       <div class="grid2">
@@ -226,7 +284,10 @@ const connection = {
         <section class="panel"><h2>Client properties</h2>${kvTable(p)}</section>
       </div>
       <section class="panel" id="conn-traffic" data-live><h2>Data rates</h2>${trafficChart(c)}</section>
-      <section class="panel" id="conn-channels" data-live><h2>Channels</h2>${channelTable(ctx, null, channels)}</section>
+      ${stream
+        ? html`<section class="panel" id="conn-publishers" data-live><h2>Publishers</h2>${publishersTable(ctx, pubs, { withConnection: false })}</section>
+          <section class="panel" id="conn-consumers" data-live><h2>Consumers</h2>${streamConsumersTable(ctx, cons, { withConnection: false })}</section>`
+        : html`<section class="panel" id="conn-channels" data-live><h2>Channels</h2>${channelTable(ctx, null, channels)}</section>`}
       ${c.details && Object.keys(c.details).length ? html`<section class="panel"><h2>Protocol details</h2>${kvTable(c.details)}</section>` : ""}
       <section class="panel"><h2>Close this connection</h2>
         <form data-form="close" class="row"><label>Reason <input name="reason" value="Closed via management plugin" size="40"></label>
@@ -366,6 +427,7 @@ export const routes = [
   { path: ["overview"], view: overview },
   { path: ["connections"], view: connections },
   { path: ["connections", ":name"], view: connection },
+  { path: ["stream-connections"], view: streamConnections },
   { path: ["channels"], view: channels },
   { path: ["channels", ":name"], view: channel },
   { path: ["exchanges"], view: exchangesView },

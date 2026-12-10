@@ -4,12 +4,14 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/binary"
+	"github.com/rroblf01/bunnymq/internal/model"
 	"io"
 	"log/slog"
 	"net"
 	"os"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rroblf01/bunnymq/internal/amqp"
@@ -100,6 +102,8 @@ type publisher struct {
 	ref    string
 	stream string
 	q      *broker.Queue
+
+	published, confirmed, errored atomic.Uint64
 }
 
 // Serve runs one connection.
@@ -376,7 +380,9 @@ func (c *conn) handshake() bool {
 				Protocol: "stream", Remote: c.nc.RemoteAddr().String(), Local: c.nc.LocalAddr().String(),
 				User: c.user, VHost: vhost, State: "running", Close: c.forceClose, Blocked: c.throttle.Blocked,
 				Heartbeat: int(c.heartbeat), FrameMax: int(c.frameMax),
-				Details: map[string]any{"client_properties": c.props, "auth_mechanism": mechanism},
+				Details:          map[string]any{"client_properties": c.props, "auth_mechanism": mechanism},
+				ClientProperties: stringTable(c.props),
+				StreamClients:    c.streamClients,
 			})
 			if lerr != nil {
 				w := reply(cmdOpen, corr)
@@ -597,4 +603,14 @@ func (c *conn) watch(name string, log *store.StreamLog) {
 			c.send(w.bytesOut())
 		}
 	}()
+}
+
+// stringTable converts the client's properties to the table the management
+// API shows.
+func stringTable(m map[string]string) model.Table {
+	t := make(model.Table, len(m))
+	for k, v := range m {
+		t[k] = v
+	}
+	return t
 }

@@ -105,9 +105,13 @@ func (c *conn) publish(version uint16, r *reader) {
 		dup, err := p.q.PublishStream(msg, filter, p.ref, seq, func() { c.confirm(id, seq) })
 		switch {
 		case err != nil:
+			p.errored.Add(1)
 			errs = append(errs, publishError{seq, codeStreamNotAvailable})
 		case dup:
+			p.published.Add(1)
 			c.confirm(id, seq) // RabbitMQ confirms a duplicate without storing it
+		default:
+			p.published.Add(1)
 		}
 	}
 	if len(errs) > 0 {
@@ -152,6 +156,11 @@ func (c *conn) confirmLoop() {
 		sort.Ints(ids)
 		for _, id := range ids {
 			seqs := pending[uint8(id)]
+			c.mu.Lock()
+			if p := c.publishers[uint8(id)]; p != nil {
+				p.confirmed.Add(uint64(len(seqs)))
+			}
+			c.mu.Unlock()
 			w := newFrame(cmdPublishConfirm, 1)
 			w.u8(uint8(id))
 			w.u32(uint32(len(seqs)))

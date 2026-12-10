@@ -19,7 +19,9 @@ type VHost struct {
 	exchanges map[string]*Exchange
 	queues    map[string]*Queue
 	policies  map[string]*Policy
-	closed    bool
+	// opPolicies are the operator policies, which cap user policies.
+	opPolicies map[string]*Policy
+	closed     bool
 	// limits holds max-connections and max-queues; creating counts queues
 	// being created, so concurrent declarations cannot pass max-queues.
 	limits   map[string]int64
@@ -35,11 +37,12 @@ type VHost struct {
 
 func newVHost(b *Broker, name string) *VHost {
 	v := &VHost{
-		Name:      name,
-		broker:    b,
-		exchanges: make(map[string]*Exchange),
-		queues:    make(map[string]*Queue),
-		policies:  make(map[string]*Policy),
+		Name:       name,
+		broker:     b,
+		exchanges:  make(map[string]*Exchange),
+		queues:     make(map[string]*Queue),
+		policies:   make(map[string]*Policy),
+		opPolicies: make(map[string]*Policy),
 	}
 	v.delayed = newDelayedMessages(v)
 	v.retained = newRetainedStore(v)

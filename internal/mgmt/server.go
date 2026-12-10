@@ -72,6 +72,8 @@ func (s *Server) routes(rt *router) {
 	rt.handle(get, "nodes/{node}", monitor, s.handleNodeGet)
 	rt.handle(get, "nodes/{node}/memory", monitor, s.handleNodeMemory)
 	rt.handle(get, "feature-flags", admin, s.handleFeatureFlags)
+	rt.handle(get, "deprecated-features", admin, s.handleDeprecatedFeatures)
+	rt.handle(get, "deprecated-features/used", admin, s.handleDeprecatedFeaturesUsed)
 	rt.handle(put, "feature-flags/{name}/enable", admin, s.handleFeatureFlagEnable)
 
 	rt.handle(get, "definitions", admin, s.handleDefinitionsGet)
@@ -151,10 +153,11 @@ func (s *Server) routes(rt *router) {
 	rt.handle(get, "policies/{vhost}/{name}", mgmt, s.handlePolicyGet)
 	rt.handle(put, "policies/{vhost}/{name}", policy, s.handlePolicyPut)
 	rt.handle(del, "policies/{vhost}/{name}", policy, s.handlePolicyDelete)
-	rt.handle(get, "operator-policies", mgmt, emptyList)
-	rt.handle(get, "operator-policies/{vhost}", mgmt, emptyList)
-	rt.handle(get, "operator-policies/{vhost}/{name}", mgmt, notFoundHandler)
-	rt.handle(put, "operator-policies/{vhost}/{name}", admin, unsupported("operator policies"))
+	rt.handle(get, "operator-policies", mgmt, s.handleOperatorPolicies)
+	rt.handle(get, "operator-policies/{vhost}", mgmt, s.handleOperatorPolicies)
+	rt.handle(get, "operator-policies/{vhost}/{name}", mgmt, s.handleOperatorPolicyGet)
+	rt.handle(put, "operator-policies/{vhost}/{name}", admin, s.handleOperatorPolicyPut)
+	rt.handle(del, "operator-policies/{vhost}/{name}", admin, s.handleOperatorPolicyDelete)
 	rt.handle(get, "parameters", mgmt, emptyList)
 	rt.handle(get, "parameters/{component}", mgmt, emptyList)
 	rt.handle(get, "parameters/{component}/{vhost}", mgmt, emptyList)
@@ -190,6 +193,7 @@ func (s *Server) routes(rt *router) {
 	rt.handle(get, "mqtt/sessions", mgmt, s.handleMQTTSessions)
 	rt.handle(get, "stomp/subscriptions", mgmt, s.handleSTOMPSubscriptions)
 	rt.handle(get, "amqp10/links", mgmt, s.handleAMQP10Links)
+	s.registerStreamRoutes(rt, mgmt)
 }
 
 // withKind records whether a binding route's destination is a queue (q) or
@@ -791,7 +795,33 @@ func (s *Server) handlePermissionDelete(w http.ResponseWriter, r *http.Request) 
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *Server) handlePolicies(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handlePolicies(w http.ResponseWriter, r *http.Request)  { s.listPolicies(w, r, false) }
+func (s *Server) handlePolicyGet(w http.ResponseWriter, r *http.Request) { s.getPolicy(w, r, false) }
+func (s *Server) handlePolicyPut(w http.ResponseWriter, r *http.Request) { s.putPolicy(w, r, false) }
+func (s *Server) handlePolicyDelete(w http.ResponseWriter, r *http.Request) {
+	s.deletePolicy(w, r, false)
+}
+func (s *Server) handleOperatorPolicies(w http.ResponseWriter, r *http.Request) {
+	s.listPolicies(w, r, true)
+}
+func (s *Server) handleOperatorPolicyGet(w http.ResponseWriter, r *http.Request) {
+	s.getPolicy(w, r, true)
+}
+func (s *Server) handleOperatorPolicyPut(w http.ResponseWriter, r *http.Request) {
+	s.putPolicy(w, r, true)
+}
+func (s *Server) handleOperatorPolicyDelete(w http.ResponseWriter, r *http.Request) {
+	s.deletePolicy(w, r, true)
+}
+
+func vhostPolicies(v *broker.VHost, operator bool) []broker.Policy {
+	if operator {
+		return v.OperatorPolicies()
+	}
+	return v.Policies()
+}
+
+func (s *Server) listPolicies(w http.ResponseWriter, r *http.Request, operator bool) {
 	vhosts, ok := s.visibleVHosts(r)
 	if !ok {
 		notFound(w)
@@ -799,16 +829,16 @@ func (s *Server) handlePolicies(w http.ResponseWriter, r *http.Request) {
 	}
 	out := []map[string]any{}
 	for _, v := range vhosts {
-		for _, p := range v.Policies() {
+		for _, p := range vhostPolicies(v, operator) {
 			out = append(out, policyJSON(v.Name, p))
 		}
 	}
 	writeList(w, r, out)
 }
 
-func (s *Server) handlePolicyGet(w http.ResponseWriter, r *http.Request) {
+func (s *Server) getPolicy(w http.ResponseWriter, r *http.Request, operator bool) {
 	if v, ok := s.Broker.VHost(r.PathValue("vhost")); ok {
-		for _, p := range v.Policies() {
+		for _, p := range vhostPolicies(v, operator) {
 			if p.Name == r.PathValue("name") {
 				writeJSON(w, http.StatusOK, policyJSON(v.Name, p))
 				return
@@ -826,10 +856,10 @@ func policyJSON(vhost string, p broker.Policy) map[string]any {
 	}
 }
 
-func (s *Server) handlePolicyPut(w http.ResponseWriter, r *http.Request) {
+func (s *Server) putPolicy(w http.ResponseWriter, r *http.Request, operator bool) {
 	v, ok := s.Broker.VHost(r.PathValue("vhost"))
 	if !ok {
-		notFound(w)
+		notFoundError(w, "vhost_not_found")
 		return
 	}
 	var req struct {
@@ -842,13 +872,21 @@ func (s *Server) handlePolicyPut(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, err.Error())
 		return
 	}
+	if reason := validatePolicy(req.Pattern, req.ApplyTo, req.Definition, operator); reason != "" {
+		badRequest(w, "Validation failed\n\n"+reason+"\n")
+		return
+	}
 	name := r.PathValue("name")
 	existed := false
-	for _, p := range v.Policies() {
+	for _, p := range vhostPolicies(v, operator) {
 		existed = existed || p.Name == name
 	}
 	p := broker.Policy{Name: name, Pattern: req.Pattern, ApplyTo: req.ApplyTo, Priority: req.Priority, Definition: normalizeTable(req.Definition)}
-	if err := v.SetPolicy(p); err != nil {
+	set := v.SetPolicy
+	if operator {
+		set = v.SetOperatorPolicy
+	}
+	if err := set(p); err != nil {
 		brokerError(w, err)
 		return
 	}
@@ -859,13 +897,17 @@ func (s *Server) handlePolicyPut(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusCreated)
 }
 
-func (s *Server) handlePolicyDelete(w http.ResponseWriter, r *http.Request) {
+func (s *Server) deletePolicy(w http.ResponseWriter, r *http.Request, operator bool) {
 	v, ok := s.Broker.VHost(r.PathValue("vhost"))
 	if !ok {
 		notFound(w)
 		return
 	}
-	if err := v.DeletePolicy(r.PathValue("name")); err != nil {
+	del := v.DeletePolicy
+	if operator {
+		del = v.DeleteOperatorPolicy
+	}
+	if err := del(r.PathValue("name")); err != nil {
 		notFound(w)
 		return
 	}

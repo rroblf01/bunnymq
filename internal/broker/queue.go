@@ -129,6 +129,10 @@ type Queue struct {
 
 	stats  QueueStats
 	policy string
+	// opPolicy is the operator policy applied, and policyDef the effective
+	// definition of both policies (as the management API shows it).
+	opPolicy  string
+	policyDef model.Table
 
 	// Consumer timeouts (quorum queues): the deadline of each tracked
 	// unacknowledged delivery and a timer for the earliest one.
@@ -617,11 +621,11 @@ func (q *Queue) eachReadyLocked(fn func(e *model.Entry)) {
 // applyPolicyArgs merges policy-provided queue arguments into the effective
 // queue options without changing the declared arguments used for redeclare
 // equivalence checks.
-func (q *Queue) applyPolicyArgs(policy string, def model.Table) {
+func (q *Queue) applyPolicyArgs(ap appliedPolicies) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	q.policy = policy
-	q.Opts = parseQueueOptions(mergePolicyArgs(q.Args, def))
+	q.policy, q.opPolicy, q.policyDef = ap.user, ap.operator, ap.effective
+	q.Opts = parseQueueOptions(mergeOperatorArgs(mergePolicyArgs(q.Args, ap.userArgs), ap.operatorArgs))
 	if q.stream != nil {
 		q.stream.log.SetRetention(streamRetention(q.Opts))
 	}
@@ -654,6 +658,25 @@ func mergePolicyArgs(args, def model.Table) model.Table {
 	}
 	if limit, ok := deliveryLimit(args["x-delivery-limit"], def["x-delivery-limit"]); ok {
 		merged["x-delivery-limit"] = limit
+	}
+	return merged
+}
+
+// mergeOperatorArgs applies an operator policy over the queue's arguments and
+// user policy, like RabbitMQ: for limits the lower value wins, and for
+// overflow the operator policy does.
+func mergeOperatorArgs(merged, op model.Table) model.Table {
+	for k, ov := range op {
+		cur, ok := merged[k]
+		switch {
+		case k == "x-delivery-limit":
+			if limit, set := deliveryLimit(cur, ov); set {
+				merged[k] = limit
+			}
+		case minPolicyKeys[k] && ok && intArg(cur) <= intArg(ov):
+		default:
+			merged[k] = ov
+		}
 	}
 	return merged
 }
@@ -1103,7 +1126,11 @@ type QueueInfo struct {
 	Stats         QueueStats
 	Options       QueueOptions
 	Policy        string
-	IdleSince     time.Time
+	// OperatorPolicy and PolicyDefinition: the operator policy applied and
+	// the effective definition of both policies.
+	OperatorPolicy   string
+	PolicyDefinition model.Table
+	IdleSince        time.Time
 }
 
 // Info returns a snapshot of the queue's counters.
@@ -1118,6 +1145,7 @@ func (q *Queue) Info() QueueInfo {
 		Ready: q.readyLenLocked(), Unacked: len(q.unacked), ReadyBytes: q.bytes,
 		ReadyRAM: q.resident, ReadyRAMBytes: q.residentBytes, Paged: q.paged, PagedBytes: q.pagedBytes,
 		Consumers: len(q.consumers), Stats: q.stats, Options: q.Opts, Policy: q.policy,
+		OperatorPolicy: q.opPolicy, PolicyDefinition: q.policyDef,
 	}
 	for _, e := range q.unacked {
 		info.UnackedBytes += int64(e.Size)

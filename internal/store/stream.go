@@ -1226,6 +1226,21 @@ func (l *StreamLog) closeFileLocked() {
 	}
 }
 
+// FirstTimestamp returns the timestamp of the stream's first chunk, in Unix
+// milliseconds, or 0 when it is empty.
+func (l *StreamLog) FirstTimestamp() int64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, seg := range l.segs {
+		for _, c := range seg.chunks {
+			if !c.tracking {
+				return c.timestamp
+			}
+		}
+	}
+	return 0
+}
+
 // Segments returns the number of segment files.
 func (l *StreamLog) Segments() int {
 	l.mu.Lock()

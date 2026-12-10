@@ -72,7 +72,17 @@ Implemented:
   `quorum_queues`/`streams`, `priority`, `definition`). As in RabbitMQ only the
   highest-priority matching policy applies; for limits (`message-ttl`,
   `expires`, `max-length`, `max-length-bytes`) the lower of the argument and
-  the policy wins, otherwise the queue argument wins.
+  the policy wins, otherwise the queue argument wins. `apply-to` defaults to
+  `all`, and policy definitions are validated with RabbitMQ's errors.
+- Operator policies (`/api/operator-policies`, `set_operator_policy`),
+  restricted to RabbitMQ's keys (`expires`, `message-ttl`, `max-length`,
+  `max-length-bytes`, `max-in-memory-length`, `max-in-memory-bytes`,
+  `delivery-limit`, `overflow`, `queue-version`, `target-group-size`). They
+  apply to queues alongside the user policy: for numeric limits the lowest of
+  the queue argument, the policy and the operator policy wins, and the
+  operator's `overflow` wins. Queues report `operator_policy` and the merged
+  `effective_policy_definition`. As in RabbitMQ, operator policies are kept
+  across restarts but not included in definitions exports.
 - Exclusive queues are locked to their connection (`RESOURCE_LOCKED`) for
   consume, get, purge, delete and bind. Server-named queues keep the flags the
   client asked for. Deleting a missing queue or exchange succeeds.
@@ -333,7 +343,13 @@ defaults. Implemented endpoints:
 - `connections` (DELETE closes with `CONNECTION_FORCED`), `channels`,
   `consumers`
 - `users`, `users/{name}`, `users/bulk-delete`, `permissions`, `policies`,
-  `global-parameters`
+  `operator-policies`, `global-parameters`
+- `deprecated-features` and `deprecated-features/used`
+- with `rabbitmq_stream_management` enabled (it is by default, as the other
+  plugins): `stream/connections` (with their `publishers` and `consumers`;
+  DELETE closes one), `stream/publishers` and `stream/consumers`, per vhost
+  and per stream, and stream details on queues (leader, members, segments,
+  first timestamp, stream consumers)
 - `topic-permissions` (list, get, PUT, DELETE per user or per exchange, and the
   `vhosts/{vhost}` and `users/{name}` views), `vhost-limits` and
   `user-limits`, with RabbitMQ's validation errors
@@ -345,9 +361,15 @@ defaults. Implemented endpoints:
 
 List endpoints accept `page`, `page_size`, `name`, `use_regex`, `sort`,
 `sort_reverse` and `columns`, and return `message_stats` with rates. Parameters
-other than `vhost-limits` and operator policies answer empty lists; endpoints
-for features BunnyMQ lacks (federation, shovels, streams) answer like a
-RabbitMQ node without the plugin.
+other than `vhost-limits` answer empty lists; endpoints for features BunnyMQ
+lacks (federation, shovels) answer like a RabbitMQ node without the plugin.
+
+Deprecated features list RabbitMQ 4.3's eight with their phase. BunnyMQ
+still allows `queue_master_locator`, `global_qos` and
+`transient_nonexcl_queues`, so it reports them as `permitted` where RabbitMQ
+reports `denied`; `amqp_address_v1` is `permitted` only when the
+configuration permits it. `deprecated-features/used` lists
+`transient_nonexcl_queues` while such a queue exists.
 
 Access follows RabbitMQ's user tags: a user needs `management`, `monitoring`,
 `policymaker` or `administrator` to use the API; users, permissions and
@@ -383,15 +405,17 @@ It covers:
   charts, consumers, bindings (add and remove), publishing, getting messages,
   purge and delete;
 - administration: users and tags, virtual hosts, permissions and topic
-  permissions, policies, vhost and user limits, feature flags and the cluster
-  name.
+  permissions, policies and operator policies, vhost and user limits,
+  feature flags, deprecated features and the cluster name;
+- stream connections with their publishers and consumers, and the publishers
+  and consumers of each stream (with `rabbitmq_stream_management`).
 
 The view refreshes every 5 seconds by default (configurable or off) without
 resetting forms being filled in, filters by virtual host, and follows the
 browser's light or dark preference. Charts show the last ten minutes sampled
 by the open page, rather than RabbitMQ's server-side sample history. The UI is
 not a copy of RabbitMQ's: pages and labels differ, and features BunnyMQ lacks
-(federation, shovels, operator policies, tracing) are absent.
+(federation, shovels, tracing) are absent.
 
 ## Stream queues
 

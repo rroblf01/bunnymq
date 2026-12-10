@@ -6,8 +6,8 @@ Correctness and drop-in release. Every change below was checked against
 RabbitMQ 4.3.8: AMQP 0-9-1 behaviour with the differential suite (28
 scenarios), AMQP 1.0 with RabbitMQ's own AMQP 1.0 client (19 scenarios), MQTT
 with paho-mqtt, pika and raw packets (15 scenarios), limits and topic permissions (11
-scenarios), streams (10 scenarios), the stream protocol with raw frames (9
-scenarios), STOMP (5 scenarios), the management API with the HTTP differential (92 requests), and
+scenarios), streams (10 scenarios), the stream protocol with raw frames (10
+scenarios), STOMP (5 scenarios), the management API with the HTTP differential (121 requests), and
 the image itself with the drop-in test.
 
 ### Fixed
@@ -143,6 +143,10 @@ the image itself with the drop-in test.
 
 ### Changed
 
+- Policies are validated like RabbitMQ's: a bad pattern, `apply-to` or
+  definition value is refused with 400 and RabbitMQ's reason (and
+  `rabbitmqctl set_policy` exits with code 69), and `apply-to` defaults to
+  `all` instead of `queues`.
 - Streams are no longer fsynced before publishers are confirmed, as in
   RabbitMQ: their data is handed to the operating system, which writes it out.
   `sync_writes` still applies to queues. An fsync per chunk capped a stream at
@@ -262,6 +266,21 @@ the image itself with the drop-in test.
 
 ### Added
 
+- Operator policies, as in RabbitMQ: `/api/operator-policies`,
+  `rabbitmqctl set_operator_policy`, `clear_operator_policy` and
+  `list_operator_policies`, and a section on the UI's policies page. Only
+  RabbitMQ's operator keys are accepted; numeric limits take the lowest of the
+  queue argument, the policy and the operator policy, and queues report
+  `operator_policy` and `effective_policy_definition`.
+- Deprecated features: `/api/deprecated-features`,
+  `/api/deprecated-features/used`, `rabbitmqctl list_deprecated_features`
+  (`--used`) and an Admin page.
+- The `rabbitmq_stream_management` plugin, enabled by default:
+  `/api/stream/connections`, `/api/stream/publishers` and
+  `/api/stream/consumers` (with their per-connection, per-vhost and
+  per-stream views), stream consumers and details on stream queues, and a
+  "Stream Connections" tab in the UI with each stream's publishers and
+  consumers.
 - A new management UI on port 15672 that covers what RabbitMQ's does for a
   single node: overview charts, node resources, connections, channels,
   exchanges, queues and streams (declare, bind, publish, get, purge, delete),
@@ -430,9 +449,8 @@ the image itself with the drop-in test.
     `/api/users/{name}/permissions`, `/api/policies/{vhost}[/{name}]`,
     `/api/feature-flags`, `/api/global-parameters`, `/api/extensions` and
     `/api/auth`.
-  - Read-only empty answers for `/api/parameters` and
-    `/api/operator-policies`; writes to them return 400 because BunnyMQ does
-    not implement them.
+  - Read-only empty answers for `/api/parameters`; writes to it return 400
+    because BunnyMQ does not implement it.
 - List endpoints support `page`, `page_size`, `name`, `use_regex`, `sort`,
   `sort_reverse` and `columns`, and show management users only the vhosts
   they can access (and only their own connections).

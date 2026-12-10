@@ -54,6 +54,8 @@ async function start() {
     return;
   }
   session.user = state.whoami;
+  // The stream pages exist while rabbitmq_stream_management is enabled.
+  state.streamMgmt = await api("stream/connections?page=1&page_size=1").then(() => true, () => false);
   renderShell();
   await navigate();
 }
@@ -65,6 +67,7 @@ window.addEventListener("bunnymq:logout", () => showLogin("Your session has expi
 const nav = [
   ["overview", "Overview"],
   ["connections", "Connections"],
+  ["stream-connections", "Stream Connections"],
   ["channels", "Channels"],
   ["exchanges", "Exchanges"],
   ["queues", "Queues and Streams"],
@@ -76,6 +79,7 @@ function canSee(section) {
   const tags = state.whoami?.tags || [];
   const admin = tags.includes("administrator");
   if (section === "admin") return admin || tags.includes("policymaker");
+  if (section === "stream-connections") return !!state.streamMgmt;
   return true;
 }
 

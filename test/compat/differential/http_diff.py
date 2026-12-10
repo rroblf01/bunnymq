@@ -8,6 +8,7 @@ Only the standard library is used.
 import base64
 import json
 import os
+import time
 import urllib.error
 import urllib.request
 
@@ -44,6 +45,15 @@ def pick(*keys):
 
 def length(body):
     return len(body) if isinstance(body, list) else body
+
+
+def reason(body):
+    """Compare the reason of an error answer."""
+    return body.get("reason") if isinstance(body, dict) else body
+
+
+reason.errors = True
+
 
 
 # (method, path, body, how to compare the answer; None compares the status only)
@@ -101,6 +111,42 @@ STEPS = [
     ("GET", f"/api/policies/{VH}/p1", None, pick("name", "pattern", "apply-to", "priority", "definition")),
     ("DELETE", f"/api/policies/{VH}/p1", None, None),
     ("DELETE", f"/api/policies/{VH}/p1", None, None),
+    # Policy validation, the default apply-to, and operator policies.
+    ("PUT", f"/api/policies/{VH}/pd", {"pattern": "^zz", "definition": {"max-length": 1}}, None),
+    ("GET", f"/api/policies/{VH}/pd", None, pick("apply-to")),
+    ("DELETE", f"/api/policies/{VH}/pd", None, None),
+    ("PUT", f"/api/policies/{VH}/bad", {"pattern": "^q", "definition": {"max-length": "x"}}, reason),
+    ("PUT", f"/api/policies/{VH}/bad", {"pattern": "^q", "definition": {"expires": 0}}, reason),
+    ("PUT", f"/api/policies/{VH}/bad", {"pattern": "^q", "definition": {"overflow": "nope"}}, reason),
+    ("PUT", f"/api/policies/{VH}/bad", {"pattern": "^q", "definition": {"queue-version": 3}}, reason),
+    ("PUT", f"/api/policies/{VH}/bad", {"pattern": "^q", "definition": {}}, reason),
+    ("PUT", f"/api/policies/{VH}/bad", {"pattern": "^q", "definition": {"max-length": 1}, "apply-to": "bogus"}, reason),
+    ("PUT", f"/api/operator-policies/{VH}/op1",
+     {"pattern": "^op", "definition": {"max-length": 10, "message-ttl": 5000, "overflow": "reject-publish"}, "apply-to": "queues"}, None),
+    ("PUT", f"/api/operator-policies/{VH}/op1",
+     {"pattern": "^op", "definition": {"max-length": 10, "message-ttl": 5000, "overflow": "reject-publish"}, "apply-to": "queues"}, None),
+    ("PUT", f"/api/operator-policies/{VH}/opd", {"pattern": "^zz", "definition": {"delivery-limit": 3}}, None),
+    ("GET", f"/api/operator-policies/{VH}/opd", None, pick("name", "pattern", "apply-to", "priority", "definition")),
+    ("PUT", f"/api/operator-policies/{VH}/bad", {"pattern": "^op", "definition": {"dead-letter-exchange": "x"}}, reason),
+    ("PUT", f"/api/operator-policies/{VH}/bad", {"pattern": "^op", "definition": {"max-length": -1}}, reason),
+    ("PUT", f"/api/operator-policies/{VH}/bad", {"pattern": "^op", "definition": {"target-group-size": 0}}, reason),
+    ("PUT", "/api/operator-policies/http-diff-missing/x", {"pattern": "^op", "definition": {"max-length": 1}}, reason),
+    ("GET", f"/api/operator-policies/{VH}", None, pick("name", "vhost", "apply-to", "definition", "priority")),
+    ("GET", f"/api/operator-policies/{VH}/missing", None, None),
+    ("PUT", f"/api/policies/{VH}/up1",
+     {"pattern": "^op", "definition": {"max-length": 3, "message-ttl": 9000, "overflow": "drop-head",
+                                        "dead-letter-exchange": "dlx"}, "apply-to": "queues"}, None),
+    ("PUT", f"/api/queues/{VH}/op-q", {"durable": True, "arguments": {"x-max-length": 20}}, None),
+    ("SLEEP", "", 7, None),  # RabbitMQ updates queue stats every 5 seconds
+    ("GET", f"/api/queues/{VH}/op-q", None, pick("policy", "operator_policy", "effective_policy_definition")),
+    ("DELETE", f"/api/policies/{VH}/up1", None, None),
+    ("SLEEP", "", 7, None),
+    ("GET", f"/api/queues/{VH}/op-q", None, pick("policy", "operator_policy", "effective_policy_definition")),
+    ("DELETE", f"/api/queues/{VH}/op-q", None, None),
+    ("DELETE", f"/api/operator-policies/{VH}/op1", None, None),
+    ("DELETE", f"/api/operator-policies/{VH}/op1", None, None),
+    ("DELETE", f"/api/operator-policies/{VH}/opd", None, None),
+    ("GET", "/api/deprecated-features", None, pick("name", "deprecation_phase", "provided_by", "doc_url")),
     ("PUT", "/api/users/http-diff-user", {"password": "pw", "tags": "monitoring"}, None),
     ("PUT", "/api/users/http-diff-user", {"password": "pw", "tags": "monitoring,management"}, None),
     ("GET", "/api/users/http-diff-user", None, pick("name", "tags")),
@@ -154,11 +200,17 @@ for host in hosts:  # start clean if an earlier run was interrupted
         req(host, "DELETE", path)
 
 failures = []
+steps = 0
 for method, path, body, compare in STEPS:
+    if method == "SLEEP":
+        time.sleep(body)
+        continue
+    steps += 1
     results = []
     for host in hosts:
         status, answer = req(host, method, path, body)
-        results.append((status, compare(answer) if compare and status < 300 else None))
+        use = compare and (status < 300 or getattr(compare, "errors", False))
+        results.append((status, compare(answer) if use else None))
     status = "ok" if results[0] == results[1] else "MISMATCH"
     print(f"{status:8} {method:6} {path}: A={results[0]!r} B={results[1]!r}", flush=True)
     if results[0] != results[1]:
@@ -166,4 +218,4 @@ for method, path, body, compare in STEPS:
 
 if failures:
     raise SystemExit("http differential mismatches:\n  " + "\n  ".join(failures))
-print(f"http-diff: ok ({len(STEPS)} requests)")
+print(f"http-diff: ok ({steps} requests)")

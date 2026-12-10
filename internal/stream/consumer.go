@@ -5,8 +5,10 @@ import (
 	"errors"
 	"hash/crc32"
 	"log/slog"
+	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rroblf01/bunnymq/internal/amqp10"
@@ -47,6 +49,11 @@ type subscription struct {
 	sacName     string
 	superStream string
 
+	props map[string]string
+	// consumed counts the messages delivered and lastOffset is the last one's
+	// offset, for the management API.
+	consumed, lastOffset atomic.Uint64
+
 	mu      sync.Mutex
 	credit  int
 	wake    chan struct{}
@@ -67,7 +74,7 @@ func (c *conn) subscribe(corr uint32, r *reader) bool {
 	if r.bad {
 		return true
 	}
-	s := &subscription{c: c, id: id, stream: name, credit: credit, wake: make(chan struct{}, 1)}
+	s := &subscription{c: c, id: id, stream: name, credit: credit, props: props, wake: make(chan struct{}, 1)}
 	if props["single-active-consumer"] == "true" {
 		s.sacName = props["name"]
 		s.superStream = props["super-stream"]
@@ -308,6 +315,8 @@ func (c *conn) deliver(s *subscription, chunk *store.StreamChunk, stop chan stru
 		case <-c.done:
 			return false
 		}
+		s.lastOffset.Store(msgs[n-1].Offset)
+		s.consumed.Add(uint64(n))
 		msgs = msgs[n:]
 	}
 	return true
@@ -478,4 +487,45 @@ func (c *conn) consumerUpdateResponse(r *reader) {
 	if c.srv.isActive(u.sub) {
 		u.sub.start(spec)
 	}
+}
+
+// streamClients reports the connection's publishers and subscriptions to the
+// management API.
+func (c *conn) streamClients() ([]broker.StreamPublisherInfo, []broker.StreamConsumerInfo) {
+	c.mu.Lock()
+	pubs := make([]*publisher, 0, len(c.publishers))
+	for _, p := range c.publishers {
+		pubs = append(pubs, p)
+	}
+	subs := make([]*subscription, 0, len(c.subs))
+	for _, s := range c.subs {
+		subs = append(subs, s)
+	}
+	c.mu.Unlock()
+	pout := make([]broker.StreamPublisherInfo, 0, len(pubs))
+	for _, p := range pubs {
+		pout = append(pout, broker.StreamPublisherInfo{ID: p.id, Reference: p.ref, Stream: p.stream,
+			Published: p.published.Load(), Confirmed: p.confirmed.Load(), Errored: p.errored.Load()})
+	}
+	sort.Slice(pout, func(i, j int) bool { return pout[i].ID < pout[j].ID })
+	sout := make([]broker.StreamConsumerInfo, 0, len(subs))
+	for _, s := range subs {
+		s.mu.Lock()
+		credits := s.credit
+		s.mu.Unlock()
+		info := broker.StreamConsumerInfo{ID: s.id, Stream: s.stream, Credits: credits,
+			Consumed: s.consumed.Load(), Offset: s.lastOffset.Load(), Active: true,
+			SingleActive: s.sacName != "", Properties: s.props}
+		if info.SingleActive {
+			info.Active = c.srv.isActive(s)
+		}
+		if s.log != nil {
+			if _, next, _ := s.log.Bounds(); info.Consumed > 0 && next > info.Offset+1 {
+				info.OffsetLag = next - 1 - info.Offset
+			}
+		}
+		sout = append(sout, info)
+	}
+	sort.Slice(sout, func(i, j int) bool { return sout[i].ID < sout[j].ID })
+	return pout, sout
 }
