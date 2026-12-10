@@ -47,9 +47,14 @@ func TestSlowConsumerDoesNotBlockQueue(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	deadline := time.Now().Add(5 * time.Second)
-	for received.Load() < n-1000 && time.Now().Before(deadline) {
+	// Blocked means the fast consumer stops getting messages, not that it is
+	// slow: a loaded CI machine with the race detector moves 640 MB slowly.
+	last, progressed := received.Load(), time.Now()
+	for received.Load() < n-1000 && time.Since(progressed) < 3*time.Second {
 		time.Sleep(10 * time.Millisecond)
+		if got := received.Load(); got != last {
+			last, progressed = got, time.Now()
+		}
 	}
 	if got := received.Load(); got < n-1000 {
 		t.Fatalf("the fast consumer got %d of %d messages: the slow one blocks the queue", got, n)

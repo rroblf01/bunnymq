@@ -22,20 +22,19 @@ func TestTrimMemoryAfterBurst(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go trimMemory(ctx, 50*time.Millisecond, 32<<20)
-	// Many small objects, like message bodies, allocated over a few ticks.
+	// 200 MB is busy for an 8 MB threshold unless allocating it spans 25
+	// ticks (12 s), even with the race detector on a loaded machine.
+	go trimMemory(ctx, 500*time.Millisecond, 8<<20)
+	// Many small objects, like message bodies.
 	big := make([][]byte, 200000)
 	for i := range big {
 		big[i] = make([]byte, 1000)
-		if i%50000 == 0 {
-			time.Sleep(30 * time.Millisecond)
-		}
 	}
 	if held() < 150<<20 {
 		t.Fatalf("burst holds only %d MiB", held()>>20)
 	}
 	big = nil
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for held() > 48<<20 {
 		if time.Now().After(deadline) {
 			t.Fatalf("heap still holds %d MiB", held()>>20)
