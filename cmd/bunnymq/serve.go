@@ -230,7 +230,8 @@ func runServe(cfgPath string) {
 		PermitV1Addresses: cfg.PermitAMQPAddressV1,
 		AnonymousUser:     cfg.AnonymousLoginUser, AnonymousPass: cfg.AnonymousLoginPass,
 	}
-	mqttSrv := &mqtt.Server{Broker: b, VHost: vhostOr(cfg.MQTTVHost, cfg.DefaultVHost), Version: version, Log: logger}
+	mqttSrv := &mqtt.Server{Broker: b, VHost: vhostOr(cfg.MQTTVHost, cfg.DefaultVHost), Version: version, Log: logger,
+		MaxInflight: cfg.MQTTPrefetch, MaxSessionExpiry: cfg.MQTTMaxSessionExpiry}
 	stompSrv := &stomp.Server{Broker: b, VHost: vhostOr(cfg.STOMPVHost, cfg.DefaultVHost), Version: version, Log: logger}
 
 	var wg sync.WaitGroup

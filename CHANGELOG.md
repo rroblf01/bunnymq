@@ -5,12 +5,14 @@
 Correctness and drop-in release. Every change below was checked against
 RabbitMQ 4.3.8: AMQP 0-9-1 behaviour with the differential suite (28
 scenarios), AMQP 1.0 with RabbitMQ's own AMQP 1.0 client (19 scenarios), MQTT
-with paho-mqtt, pika and raw packets (13 scenarios), limits and topic permissions (11
+with paho-mqtt, pika and raw packets (15 scenarios), limits and topic permissions (11
 scenarios), streams (10 scenarios), STOMP (5 scenarios), the management API with the HTTP differential (92 requests), and
 the image itself with the drop-in test.
 
 ### Fixed
 
+- MQTT deliveries that come back to a resumed session carry the DUP flag and
+  keep their order; they were requeued in random order without it.
 - MQTT follows RabbitMQ's QoS: QoS 2 subscriptions are granted QoS 1, MQTT
   3.1.1 QoS 2 publishes and wills are downgraded to QoS 1 and MQTT 5 ones are
   refused with "QoS not supported" (`0x9B`). BunnyMQ ran the QoS 2 flow.
@@ -227,6 +229,11 @@ the image itself with the drop-in test.
 
 ### Added
 
+- MQTT 5 subscription identifiers and the no-local, retain-as-published and
+  retain handling subscription options, stored like RabbitMQ in the binding's
+  `x-mqtt-subscription-opts` argument so persistent sessions keep them.
+- `mqtt.prefetch` (default 10, as in RabbitMQ; BunnyMQ allowed 100
+  unacknowledged deliveries) and `mqtt.max_session_expiry_interval_seconds`.
 - Stream queues (`x-queue-type: stream`) over AMQP 0-9-1, AMQP 1.0 and STOMP,
   stored in BunnyMQ's own segment files with chunk-level Bloom filters:
   offsets (`first`, `last`, `next`, numbers, timestamps, intervals), retention

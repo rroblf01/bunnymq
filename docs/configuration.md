@@ -27,6 +27,7 @@ RabbitMQ's. Supported keys:
 | `management.tcp.port`/`ip` (or `management.listener.*`), `management.load_definitions` | Management HTTP API |
 | `prometheus.tcp.port`/`ip`, `prometheus.return_per_object_metrics` | Prometheus endpoint |
 | `mqtt.listeners.tcp.*`, `mqtt.listeners.ssl.*`, `mqtt.vhost` | MQTT |
+| `mqtt.prefetch` (default 10), `mqtt.max_session_expiry_interval_seconds` (default 86400, `infinity`) | Unacknowledged QoS 1 deliveries per MQTT connection and the session expiry cap |
 | `stomp.listeners.tcp.*`, `stomp.listeners.ssl.*`, `stomp.default_vhost` | STOMP |
 | `web_stomp.tcp.port`/`ip`, `web_mqtt.tcp.port`/`ip` | WebSocket listeners |
 | `default_user`, `default_pass`, `default_vhost`, `default_user_tags.*`, `default_permissions.*` | Bootstrap user and vhost |

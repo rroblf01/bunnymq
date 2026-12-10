@@ -3,12 +3,15 @@ package mqtt
 
 import (
 	"bufio"
+	"cmp"
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,6 +28,9 @@ type Server struct {
 	Version     string
 	Log         *slog.Logger
 	MaxInflight int
+	// MaxSessionExpiry caps session expiry intervals in seconds (a day
+	// when zero).
+	MaxSessionExpiry uint32
 
 	// clients holds the connection of each vhost and client identifier, so
 	// a new connection takes the session over as in RabbitMQ.
@@ -35,7 +41,7 @@ type Server struct {
 // Serve handles one MQTT connection.
 func (s *Server) Serve(nc net.Conn, br *bufio.Reader) {
 	if s.MaxInflight <= 0 {
-		s.MaxInflight = 100
+		s.MaxInflight = 10 // RabbitMQ's mqtt.prefetch
 	}
 	c := &conn{
 		srv: s, nc: nc, br: br,
@@ -65,6 +71,71 @@ type subscription struct {
 	tag   string
 	topic string // the filter without its $share/group/ prefix
 	regID string
+	opts  subOptions
+}
+
+// subOptions are an MQTT 5 subscription's options, kept like RabbitMQ in
+// the binding's x-mqtt-subscription-opts argument.
+type subOptions struct {
+	id                uint32 // subscription identifier, when hasID
+	hasID             bool
+	qos               byte
+	noLocal           bool
+	retainAsPublished bool
+	retainHandling    byte
+	v311              bool
+}
+
+// bindingArgs are the arguments of the subscription's binding: none for
+// MQTT 3.1.1, as in RabbitMQ.
+func (o subOptions) bindingArgs(key string) model.Table {
+	if o.v311 {
+		return nil
+	}
+	opts := model.Table{
+		"no-local": o.noLocal, "qos": int32(o.qos),
+		"retain-as-published": o.retainAsPublished, "retain-handling": int32(o.retainHandling),
+	}
+	if o.hasID {
+		opts["id"] = int32(o.id)
+	}
+	return model.Table{"x-binding-key": key, "x-mqtt-subscription-opts": opts}
+}
+
+// parseSubOptions reads the options back from binding arguments.
+func parseSubOptions(args model.Table) subOptions {
+	// After a restart the arguments come back from JSON as a plain map
+	// with float64 numbers.
+	var t map[string]any
+	switch x := args["x-mqtt-subscription-opts"].(type) {
+	case model.Table:
+		t = x
+	case map[string]any:
+		t = x
+	default:
+		return subOptions{v311: true}
+	}
+	num := func(v any) uint32 {
+		switch x := v.(type) {
+		case int32:
+			return uint32(x)
+		case int64:
+			return uint32(x)
+		case int:
+			return uint32(x)
+		case uint8:
+			return uint32(x)
+		case float64:
+			return uint32(x)
+		}
+		return 0
+	}
+	b := func(v any) bool { x, _ := v.(bool); return x }
+	_, hasID := t["id"]
+	return subOptions{
+		id: num(t["id"]), hasID: hasID, qos: byte(num(t["qos"])), noLocal: b(t["no-local"]),
+		retainAsPublished: b(t["retain-as-published"]), retainHandling: byte(num(t["retain-handling"])),
+	}
 }
 
 // The limits RabbitMQ announces in CONNACK: topic aliases a client may use
@@ -74,9 +145,15 @@ const (
 	maxPacketSize     = 16 << 20
 )
 
-// maxSessionExpiry is RabbitMQ's mqtt.max_session_expiry_interval_seconds
-// default, which also applies to MQTT 3.1.1 persistent sessions.
-const maxSessionExpiry = 86400
+// maxSessionExpiry is the session expiry cap: RabbitMQ's
+// mqtt.max_session_expiry_interval_seconds, a day by default, which also
+// applies to MQTT 3.1.1 persistent sessions.
+func (s *Server) maxSessionExpiry() uint32 {
+	if s.MaxSessionExpiry == 0 {
+		return 86400
+	}
+	return s.MaxSessionExpiry
+}
 
 type outMsg struct {
 	consumer *broker.Consumer
@@ -166,11 +243,11 @@ func (c *conn) connect() bool {
 	// session expiry interval. RabbitMQ caps both at a day.
 	if level == 5 {
 		c.persistent = c.sessionExpiry > 0
-		c.expiry = min(c.sessionExpiry, maxSessionExpiry)
+		c.expiry = min(c.sessionExpiry, c.srv.maxSessionExpiry())
 	} else {
 		c.persistent = !c.clean
 		if c.persistent {
-			c.expiry = maxSessionExpiry
+			c.expiry = c.srv.maxSessionExpiry()
 		}
 	}
 	if willFlag && willQoS == 2 && level == 5 {
@@ -339,7 +416,8 @@ func (c *conn) sendConnack(sessionPresent byte, code byte) {
 	w.u8(sessionPresent)
 	w.u8(code)
 	if c.level >= 5 {
-		// The properties RabbitMQ sends, in its order; refusals carry none.
+		// The properties RabbitMQ sends (its order varies between boots: an
+		// Erlang map); refusals carry none.
 		props := &writer{}
 		if code == 0 {
 			if c.assignedID {
@@ -448,6 +526,7 @@ func (c *conn) handlePublish(h byte, payload []byte) {
 		return
 	}
 	msg := newMessage(topic, body, qos, props, time.Now())
+	msg.MQTT.ClientID, msg.MQTT.Retain = c.clientID, retain
 	if retain && c.v != nil {
 		c.retain(topic, msg, qos)
 	}
@@ -540,16 +619,28 @@ func (c *conn) ackMessage(m *outMsg) {
 func (c *conn) handleSubscribe(payload []byte) {
 	r := &reader{b: payload}
 	packetID := r.u16()
-	_ = parseProperties(r, c.level)
+	props := parseProperties(r, c.level)
+	id, hasID := props[propSubscriptionID].(uint32)
 	type sub struct {
 		filter string
-		qos    byte
+		opts   subOptions
+		isNew  bool
 	}
 	var subs []sub
 	for r.remain() > 0 {
 		filter := r.utf8()
-		opts := r.u8()
-		subs = append(subs, sub{filter: filter, qos: opts & 3})
+		o := r.u8()
+		opts := subOptions{qos: o & 3, v311: c.level < 5}
+		if c.level >= 5 {
+			opts.id, opts.hasID = id, hasID
+			opts.noLocal = o&0x04 != 0
+			opts.retainAsPublished = o&0x08 != 0
+			opts.retainHandling = (o >> 4) & 3
+		}
+		if opts.retainHandling == 3 {
+			r.err = errors.New("mqtt: invalid retain handling")
+		}
+		subs = append(subs, sub{filter: filter, opts: opts})
 	}
 	if r.err != nil {
 		c.cleanup(false)
@@ -560,12 +651,20 @@ func (c *conn) handleSubscribe(payload []byte) {
 	// connection is closed after the SUBACK.
 	codes := make([]byte, 0, len(subs))
 	failed := byte(0)
-	for _, s := range subs {
+	for i, s := range subs {
 		if failed != 0 {
 			codes = append(codes, failed)
 			continue
 		}
-		if code := c.subscribe(s.filter, s.qos); code < 0x80 {
+		// As in RabbitMQ, a subscription is new unless a binding with the
+		// same options exists.
+		c.stateMu.Lock()
+		prev, existed := c.subs[s.filter]
+		c.stateMu.Unlock()
+		want := s.opts
+		want.qos = min(want.qos, 1)
+		subs[i].isNew = !existed || prev.opts != want
+		if code := c.subscribe(s.filter, s.opts); code < 0x80 {
 			codes = append(codes, code)
 		} else {
 			failed = code
@@ -584,7 +683,11 @@ func (c *conn) handleSubscribe(payload []byte) {
 		return
 	}
 	for _, s := range subs {
-		c.sendRetained(s.filter, s.qos)
+		// Retain handling: 0 always sends retained messages, 1 only for a
+		// new subscription, 2 never.
+		if s.opts.retainHandling == 0 || s.opts.retainHandling == 1 && s.isNew {
+			c.sendRetained(s.filter, s.opts.qos)
+		}
 	}
 }
 
@@ -623,8 +726,9 @@ func (c *conn) subscribeFailure(code byte) byte {
 
 // subscribe creates a subscription and returns its SUBACK reason code: the
 // granted QoS, or a failure (0x80 and above).
-func (c *conn) subscribe(filter string, qos byte) byte {
-	qos = min(qos, 1) // RabbitMQ grants QoS 1 at most
+func (c *conn) subscribe(filter string, opts subOptions) byte {
+	opts.qos = min(opts.qos, 1) // RabbitMQ grants QoS 1 at most
+	qos := opts.qos
 	shared := false
 	group := ""
 	topicFilter := filter
@@ -681,18 +785,21 @@ func (c *conn) subscribe(filter string, qos byte) byte {
 	c.stateMu.Lock()
 	prev, had := c.subs[filter]
 	c.stateMu.Unlock()
-	if had && prev.queue != q {
-		// A new QoS moves the subscription to the other queue.
-		_ = c.v.UnbindQueue(prev.queue.Name, "amq.topic", amqpTopic(prev.topic), nil)
+	key := amqpTopic(topicFilter)
+	args := opts.bindingArgs(key)
+	if had && (prev.queue != q || prev.opts != opts) {
+		// A new QoS moves the subscription to the other queue; new options
+		// replace its binding.
+		_ = c.v.UnbindQueue(prev.queue.Name, "amq.topic", amqpTopic(prev.topic), prev.opts.bindingArgs(amqpTopic(prev.topic)))
 	}
-	if err := c.v.BindQueue(q.Name, "amq.topic", amqpTopic(topicFilter), nil); err != nil {
+	if err := c.v.BindQueue(q.Name, "amq.topic", key, args); err != nil {
 		return c.subscribeFailure(0x80)
 	}
 	tag, err := c.consume(q, qos)
 	if err != nil {
 		return c.subscribeFailure(0x80)
 	}
-	sub := subscription{queue: q, tag: tag, topic: topicFilter, regID: prev.regID}
+	sub := subscription{queue: q, tag: tag, topic: topicFilter, regID: prev.regID, opts: opts}
 	if !had || prev.queue != q {
 		if had {
 			c.srv.Broker.UnregisterSubscription(prev.regID)
@@ -769,7 +876,7 @@ func (c *conn) resumeSession() {
 				VHost: c.v.Name, Queue: q.Name, Destination: filter, ConsumerTag: tag,
 			})
 			c.stateMu.Lock()
-			c.subs[filter] = subscription{queue: q, tag: tag, topic: filter, regID: id}
+			c.subs[filter] = subscription{queue: q, tag: tag, topic: filter, regID: id, opts: parseSubOptions(b.Args)}
 			c.stateMu.Unlock()
 		}
 	}
@@ -804,7 +911,8 @@ func (c *conn) handleUnsubscribe(payload []byte) {
 		if !ok {
 			continue
 		}
-		_ = c.v.UnbindQueue(sub.queue.Name, "amq.topic", amqpTopic(sub.topic), nil)
+		key := amqpTopic(sub.topic)
+		_ = c.v.UnbindQueue(sub.queue.Name, "amq.topic", key, sub.opts.bindingArgs(key))
 		c.srv.Broker.UnregisterSubscription(sub.regID)
 		if strings.HasPrefix(sub.queue.Name, "mqtt-shared-") && !c.usesTag(sub.tag) {
 			c.stopConsumer(sub.tag)
@@ -944,6 +1052,12 @@ func (c *conn) Deliver(consumer *broker.Consumer, e model.Entry) error {
 	if !e.Message.Persistent() {
 		qos = 0 // the effective QoS is at most the message's
 	}
+	ids, retainFlag, skip := c.matchSubscriptions(consumer.Queue, e.Message)
+	if skip {
+		// Only no-local subscriptions matched the client's own message.
+		consumer.Queue.Ack(consumer, e.ID)
+		return nil
+	}
 	packetID := uint16(0)
 	if qos > 0 {
 		c.nextPacket++
@@ -958,9 +1072,24 @@ func (c *conn) Deliver(consumer *broker.Consumer, e model.Entry) error {
 	if qos > 0 {
 		w.u16(packetID)
 	}
-	writeProperties(w, c.level, deliveryProperties(e.Message, time.Now()))
+	props := deliveryProperties(e.Message, time.Now())
+	if len(ids) > 0 {
+		pw := &writer{b: append([]byte(nil), props...)}
+		for _, id := range ids {
+			pw.u8(propSubscriptionID)
+			pw.varint(id)
+		}
+		props = pw.b
+	}
+	writeProperties(w, c.level, props)
 	w.raw(e.Message.Body)
 	header := byte(PUBLISH<<4) | (qos << 1)
+	if retainFlag {
+		header |= 1
+	}
+	if qos > 0 && e.Redelivered {
+		header |= 0x08 // DUP: delivered before, to this session's last connection
+	}
 	if err := c.writePacket(header, w.b); err != nil {
 		return err
 	}
@@ -974,6 +1103,36 @@ func (c *conn) Deliver(consumer *broker.Consumer, e model.Entry) error {
 	c.stateMu.Unlock()
 	c.srv.Broker.Stats().Delivered.Add(1)
 	return nil
+}
+
+// matchSubscriptions returns the identifiers of the subscriptions on q that
+// match a message (ascending), whether a retain-as-published one keeps its
+// retain flag, and whether it must be skipped because only no-local
+// subscriptions matched the client's own message.
+func (c *conn) matchSubscriptions(q *broker.Queue, m *model.Message) ([]uint32, bool, bool) {
+	own := m.MQTT != nil && m.MQTT.ClientID == c.clientID
+	var ids []uint32
+	retain, matched, local := false, false, false
+	c.stateMu.Lock()
+	for _, sub := range c.subs {
+		if sub.queue != q || !broker.TopicMatches(amqpTopic(sub.topic), m.RoutingKey) {
+			continue
+		}
+		if sub.opts.noLocal && own {
+			local = true
+			continue
+		}
+		matched = true
+		if sub.opts.hasID && !slices.Contains(ids, sub.opts.id) {
+			ids = append(ids, sub.opts.id)
+		}
+		if sub.opts.retainAsPublished && m.MQTT != nil && m.MQTT.Retain {
+			retain = true
+		}
+	}
+	c.stateMu.Unlock()
+	slices.Sort(ids)
+	return ids, retain, local && !matched
 }
 
 // ConsumerCancelled implements the optional queue callback.
@@ -1025,7 +1184,11 @@ func (c *conn) cleanup(graceful bool) {
 	outbound := c.outbound
 	c.outbound = make(map[uint16]*outMsg)
 	c.stateMu.Unlock()
-	for _, m := range outbound {
+	// Requeue newest first: each goes back to the head of its queue, so a
+	// resumed session gets them in delivery order.
+	pending := slices.Collect(maps.Values(outbound))
+	slices.SortFunc(pending, func(a, b *outMsg) int { return cmp.Compare(b.entry.ID, a.entry.ID) })
+	for _, m := range pending {
 		if m.consumer != nil && m.consumer.Queue != nil {
 			m.consumer.Queue.Requeue(m.consumer, m.entry.ID)
 		}

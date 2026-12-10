@@ -298,3 +298,9 @@ func (e *Exchange) Policy() string {
 	defer e.mu.RUnlock()
 	return e.policyName
 }
+
+// TopicMatches reports whether a topic exchange binding key matches a
+// routing key, as routing does.
+func TopicMatches(pattern, key string) bool {
+	return topicMatch(pattern, key)
+}

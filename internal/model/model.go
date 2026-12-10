@@ -56,6 +56,11 @@ type MQTT struct {
 	// subscribers get the remaining interval.
 	Expiry    int64
 	Published int64
+	// ClientID and Retain are the publishing client and its retain flag,
+	// for the no-local and retain-as-published subscription options (kept
+	// in memory only).
+	ClientID string
+	Retain   bool
 }
 
 // AMQP10 keeps an AMQP 1.0 message as published, so AMQP 1.0 consumers get

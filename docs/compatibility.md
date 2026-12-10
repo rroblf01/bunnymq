@@ -232,7 +232,15 @@ Implemented:
   `rabbit_mqtt_qos0_queue`) and with `x-expires` otherwise: the MQTT 5 session
   expiry interval, or a day for MQTT 3.1.1, capped at a day as
   `mqtt.max_session_expiry_interval_seconds` does. A reconnecting client
-  resumes its persistent session without subscribing again.
+  resumes its persistent session without subscribing again; deliveries it
+  had not acknowledged come back in order with the DUP flag. At most
+  `mqtt.prefetch` (10) QoS 1 deliveries are unacknowledged per connection.
+- MQTT 5 subscription identifiers and options, kept like RabbitMQ in the
+  binding's `x-mqtt-subscription-opts` argument (MQTT 3.1.1 bindings have
+  none): deliveries carry the identifiers of every matching subscription of
+  their queue, `no-local` skips the client's own messages,
+  `retain-as-published` keeps the retain flag, and retain handling 1 sends
+  retained messages only for a new or changed subscription and 2 never.
 - A new connection with a client identifier already connected takes the
   session over: the old connection is closed (MQTT 5 clients get "session
   taken over", `0x8E`).
@@ -272,6 +280,9 @@ Known limitations:
 - Retained messages are not replicated (there is no clustering).
 - The QoS 0 session queue reports RabbitMQ's type but is a classic queue: it
   does not drop messages for slow clients (`mqtt.mailbox_soft_limit`).
+- Subscription identifiers are taken from the subscriptions at delivery;
+  RabbitMQ records them when the message is routed, which differs only for a
+  message queued before a matching subscription was added.
 
 ## STOMP
 

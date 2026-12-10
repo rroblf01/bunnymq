@@ -201,6 +201,22 @@ func applyRabbitKey(cfg *Config, key, value string, seen map[string]bool) error 
 		return listener(&cfg.MQTTTLSListen, "mqtts")
 	case key == "mqtt.vhost":
 		cfg.MQTTVHost = value
+	case key == "mqtt.prefetch":
+		n, err := strconv.Atoi(value)
+		if err != nil || n < 1 {
+			return fmt.Errorf("invalid mqtt.prefetch %q", value)
+		}
+		cfg.MQTTPrefetch = n
+	case key == "mqtt.max_session_expiry_interval_seconds":
+		if value == "infinity" {
+			cfg.MQTTMaxSessionExpiry = 0xFFFFFFFF
+			break
+		}
+		n, err := strconv.ParseUint(value, 10, 32)
+		if err != nil {
+			return fmt.Errorf("invalid mqtt.max_session_expiry_interval_seconds %q", value)
+		}
+		cfg.MQTTMaxSessionExpiry = uint32(n)
 	case strings.HasPrefix(key, "mqtt."):
 		cfg.warn("unsupported MQTT setting %s ignored", key)
 

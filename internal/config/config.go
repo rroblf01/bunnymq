@@ -52,6 +52,13 @@ type Config struct {
 	// default vhost.
 	MQTTVHost  string `json:"mqtt_vhost"`
 	STOMPVHost string `json:"stomp_vhost"`
+	// MQTTPrefetch is the number of unacknowledged QoS 1 deliveries per
+	// MQTT connection (mqtt.prefetch, 10 as in RabbitMQ), and
+	// MQTTMaxSessionExpiry the cap on session expiry intervals in seconds
+	// (mqtt.max_session_expiry_interval_seconds, a day; 0xFFFFFFFF for
+	// infinity).
+	MQTTPrefetch         int    `json:"mqtt_prefetch"`
+	MQTTMaxSessionExpiry uint32 `json:"mqtt_max_session_expiry_interval_seconds"`
 
 	ClusterName     string `json:"cluster_name"`
 	PasswordHashing string `json:"password_hashing_module"`
@@ -127,30 +134,32 @@ func defaultNodeName() string {
 // Default returns the built-in configuration.
 func Default() *Config {
 	return &Config{
-		AMQPListen:         ":5672",
-		AMQPTLSListen:      ":5671",
-		MQTTListen:         ":1883",
-		MQTTTLSListen:      ":8883",
-		STOMPListen:        ":61613",
-		STOMPTLSListen:     ":61614",
-		MGMTListen:         ":15672",
-		WebSTOMPListen:     ":15674",
-		WebMQTTListen:      ":15675",
-		PrometheusListen:   ":15692",
-		DataDir:            "./data",
-		LogLevel:           "info",
-		DefaultUser:        "guest",
-		DefaultPass:        "guest",
-		DefaultVHost:       "/",
-		DefaultUserTags:    []string{"administrator"},
-		DefaultPermissions: Permissions{Configure: ".*", Write: ".*", Read: ".*"},
-		VHosts:             []string{"/"},
-		NodeName:           defaultNodeName(),
-		Heartbeat:          60,
-		FrameMax:           131072,
-		ChannelMax:         2047,
-		MaxMessageSize:     128 << 20,
-		SyncWrites:         true,
+		AMQPListen:           ":5672",
+		AMQPTLSListen:        ":5671",
+		MQTTListen:           ":1883",
+		MQTTPrefetch:         10,
+		MQTTMaxSessionExpiry: 86400,
+		MQTTTLSListen:        ":8883",
+		STOMPListen:          ":61613",
+		STOMPTLSListen:       ":61614",
+		MGMTListen:           ":15672",
+		WebSTOMPListen:       ":15674",
+		WebMQTTListen:        ":15675",
+		PrometheusListen:     ":15692",
+		DataDir:              "./data",
+		LogLevel:             "info",
+		DefaultUser:          "guest",
+		DefaultPass:          "guest",
+		DefaultVHost:         "/",
+		DefaultUserTags:      []string{"administrator"},
+		DefaultPermissions:   Permissions{Configure: ".*", Write: ".*", Read: ".*"},
+		VHosts:               []string{"/"},
+		NodeName:             defaultNodeName(),
+		Heartbeat:            60,
+		FrameMax:             131072,
+		ChannelMax:           2047,
+		MaxMessageSize:       128 << 20,
+		SyncWrites:           true,
 
 		MemoryHighWatermark: 0.6,
 		DiskFreeLimit:       50_000_000,

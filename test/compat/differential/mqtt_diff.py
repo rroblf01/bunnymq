@@ -312,6 +312,39 @@ def mgmt(host, method, path, body=None):
         return e.code
 
 
+def connack_props(pk):
+    """A CONNACK as [flags, code, its properties sorted by identifier]; the
+    assigned client identifier is reduced to its length. RabbitMQ's property
+    order changes between boots."""
+    if not pk or pk[0] == "closed" or pk[0][0] != 2:
+        return pk
+    body = bytes.fromhex(pk[0][2])
+    out = [body[0], body[1]]
+    if len(body) == 2:
+        return out + pk[1:]
+    n, i, m = 0, 2, 1
+    while True:
+        b = body[i]
+        i += 1
+        n += (b & 127) * m
+        m *= 128
+        if not b & 128:
+            break
+    props, end = [], i + n
+    sizes = {0x11: 4, 0x21: 2, 0x22: 2, 0x24: 1, 0x25: 1, 0x27: 4, 0x28: 1, 0x29: 1, 0x2A: 1, 0x13: 2}
+    while i < end:
+        pid = body[i]
+        i += 1
+        if pid in (0x12, 0x1F, 0x1A, 0x1C):
+            ln = struct.unpack(">H", body[i:i + 2])[0]
+            props.append([pid, ln if pid == 0x12 else body[i + 2:i + 2 + ln].decode()])
+            i += 2 + ln
+        else:
+            props.append([pid, body[i:i + sizes[pid]].hex()])
+            i += sizes[pid]
+    return out + [sorted(props)] + pk[1:] + [x for x in [body[end:].hex()] if x]
+
+
 def scenario_qos2(host):
     """RabbitMQ supports QoS 1 at most: QoS 2 subscriptions are granted 1,
     MQTT 3.1.1 QoS 2 publishes are downgraded and MQTT 5 ones disconnect."""
@@ -333,16 +366,12 @@ def scenario_connack(host):
     """MQTT 5 CONNACK properties: assigned identifier, maximum QoS, session
     expiry (capped at a day), topic aliases and packet size."""
     out = {}
-    _, ack = raw_connect(host, 5, cid="")
-    # The assigned identifier is random: keep its length.
-    body = bytes.fromhex(ack[0][2])
-    n = struct.unpack(">H", body[4:6])[0]
-    out["assigned"] = [ack[0][0], body[:4].hex(), n, body[6 + n:].hex()]
+    out["assigned"] = connack_props(raw_connect(host, 5, cid="")[1])
     for label, props in [("default", b""), ("expiry_3600", b"\x11" + struct.pack(">I", 3600)),
                          ("expiry_max", b"\x11" + struct.pack(">I", 0xFFFFFFFF))]:
         cid = "diff-connack-" + uuid.uuid4().hex[:6]
         s, ack = raw_connect(host, 5, cid=cid, clean=False, props=props)
-        out[label] = ack
+        out[label] = connack_props(ack)
         s.close()
         raw_connect(host, 5, cid=cid)[0].close()
     out["v4"] = raw_connect(host, 4)[1]
@@ -385,7 +414,7 @@ def scenario_takeover(host):
         a, _ = raw_connect(host, v, cid=cid, clean=False)
         raw_sub(a, t, 1, v)
         b, ack = raw_connect(host, v, cid=cid, clean=False)
-        out[f"v{v}_connack"] = ack
+        out[f"v{v}_connack"] = connack_props(ack)
         out[f"v{v}_old"] = raw_read(a, 1.0)
         p, _ = raw_connect(host, v)
         raw_pub(p, t, 1, v)
@@ -416,6 +445,100 @@ def scenario_resource_permissions(host):
             c.close()
             c2.close()
         mgmt(host, "DELETE", f"/users/{user}")
+    return out
+
+
+def scenario_subscription_options(host):
+    """MQTT 5 subscription identifiers and options: their binding arguments,
+    identifiers on deliveries, no-local, retain-as-published and retain
+    handling; MQTT 3.1.1 bindings carry no arguments."""
+    tag = uuid.uuid4().hex[:6]
+    t = f"so{tag}"
+
+    def subscribe(sock, topic, opts, props=b""):
+        sock.sendall(_packet(8, 2, struct.pack(">H", 1) + _varint(len(props)) + props + _str(topic) + bytes([opts])))
+        return raw_read(sock)
+
+    def publish(sock, topic, retain=False, payload=b"x"):
+        sock.sendall(_packet(3, 2 | (1 if retain else 0), _str(topic) + struct.pack(">H", 9) + b"\x00" + payload))
+        raw_read(sock, 0.8)
+
+    def sid(n):
+        return b"\x0b" + _varint(n)
+
+    def norm(pk):
+        return [[k[0], k[1], k[2].replace(t.encode().hex(), "<t>")] if k != "closed" else k for k in pk]
+
+    def bindings():
+        bs = mgmt(host, "GET", "/bindings/%2F")
+        return sorted([b["destination"].replace(tag, "<id>"), b["routing_key"].replace(tag, "<t>"),
+                       json.loads(json.dumps(b["arguments"]).replace(tag, "<t>"))] for b in bs if tag in b["destination"])
+
+    out = {}
+    c, _ = raw_connect(host, 5, cid=f"so-{tag}")
+    out["subacks"] = [subscribe(c, f"{t}/#", 1, sid(5)), subscribe(c, f"{t}/x", 1, sid(7)),
+                      subscribe(c, f"{t}/+", 1), subscribe(c, f"{t}/q0", 0, sid(9)),
+                      subscribe(c, f"{t}/zero", 1, sid(0))]
+    out["bindings"] = bindings()
+    p, _ = raw_connect(host, 5)
+    publish(p, f"{t}/x")
+    out["two_ids"] = norm(raw_read(c))
+    publish(p, f"{t}/q0")
+    out["per_queue"] = sorted(norm(raw_read(c)))
+    subscribe(c, f"{t}/#", 1, sid(6))
+    publish(p, f"{t}/y/z")
+    out["changed_id"] = norm(raw_read(c))
+    c.close()
+    raw_connect(host, 5, cid=f"so-{tag}")[0].close()
+
+    d, _ = raw_connect(host, 5)
+    subscribe(d, f"{t}/nl", 1 | 0x04)
+    publish(d, f"{t}/nl")
+    out["no_local"] = norm(raw_read(d))
+    subscribe(d, f"{t}/rap", 1 | 0x08)
+    publish(p, f"{t}/rap", retain=True)
+    out["retain_as_published"] = norm(raw_read(d))
+    publish(p, f"{t}/rh", retain=True)
+    out["retain_handling_2"] = norm(subscribe(d, f"{t}/rh", 1 | 0x20))
+    out["retain_handling_1_changed"] = norm(subscribe(d, f"{t}/rh", 1 | 0x10))
+    out["retain_handling_1_same"] = norm(subscribe(d, f"{t}/rh", 1 | 0x10))
+    out["retain_handling_0"] = norm(subscribe(d, f"{t}/rh", 1))
+    out["retain_handling_3"] = norm(subscribe(d, f"{t}/rh3", 1 | 0x30))
+    for topic in ("rap", "rh"):
+        publish(p, f"{t}/{topic}", retain=True, payload=b"")
+    d.close()
+    p.close()
+
+    v4, _ = raw_connect(host, 4, cid=f"so4-{tag}")
+    raw_sub(v4, f"{t}/a", 1, 4)
+    raw_sub(v4, f"{t}/b", 0, 4)
+    out["v311_bindings"] = bindings()
+    v4.close()
+    return out
+
+
+def scenario_session_resume_redelivery(host):
+    """Unacknowledged QoS 1 deliveries come back with DUP, in order, when a
+    persistent session resumes; at most mqtt.prefetch (10) are in flight."""
+    cid = "diff-dup-" + uuid.uuid4().hex[:6]
+    t = name("dup")
+    expiry = b"\x11" + struct.pack(">I", 600)
+    a, _ = raw_connect(host, 5, cid=cid, clean=False, props=expiry)
+    raw_sub(a, t, 1)
+    p, _ = raw_connect(host, 5)
+    for i in range(12):
+        p.sendall(_packet(3, 2, _str(t) + struct.pack(">H", i + 1) + b"\x00x"))
+    raw_read(p, 1.0)
+    first = raw_read(a)
+    a.close()
+    time.sleep(0.3)
+    b, ack = raw_connect(host, 5, cid=cid, clean=False, props=expiry)
+    again = [x for x in ack[1:]] + raw_read(b, 1.0)
+    out = {"in_flight": [[k[0], k[1]] for k in first], "connack": connack_props(ack[:1]),
+           "resumed": [[k[0], k[1], bytes.fromhex(k[2])[len(t) + 2:len(t) + 4].hex()] for k in again if k != "closed"]}
+    for s in (b, p):
+        s.close()
+    raw_connect(host, 5, cid=cid)[0].close()
     return out
 
 
