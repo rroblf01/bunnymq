@@ -260,3 +260,89 @@ Each step is a release, with its own differential tests against a RabbitMQ
    that is what you need most).
 4. **Inter-node port 25672** and the **Erlang cookie** as the shared secret,
    so existing compose files and Kubernetes manifests carry over.
+
+## 8. Implementation notes (v2.0)
+
+Done so far, each with its tests:
+
+- `internal/raft`: the deterministic core (`Tick`/`Step`/`Ready`/`Advance`),
+  simulation tests (election and state machine safety under faults,
+  figure 8), the shared WAL `Storage` and the `Group` driver.
+- `internal/cluster`: the cookie-authenticated `Transport` (Raft messages,
+  calls, ordered casts, peer up/down events).
+
+Plan for the rest:
+
+1. **Node formation** (`internal/cluster`): `Node` owns the transport and
+   the metadata group (`meta`). With no Raft state, it asks the configured
+   nodes for a formed cluster and joins it (the leader adds it as a learner,
+   then promotes it); if none is formed, the first node of the sorted list
+   bootstraps it, the others wait. `forget_cluster_node` removes a voter.
+   Cookie from `RABBITMQ_ERLANG_COOKIE` or `<home>/.erlang.cookie`
+   (generated when missing), port from `RABBITMQ_DIST_PORT`, nodes from
+   `cluster_formation.classic_config.nodes.N` or `cluster_formation.dns.hostname`.
+2. **Metadata commands** (`internal/broker`): each mutation splits into a
+   front (read-only paths that need no majority, like passive declares and
+   redeclaring an equivalent queue, and choices like generated names and the
+   queue's home node) and an apply (today's body: validation, mutation,
+   events). `Broker.mutate(cmd)` applies directly on a single node (the
+   v1.x path, unchanged) or proposes the command and waits for its result.
+   Events are emitted only on the command's origin node; `save()` is a
+   no-op when clustered (Raft persists). Argument tables travel in the
+   store's typed binary encoding, in commands and in the metadata snapshot,
+   so equivalence checks give the same answer on every node. Users,
+   permissions, limits and parameters go through the same log.
+3. **Remote queues**: a `Queue` whose home is another node is a stub whose
+   methods forward: publishes as ordered casts with a confirm cast back,
+   consumers as proxy consumers on the home node with credit-based flow
+   control (deliveries cast back, acks/rejects cast forward), `basic.get`,
+   purge, depth and info as calls. A node going down cancels the proxy
+   consumers of its queues (RabbitMQ sends `basic.cancel`) and requeues the
+   unacknowledged messages of its consumers on the queues' homes.
+4. **Management and CLI**: list endpoints merge every running node's
+   connections, channels, consumers and queue statistics; `/api/nodes`,
+   `cluster_status`, `join_cluster`, `forget_cluster_node` and `reset`.
+5. **Tests**: a 3-node compose file for BunnyMQ next to the RabbitMQ one,
+   and a differential suite run against both, including stopped nodes and a
+   lost majority.
+
+## Appendix: RabbitMQ 4.3.8 cluster behaviour observed
+
+Probed on a 3-node cluster (`classic_config` peer discovery, one shared
+cookie). These are the behaviours v2.0 reproduces.
+
+- `/api/nodes` lists every node; a node that is down has only `name`,
+  `running` (false), `type` (`disc`), `being_drained` and `cluster_links`.
+  Running nodes carry `cluster_links`: one entry per other node with
+  `name`, `peer_addr`, `peer_port`, `sock_addr`, `sock_port`, `recv_bytes`,
+  `send_bytes` and `stats` (byte rates).
+- `/api/overview` `listeners` lists every node's listeners, including
+  `clustering` on 25672. `cluster_name` defaults to the name of the node
+  answering (it is not shared until set).
+- Classic queues are placed on the declaring connection's node
+  (`client-local`); `x-queue-leader-locator: balanced` may place them
+  elsewhere. Queue objects carry `node`; quorum queues carry `leader`,
+  `members` and `online`.
+- Connections and channels of every node are listed by any node, each with
+  its `node`.
+- With the queue's node down: the queue is listed with `state: down`
+  (`GET /api/queues/vhost/name` says `stopped`); passive or active declare,
+  consume and `basic.get` answer `404 NOT_FOUND - queue 'q' in vhost '/'
+  process is stopped by supervisor`; a publish with confirms is nacked;
+  `queue.delete` closes the connection with `541 INTERNAL_ERROR`; binding to
+  it still works. Exclusive queues of the lost node are gone
+  (`NOT_FOUND - no queue 'ex2' in vhost '/'`). A quorum queue with a
+  majority elects a new leader and keeps accepting publishes.
+- With a minority (one node of three): metadata changes wait 30 s and then
+  close the connection with `541 INTERNAL_ERROR`:
+  - `failed to declare exchange 'x' in vhost '/' because the operation timed out`
+  - `Could not declare queue 'q' in vhost '/' on node 'rabbit@n' because the metadata store operation timed out` (exclusive queues too)
+  - `Could not add binding due to timeout`
+  Redeclaring an existing queue with the same arguments, passive declares
+  and publishes to local classic queues keep working; publishes to a quorum
+  queue without a majority are nacked (after about 60 s). HTTP API writes
+  hang past 30 s.
+- `rabbitmqctl cluster_status --formatter json` has `alarms`,
+  `cluster_name`, `cluster_tags`, `cpu_cores`, `disk_nodes`,
+  `feature_flags`, `listeners`, `maintenance_status`, `partitions`,
+  `running_nodes` and `versions`.
