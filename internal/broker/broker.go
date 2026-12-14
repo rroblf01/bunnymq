@@ -2,6 +2,7 @@ package broker
 
 import (
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -76,6 +77,10 @@ type ConnectionInfo struct {
 	State    string         `json:"state"`
 	Since    time.Time      `json:"since"`
 	Details  map[string]any `json:"details,omitempty"`
+	// Direct marks a connection the broker opened to itself (a shovel's or
+	// a federation link's "amqp://" end), named by its PID as in RabbitMQ.
+	Direct bool   `json:"direct,omitempty"`
+	PID    string `json:"pid,omitempty"`
 
 	// Local is the server side of the socket, used for RabbitMQ-style
 	// connection names ("client:port -> server:port").
@@ -145,6 +150,9 @@ func StatsOf(nc net.Conn) func() IOStats {
 
 // Name returns the RabbitMQ-style connection name.
 func (c ConnectionInfo) Name() string {
+	if c.Direct {
+		return c.PID
+	}
 	if c.Local == "" {
 		return c.Remote
 	}
@@ -182,8 +190,9 @@ type SubscriptionInfo struct {
 
 // Broker is the protocol-neutral core.
 type Broker struct {
-	cfg  Config
-	auth *auth.Store
+	cfg    Config
+	params paramRegistry
+	auth   *auth.Store
 	// store is exported through Save so protocol adapters can persist metadata.
 	store *store.Store
 
@@ -401,6 +410,7 @@ func (b *Broker) DeleteVHostAs(actor, name string) error {
 		b.tracedGone[name] = true
 	}
 	b.mu.Unlock()
+	v.clearParameters(actor)
 	for _, q := range v.Queues() {
 		_ = v.deleteQueue(actor, q.Name, false, false)
 	}
@@ -669,6 +679,7 @@ type VHostSnapshot struct {
 	OperatorPolicies []Policy           `json:"operator_policies,omitempty"`
 	Limits           map[string]int64   `json:"limits,omitempty"`
 	Tracing          bool               `json:"tracing,omitempty"`
+	Parameters       []Parameter        `json:"parameters,omitempty"`
 	Exchanges        []ExchangeSnapshot `json:"exchanges"`
 	Queues           []QueueSnapshot    `json:"queues"`
 }
@@ -706,7 +717,8 @@ func (b *Broker) snapshot() Snapshot {
 	b.mu.RUnlock()
 	for _, v := range b.VHosts() {
 		vs := VHostSnapshot{Name: v.Name, Metadata: v.Metadata(), Policies: v.Policies(),
-			OperatorPolicies: v.OperatorPolicies(), Limits: v.Limits(), Tracing: v.Tracing()}
+			OperatorPolicies: v.OperatorPolicies(), Limits: v.Limits(), Tracing: v.Tracing(),
+			Parameters: v.Parameters("")}
 		for _, q := range v.Queues() {
 			// Like RabbitMQ, only durable, non-exclusive queues survive a
 			// restart.
@@ -755,6 +767,15 @@ func (b *Broker) restore(snap Snapshot) error {
 		v.meta = vs.Metadata
 		v.limits = vs.Limits
 		v.tracing.Store(vs.Tracing)
+		for _, p := range vs.Parameters {
+			if v.params == nil {
+				v.params = map[string]map[string]json.RawMessage{}
+			}
+			if v.params[p.Component] == nil {
+				v.params[p.Component] = map[string]json.RawMessage{}
+			}
+			v.params[p.Component][p.Name] = p.Value
+		}
 		for _, p := range vs.Policies {
 			p := p
 			p.Definition = model.TableFromJSON(p.Definition)

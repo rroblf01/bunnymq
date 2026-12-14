@@ -18,6 +18,9 @@ func (c *amqpConn) newPid() string { return c.srv.Broker.NewPid() }
 func (c *amqpConn) connPid() string { return c.pid }
 
 func (c *amqpConn) connName() string {
+	if c.direct {
+		return c.pid
+	}
 	return c.nc.RemoteAddr().String() + " -> " + c.nc.LocalAddr().String()
 }
 

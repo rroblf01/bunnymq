@@ -1,6 +1,7 @@
 package broker
 
 import (
+	"encoding/json"
 	"maps"
 	"slices"
 	"strings"
@@ -32,6 +33,8 @@ type VHost struct {
 	// being created, so concurrent declarations cannot pass max-queues.
 	limits   map[string]int64
 	creating int
+	// params holds the runtime parameters by component and name.
+	params map[string]map[string]json.RawMessage
 
 	// replies maps direct reply-to address ids to their consumers.
 	replies sync.Map

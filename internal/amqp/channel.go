@@ -144,6 +144,9 @@ func (ch *channel) allowed(kind, name, action string) bool {
 	if kind == "exchange" && name == "" {
 		name = "amq.default"
 	}
+	if ch.conn.direct {
+		return true
+	}
 	key := kind + "\x00" + name + "\x00" + action
 	if ch.cached(key) {
 		return true
@@ -178,6 +181,9 @@ func (ch *channel) allowedAny(kind, name string) bool {
 	if kind == "exchange" && name == "" {
 		name = "amq.default"
 	}
+	if ch.conn.direct {
+		return true
+	}
 	actions := []string{"read", "write", "configure"}
 	for _, action := range actions {
 		if ch.cached(kind + "\x00" + name + "\x00" + action) {
@@ -206,7 +212,7 @@ func (ch *channel) allowedAny(kind, name string) bool {
 func (ch *channel) topicAllowed(exchange, key, action string) bool {
 	c := ch.conn
 	a := c.srv.Broker.Auth()
-	if !a.HasTopicPermissions(c.user, c.vhostName) {
+	if c.direct || !a.HasTopicPermissions(c.user, c.vhostName) {
 		return true
 	}
 	if ex, ok := c.vhost.Exchange(exchange); !ok || ex.Type != "topic" {
@@ -342,7 +348,7 @@ func (ch *channel) CanDeliver(c *broker.Consumer) bool {
 // traceSource identifies the channel in firehose trace messages.
 func (ch *channel) traceSource() broker.TraceSource {
 	return broker.TraceSource{
-		Connection: ch.conn.nc.RemoteAddr().String() + " -> " + ch.conn.nc.LocalAddr().String(),
+		Connection: ch.conn.connName(),
 		User:       ch.conn.user, Channel: int(ch.id),
 	}
 }
@@ -1292,7 +1298,7 @@ func (ch *channel) routePublish(p *pendingPublish, durable *sync.WaitGroup) bool
 		p.props.ReplyTo = addr
 	}
 	if err := broker.CheckPublishProperties(p.props.UserID, ch.conn.user,
-		p.props.UserID != "" && ch.conn.srv.Broker.Auth().HasTag(ch.conn.user, "impersonator"),
+		p.props.UserID != "" && (ch.conn.direct || ch.conn.srv.Broker.Auth().HasTag(ch.conn.user, "impersonator")),
 		p.props.Expiration, p.hasExpiry || p.props.Expiration != ""); err != nil {
 		ch.fail(err.Code, err.Text)
 		return false

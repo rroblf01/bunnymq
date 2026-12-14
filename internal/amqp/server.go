@@ -57,7 +57,17 @@ type Server struct {
 
 // Serve performs the AMQP 0-9-1 handshake and serves the connection until it
 // closes. The protocol header is read from br.
-func (s *Server) Serve(nc net.Conn, br *bufio.Reader) {
+func (s *Server) Serve(nc net.Conn, br *bufio.Reader) { s.serve(nc, br, "") }
+
+// ServeDirect serves a direct connection: one the broker opened to itself,
+// over an in-memory pipe, for a shovel or federation link. Like RabbitMQ's
+// direct connections it is trusted: it logs in as user without a password
+// and is not subject to permissions. user is shown as "none" by RabbitMQ.
+func (s *Server) ServeDirect(nc net.Conn, user string) {
+	s.serve(nc, bufio.NewReader(nc), user)
+}
+
+func (s *Server) serve(nc net.Conn, br *bufio.Reader, direct string) {
 	cfg := s.Config
 	cfg.defaults()
 	s.Config = cfg
@@ -71,6 +81,8 @@ func (s *Server) Serve(nc net.Conn, br *bufio.Reader) {
 		heartbeat:  cfg.Heartbeat,
 		channels:   make(map[uint16]*channel),
 		done:       make(chan struct{}),
+		direct:     direct != "",
+		directUser: direct,
 	}
 	_ = nc.SetDeadline(time.Now().Add(10 * time.Second))
 
@@ -143,6 +155,10 @@ type amqpConn struct {
 	clientPropKeys []string
 	mechanism      string
 	pid            string
+
+	// direct marks a trusted connection from the broker itself.
+	direct     bool
+	directUser string
 
 	// expiry closes the connection when the user's credentials (an OAuth 2
 	// token) expire.
@@ -284,14 +300,22 @@ func (c *amqpConn) handshake() error {
 	}
 	c.mechanism = mechanism
 	c.pid = c.newPid()
-	name, ok := c.srv.Broker.Auth().Login(auth.LoginRequest{Username: username, Password: password, Remote: c.nc.RemoteAddr()})
+	var name string
+	ok := true
+	if c.direct {
+		name = c.directUser
+	} else {
+		name, ok = c.srv.Broker.Auth().Login(auth.LoginRequest{Username: username, Password: password, Remote: c.nc.RemoteAddr()})
+	}
 	if !ok {
 		c.emitAuthentication(false, username)
 		return &authError{text: "ACCESS_REFUSED - Login was refused using authentication mechanism " + mechanism + ". For details see the broker logfile."}
 	}
 	c.user = name
 	username = name
-	c.emitAuthentication(true, username)
+	if !c.direct {
+		c.emitAuthentication(true, username)
+	}
 
 	if err := c.sendTune(); err != nil {
 		return err
@@ -354,14 +378,16 @@ func (c *amqpConn) handshake() error {
 	if r.Err() != nil {
 		return r.Err()
 	}
-	if lerr := c.srv.Broker.CheckUserConnections(c.user); lerr != nil {
+	if lerr := c.srv.Broker.CheckUserConnections(c.user); lerr != nil && !c.direct {
 		return &authError{code: ReplyNotAllowed, text: "NOT_ALLOWED - " + lerr.Error()}
 	}
 	v, ok := c.srv.Broker.VHost(c.vhostName)
 	if !ok {
 		return &authError{code: ReplyNotAllowed, text: "NOT_ALLOWED - vhost " + c.vhostName + " not found"}
 	}
-	if ok, berr := c.srv.Broker.Auth().CheckVHostFrom(c.user, c.vhostName, c.nc.RemoteAddr(), nil); !ok {
+	if c.direct {
+		// Trusted.
+	} else if ok, berr := c.srv.Broker.Auth().CheckVHostFrom(c.user, c.vhostName, c.nc.RemoteAddr(), nil); !ok {
 		return &authError{code: ReplyNotAllowed, text: "NOT_ALLOWED - " + c.vhostRefusal(berr)}
 	}
 	c.vhost = v
@@ -372,7 +398,9 @@ func (c *amqpConn) handshake() error {
 	_, isTLS := c.nc.(*tls.Conn)
 	id, lerr := c.srv.Broker.AdmitConnection(broker.ConnectionInfo{
 		Stats:            broker.StatsOf(c.nc),
-		Protocol:         "AMQP 0-9-1",
+		Protocol:         c.protocolName(),
+		Direct:           c.direct,
+		PID:              c.pid,
 		Remote:           c.nc.RemoteAddr().String(),
 		Local:            c.nc.LocalAddr().String(),
 		User:             c.user,
@@ -820,4 +848,11 @@ func (c *amqpConn) close() {
 		c.emitConnectionClosed()
 		_ = c.nc.Close()
 	})
+}
+
+func (c *amqpConn) protocolName() string {
+	if c.direct {
+		return "Direct 0-9-1"
+	}
+	return "AMQP 0-9-1"
 }

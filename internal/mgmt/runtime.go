@@ -141,7 +141,7 @@ func (s *Server) connectionJSON(c broker.ConnectionInfo) map[string]any {
 	out := map[string]any{
 		"name": c.Name(), "node": s.node(), "user": c.User, "user_who_performed_action": c.User,
 		"vhost": c.VHost, "protocol": c.Protocol, "channels": c.Channels, "state": c.State,
-		"connected_at": c.Since.UnixMilli(), "type": "network", "auth_mechanism": "PLAIN",
+		"connected_at": c.Since.UnixMilli(), "type": connectionType(c), "auth_mechanism": "PLAIN",
 		"peer_host": peerHost, "peer_port": peerPort, "host": host, "port": port,
 		"ssl": c.TLS, "timeout": c.Heartbeat, "frame_max": c.FrameMax, "channel_max": c.ChannelMax,
 		"client_properties": nonNilTable(c.ClientProperties),
@@ -755,4 +755,11 @@ func (s *Server) handleGlobalParameterPut(w http.ResponseWriter, r *http.Request
 
 func (s *Server) handleExtensions(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, []any{})
+}
+
+func connectionType(c broker.ConnectionInfo) string {
+	if c.Direct {
+		return "direct"
+	}
+	return "network"
 }
