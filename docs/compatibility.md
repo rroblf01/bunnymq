@@ -12,7 +12,7 @@ ecosystem.
 | AMQP 0-9-1 wire protocol | Implemented |
 | AMQP 1.0 (RabbitMQ 4 native: v2 addresses, `/management` node, outcomes, flow control) | Implemented |
 | AMQP 1.0 SASL PLAIN, AMQPLAIN, ANONYMOUS | Implemented |
-| MQTT 3.1.1 | Implemented |
+| MQTT 3.1 (`MQIsdp`) and 3.1.1 | Implemented |
 | MQTT 5.0 (properties, reason codes, sessions, retained, shared subscriptions) | Implemented |
 | STOMP 1.0/1.1/1.2 | Implemented |
 | RabbitMQ stream protocol (port 5552, super streams, single active consumer) | Implemented |
@@ -264,7 +264,12 @@ Known limitations:
 
 Implemented:
 
-- MQTT 3.1.1 and MQTT 5.0 CONNECT/CONNACK.
+- MQTT 3.1 (`MQIsdp`, level 3), 3.1.1 and 5.0 CONNECT/CONNACK. As in
+  RabbitMQ, any other protocol name or level closes the connection without a
+  CONNACK, and an empty client identifier without a clean session is refused
+  with "identifier rejected" before MQTT 5. Connections are listed as
+  `MQTT 3-1`, `MQTT 3-1-1` and `MQTT 5-0`, with the client identifier in
+  their client properties.
 - QoS 0 and 1, like RabbitMQ: QoS 2 subscriptions are granted QoS 1, MQTT
   3.1.1 QoS 2 publishes and wills are downgraded to QoS 1, and MQTT 5 ones
   are refused with "QoS not supported" (`0x9B`, a DISCONNECT or CONNACK).
@@ -324,7 +329,6 @@ with "no matching subscribers" (`0x10`).
 
 Known limitations:
 
-- MQTT 3.1 (`MQIsdp`) is not accepted.
 - The vhost is chosen as RabbitMQ does: a `vhost:user` username (split at the
   last colon, unless `mqtt.ignore_colons_in_username` is set), then
   `mqtt.vhost`. The `mqtt_port_to_vhost_mapping` and `mqtt_default_vhosts`
@@ -591,7 +595,7 @@ language uses.
 - Federation and shovel.
 - Arbitrary RabbitMQ plugins (the delayed message, consistent hash and event
   exchanges are built in).
-- AMQP 0-10 and MQTT 3.1.
+- AMQP 0-10.
 - Erlang distribution: `rabbitmqctl` reaches only the local node, through a
   unix socket, and cluster commands report a standalone node.
 

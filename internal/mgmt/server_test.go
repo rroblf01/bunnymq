@@ -179,7 +179,7 @@ func TestProtocolViews(t *testing.T) {
 		t.Fatal(err)
 	}
 	connID := b.RegisterConnection(broker.ConnectionInfo{
-		Protocol: "MQTT 5.0", User: "guest", VHost: "/", State: "running",
+		Protocol: "MQTT 5-0", User: "guest", VHost: "/", State: "running",
 		Details: map[string]any{"client_id": "client", "clean_session": true, "keep_alive": 60},
 	})
 	b.RegisterSubscription(broker.SubscriptionInfo{

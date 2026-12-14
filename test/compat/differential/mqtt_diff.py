@@ -276,14 +276,15 @@ def raw_read(sock, wait=1.5):
     return out + tail
 
 
-def raw_connect(host, v=5, cid=None, clean=True, user="guest", pw="guest", props=b"", will_qos=None, wait=1.5):
+def raw_connect(host, v=5, cid=None, clean=True, user="guest", pw="guest", props=b"", will_qos=None, wait=1.5,
+                name="MQTT"):
     sock = socket.create_connection((host, 1883))
     flags = 0xC0 | (0x02 if clean else 0)
     will = b""
     if will_qos is not None:
         flags |= 0x04 | (will_qos << 3)
         will = (b"\x00" if v == 5 else b"") + _str("will/t") + _str(b"bye")
-    head = _str("MQTT") + bytes([v, flags]) + struct.pack(">H", 60) + ((_varint(len(props)) + props) if v == 5 else b"")
+    head = _str(name) + bytes([v, flags]) + struct.pack(">H", 60) + ((_varint(len(props)) + props) if v == 5 else b"")
     sock.sendall(_packet(1, 0, head + _str(cid if cid is not None else "c" + uuid.uuid4().hex[:8]) + will + _str(user) + _str(pw)))
     return sock, raw_read(sock, wait)
 
@@ -563,6 +564,28 @@ def scenario_vhost_in_username(host):
     out["queues"] = sorted(q["name"] for q in qs) if isinstance(qs, list) else qs
     mgmt(host, "DELETE", "/vhosts/mqtt-vh")
     mgmt(host, "DELETE", "/vhosts/mqtt-noperm")
+    return out
+
+
+def scenario_protocol_versions(host):
+    """MQTT 3.1 (MQIsdp, level 3) next to 3.1.1, protocol names that do not
+    match the level, and empty client identifiers without a clean session."""
+    out = {}
+    cid = "diff-v31-" + uuid.uuid4().hex[:6]
+    s, out["v31"] = raw_connect(host, 3, cid=cid, name="MQIsdp")
+    out["v31_sub"] = raw_sub(s, "v31/t", 1, v=3)
+    out["v31_pub"] = raw_pub(s, "v31/t", 1, v=3)
+    time.sleep(1)
+    conns = [c for c in mgmt(host, "GET", "/connections") if c.get("client_properties", {}).get("client_id") == cid]
+    out["v31_mgmt"] = [(c.get("protocol"), sorted(c.get("client_properties", {}))) for c in conns]
+    s.close()
+    out["mqtt_level3"] = raw_connect(host, 3, name="MQTT")[1]
+    out["mqisdp_level4"] = raw_connect(host, 4, name="MQIsdp")[1]
+    out["level6"] = raw_connect(host, 6)[1]
+    out["empty_v3_persistent"] = raw_connect(host, 3, cid="", clean=False, name="MQIsdp")[1]
+    out["empty_v4_persistent"] = raw_connect(host, 4, cid="", clean=False)[1]
+    out["empty_v31_clean"] = raw_connect(host, 3, cid="", name="MQIsdp")[1]
+    out["empty_v5_persistent"] = connack_props(raw_connect(host, 5, cid="", clean=False)[1])
     return out
 
 

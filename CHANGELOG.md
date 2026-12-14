@@ -10,6 +10,7 @@
   and `mqtt.ignore_colons_in_username` turns it off.
 - STOMP clients choose the vhost with the CONNECT `host` header, as in
   RabbitMQ.
+- MQTT 3.1 (`MQIsdp`) clients are accepted, as in RabbitMQ.
 - The event exchange publishes authentication, connection, channel and
   consumer events for MQTT, STOMP, AMQP 1.0 and stream protocol clients, and
   events for operator policies, user limits and topic permissions, with
@@ -29,6 +30,13 @@
   has one.
 - Deleting a queue publishes `binding.deleted` for each of its bindings, and
   `queue.created` carries the fields RabbitMQ gives each queue type.
+- The management API lists MQTT, STOMP and AMQP 1.0 connections with
+  RabbitMQ's protocol labels (`MQTT 3-1-1`, `MQTT 5-0`, `STOMP 1.2`,
+  `AMQP 1-0`), and MQTT connections with their client identifier as client
+  properties.
+- An unknown MQTT protocol name or level closes the connection without a
+  CONNACK, and an empty client identifier without a clean session is
+  refused before MQTT 5, as in RabbitMQ.
 - Queues, exchanges and bindings declared by MQTT, STOMP and stream protocol
   clients name the client's user in their events, not `rmq-internal`.
 

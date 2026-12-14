@@ -1,4 +1,4 @@
-// Package mqtt implements an MQTT 3.1.1/5.0 server backed by the BunnyMQ core.
+// Package mqtt implements an MQTT 3.1/3.1.1/5.0 server backed by the BunnyMQ core.
 package mqtt
 
 import (
@@ -225,8 +225,9 @@ func (c *conn) connect() bool {
 	level := r.u8()
 	flags := r.u8()
 	keepAlive := r.u16()
-	if r.err != nil || proto != "MQTT" || (level != 4 && level != 5) {
-		c.sendConnack(1, 1)
+	// RabbitMQ accepts MQTT 3.1 (MQIsdp), 3.1.1 and 5 and closes the
+	// connection without a CONNACK on any other name and level.
+	if r.err != nil || !protocolApproved(proto, level) {
 		return false
 	}
 	c.level = level
@@ -241,6 +242,10 @@ func (c *conn) connect() bool {
 	props := parseProperties(r, level)
 	c.sessionExpiry = propU32(props, propSessionExpiry)
 	c.clientID = r.utf8()
+	if c.clientID == "" && !c.clean && level < 5 {
+		c.sendConnack(0, 2) // identifier rejected
+		return false
+	}
 	if c.clientID == "" {
 		c.clientID = randomID()
 		c.assignedID = true
@@ -321,7 +326,8 @@ func (c *conn) connect() bool {
 	id, lerr := c.srv.Broker.AdmitConnection(broker.ConnectionInfo{
 		Stats:    broker.StatsOf(c.nc),
 		Protocol: "MQTT " + versionString(level), Remote: c.nc.RemoteAddr().String(),
-		User: username, VHost: vhost, State: "running", Blocked: c.throttle.Blocked,
+		ClientProperties: model.Table{"client_id": c.clientID},
+		User:             username, VHost: vhost, State: "running", Blocked: c.throttle.Blocked,
 		Local: c.nc.LocalAddr().String(), Close: func(string) { c.throttle.Kill(); _ = c.nc.Close() },
 		Details: map[string]any{
 			"client_id": c.clientID, "clean_session": c.clean,
@@ -404,11 +410,25 @@ func boolByte(b bool) byte {
 	return 0
 }
 
-func versionString(level byte) string {
-	if level == 5 {
-		return "5.0"
+func protocolApproved(name string, level byte) bool {
+	switch level {
+	case 3:
+		return name == "MQIsdp"
+	case 4, 5:
+		return name == "MQTT"
 	}
-	return "3.1.1"
+	return false
+}
+
+// versionString is the version in the management API's protocol label.
+func versionString(level byte) string {
+	switch level {
+	case 5:
+		return "5-0"
+	case 3:
+		return "3-1"
+	}
+	return "3-1-1"
 }
 
 func randomID() string {

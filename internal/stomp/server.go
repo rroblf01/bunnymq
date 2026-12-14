@@ -188,7 +188,7 @@ func (c *conn) connect(f *frame) bool {
 	}
 	id, lerr := c.srv.Broker.AdmitConnection(broker.ConnectionInfo{
 		Stats:    broker.StatsOf(c.nc),
-		Protocol: "STOMP", Remote: c.nc.RemoteAddr().String(),
+		Protocol: "STOMP " + negotiateVersion(f.headers["accept-version"]), Remote: c.nc.RemoteAddr().String(),
 		User: login, VHost: vhost, State: "running",
 		Local: c.nc.LocalAddr().String(), Close: c.forceClose, Blocked: c.throttle.Blocked,
 		Details: map[string]any{"session_id": c.id, "accept_version": f.headers["accept-version"]},
