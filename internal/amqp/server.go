@@ -57,17 +57,23 @@ type Server struct {
 
 // Serve performs the AMQP 0-9-1 handshake and serves the connection until it
 // closes. The protocol header is read from br.
-func (s *Server) Serve(nc net.Conn, br *bufio.Reader) { s.serve(nc, br, "") }
+func (s *Server) Serve(nc net.Conn, br *bufio.Reader) { s.serve(nc, br, "", nil) }
 
 // ServeDirect serves a direct connection: one the broker opened to itself,
 // over an in-memory pipe, for a shovel or federation link. Like RabbitMQ's
 // direct connections it is trusted: it logs in as user without a password
 // and is not subject to permissions. user is shown as "none" by RabbitMQ.
 func (s *Server) ServeDirect(nc net.Conn, user string) {
-	s.serve(nc, bufio.NewReader(nc), user)
+	s.serve(nc, bufio.NewReader(nc), user, nil)
 }
 
-func (s *Server) serve(nc net.Conn, br *bufio.Reader, direct string) {
+// ServeDirectNamed is ServeDirect that also tells named the connection's
+// name (its pid) once the client has logged in.
+func (s *Server) ServeDirectNamed(nc net.Conn, user string, named func(string)) {
+	s.serve(nc, bufio.NewReader(nc), user, named)
+}
+
+func (s *Server) serve(nc net.Conn, br *bufio.Reader, direct string, named func(string)) {
 	cfg := s.Config
 	cfg.defaults()
 	s.Config = cfg
@@ -83,6 +89,7 @@ func (s *Server) serve(nc net.Conn, br *bufio.Reader, direct string) {
 		done:       make(chan struct{}),
 		direct:     direct != "",
 		directUser: direct,
+		named:      named,
 	}
 	_ = nc.SetDeadline(time.Now().Add(10 * time.Second))
 
@@ -159,6 +166,8 @@ type amqpConn struct {
 	// direct marks a trusted connection from the broker itself.
 	direct     bool
 	directUser string
+	// named is told the connection's name once it is known.
+	named func(string)
 
 	// expiry closes the connection when the user's credentials (an OAuth 2
 	// token) expire.
@@ -300,6 +309,9 @@ func (c *amqpConn) handshake() error {
 	}
 	c.mechanism = mechanism
 	c.pid = c.newPid()
+	if c.named != nil {
+		c.named(c.pid)
+	}
 	var name string
 	ok := true
 	if c.direct {

@@ -162,6 +162,10 @@ func (v *VHost) declareExchange(actor, name, typ string, passive, durable, autoD
 		if !v.broker.cfg.ConsistentHashExchange {
 			return nil, errf(CodeCommandInvalid, "unknown exchange type %q", typ)
 		}
+	case FederationUpstreamType:
+		if !v.broker.cfg.Federation {
+			return nil, errf(CodeCommandInvalid, "unknown exchange type %q", typ)
+		}
 	default:
 		return nil, errf(CodeCommandInvalid, "unknown exchange type %q", typ)
 	}
@@ -198,6 +202,11 @@ func (v *VHost) declareExchange(actor, name, typ string, passive, durable, autoD
 	}
 	if typ == ConsistentHashType {
 		if err := validateHashArgs(args); err != nil {
+			return nil, err
+		}
+	}
+	if typ == FederationUpstreamType {
+		if err := validateFederationUpstreamArgs(args); err != nil {
 			return nil, err
 		}
 	}

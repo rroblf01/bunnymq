@@ -19,6 +19,7 @@ import (
 	"github.com/rroblf01/bunnymq/internal/auth"
 	"github.com/rroblf01/bunnymq/internal/broker"
 	"github.com/rroblf01/bunnymq/internal/config"
+	"github.com/rroblf01/bunnymq/internal/federation"
 	"github.com/rroblf01/bunnymq/internal/model"
 	"github.com/rroblf01/bunnymq/internal/shovel"
 )
@@ -35,6 +36,9 @@ type Server struct {
 
 	// Shovels runs the dynamic shovels, when rabbitmq_shovel is enabled.
 	Shovels *shovel.Manager
+	// Federation runs the federation links, when rabbitmq_federation is
+	// enabled.
+	Federation *federation.Manager
 
 	rates   rates
 	history history
@@ -167,6 +171,7 @@ func (s *Server) routes(rt *router) {
 	rt.handle(put, "operator-policies/{vhost}/{name}", admin, s.handleOperatorPolicyPut)
 	rt.handle(del, "operator-policies/{vhost}/{name}", admin, s.handleOperatorPolicyDelete)
 	s.parameterRoutes(rt)
+	s.federationRoutes(rt)
 	rt.handle(get, "global-parameters", admin, s.handleGlobalParameters)
 	rt.handle(get, "global-parameters/{name}", admin, s.handleGlobalParameterGet)
 	rt.handle(put, "global-parameters/{name}", admin, s.handleGlobalParameterPut)
@@ -926,6 +931,12 @@ func (s *Server) putPolicy(w http.ResponseWriter, r *http.Request, operator bool
 	if reason := validatePolicy(req.Pattern, req.ApplyTo, req.Definition, operator); reason != "" {
 		badRequest(w, "Validation failed\n\n"+reason+"\n")
 		return
+	}
+	if !operator && s.Federation != nil {
+		if reason := federation.ValidatePolicy(req.Definition); reason != "" {
+			badRequest(w, "Validation failed\n\n"+reason+"\n")
+			return
+		}
 	}
 	name := r.PathValue("name")
 	existed := false

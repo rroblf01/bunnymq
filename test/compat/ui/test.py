@@ -1,6 +1,6 @@
 """Drives the management UI in headless Chromium: login, every page, and the
 forms that declare, bind, publish, get, purge and delete, plus user, vhost,
-policy and limit administration, tracing and shovels. Fails on any JavaScript error or unexpected
+policy and limit administration, tracing, shovels and federation. Fails on any JavaScript error or unexpected
 HTTP error. Set SHOTS to a directory to keep full-page screenshots."""
 import os, sys, time
 from playwright.sync_api import sync_playwright
@@ -131,6 +131,24 @@ with sync_playwright() as p:
     page.click("button[data-action=remove]"); page.click("dialog button[value=ok]"); page.wait_for_selector("text=No dynamic shovels")
     for q in ("ui.shovel.src", "ui.shovel.dst"):
         page.evaluate(f"fetch('/api/queues/%2F/{q}', {{method: 'DELETE', headers: {{Authorization: 'Basic ' + btoa('guest:guest')}}}})")
+    # Federation (rabbitmq_federation_management): add an upstream, federate
+    # an exchange with a policy, watch the link run, restart it, clean up.
+    go("admin/federation-upstreams", "23g-federation-upstreams")
+    page.fill(f"{sf} input[name=name]", "ui-upstream")
+    page.fill(f"{sf} input[name=exchange]", "ui.fed.up")
+    page.click(f"{sf} button:has-text('Add upstream')"); page.wait_for_selector("text=ui-upstream"); shot("23h-upstream-added")
+    auth = "headers: {Authorization: 'Basic ' + btoa('guest:guest'), 'Content-Type': 'application/json'}"
+    page.evaluate(f"""fetch('/api/exchanges/%2F/ui.fed.x', {{method: 'PUT', {auth}, body: JSON.stringify({{type: 'fanout'}})}})
+        .then(() => fetch('/api/policies/%2F/ui-fed', {{method: 'PUT', {auth}, body: JSON.stringify({{pattern: '^ui\\.fed\\.x$',
+        'apply-to': 'exchanges', definition: {{'federation-upstream': 'ui-upstream'}}}})}}))""")
+    go("admin/federation", "23i-federation-status")
+    page.wait_for_selector("text=running")
+    page.click("button[data-action=restart]"); page.wait_for_selector("text=Link restarted")
+    page.evaluate(f"fetch('/api/policies/%2F/ui-fed', {{method: 'DELETE', {auth}}})")
+    go("admin/federation-upstreams", "x")
+    page.click("button[data-action=remove]"); page.click("dialog button[value=ok]"); page.wait_for_selector("text=No upstreams")
+    for x in ("ui.fed.x", "ui.fed.up"):
+        page.evaluate(f"fetch('/api/exchanges/%2F/{x}', {{method: 'DELETE', {auth}}})")
     # live refresh works without losing a form value
     page.select_option("#interval", "5000")
     go("queues", "24-queues-again")

@@ -53,9 +53,13 @@ func TestSlowSubscriberDoesNotBlockQueue(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	deadline := time.Now().Add(5 * time.Second)
-	for received.Load() < n-1000 && time.Now().Before(deadline) {
+	// Fail when deliveries stall, not when they are slow (as under -race).
+	last, stalled := received.Load(), time.Now().Add(3*time.Second)
+	for received.Load() < n-1000 && time.Now().Before(stalled) {
 		time.Sleep(10 * time.Millisecond)
+		if got := received.Load(); got != last {
+			last, stalled = got, time.Now().Add(3*time.Second)
+		}
 	}
 	if got := received.Load(); got < n-1000 {
 		t.Fatalf("the fast subscriber got %d of %d messages: the slow one blocks the queue", got, n)

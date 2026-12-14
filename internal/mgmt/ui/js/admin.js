@@ -1,6 +1,7 @@
 // Admin views: users, virtual hosts, permissions, policies and operator
 // policies, limits, feature flags, deprecated features, the cluster name,
-// tracing (with rabbitmq_tracing) and shovels (with rabbitmq_shovel_management).
+// tracing (with rabbitmq_tracing), shovels (with rabbitmq_shovel_management)
+// and federation (with rabbitmq_federation_management).
 
 import { api, enc, html, fmtNum, fmtBytes, tag, yes, props, kvTable, toast, confirmDialog, formData, argEditor, readArgs } from "./core.js";
 import { table, withLists, fetchList, listControls } from "./lists.js";
@@ -16,16 +17,21 @@ const sections = [
   ["tracing", "Tracing"],
   ["shovels", "Shovel Status"],
   ["dynamic-shovels", "Shovel Management"],
+  ["federation", "Federation Status"],
+  ["federation-upstreams", "Federation Upstreams"],
 ];
 const shovelPages = ["shovels", "dynamic-shovels"];
+const federationPages = ["federation", "federation-upstreams"];
 
 function isAdmin(ctx) {
   return (ctx.state.whoami.tags || []).includes("administrator");
 }
 
 function adminNav(ctx, active) {
-  const shown = ([k]) => (k !== "tracing" || ctx.state.tracing) && (!shovelPages.includes(k) || ctx.state.shovels);
-  const visible = sections.filter((s) => shown(s) && (isAdmin(ctx) || s[0] === "policies" || shovelPages.includes(s[0])));
+  const shown = ([k]) => (k !== "tracing" || ctx.state.tracing) && (!shovelPages.includes(k) || ctx.state.shovels) &&
+    (!federationPages.includes(k) || ctx.state.federation);
+  const open = (k) => k === "policies" || shovelPages.includes(k) || federationPages.includes(k);
+  const visible = sections.filter((s) => shown(s) && (isAdmin(ctx) || open(s[0])));
   return html`<nav class="subnav">${visible.map(([k, l]) => html`<a href="#/admin/${k}" class="${k === active ? "active" : ""}">${l}</a>`)}</nav>`;
 }
 
@@ -736,6 +742,87 @@ const dynamicShovels = {
   },
 };
 
+// ---- federation ------------------------------------------------------------
+
+const linkState = (l) => tag(l.status, l.status === "running" ? "ok" : l.status === "error" ? "err" : "muted");
+
+const federationStatus = {
+  title: "Federation Status",
+  async render(ctx) {
+    const all = await api(ctx.state.vhost ? `federation-links/${enc(ctx.state.vhost)}` : "federation-links");
+    return html`${adminNav(ctx, "federation")}
+      <section class="panel" data-live><h2>Running links</h2>${table(ctx, null, [
+        ["Upstream", null, (l) => l.upstream],
+        ["URI", null, (l) => l.uri],
+        ["Virtual host", null, (l) => l.vhost],
+        ["Exchange / queue", null, (l) => (l.type === "exchange" ? html`exchange <code>${l.exchange}</code>` : html`queue <code>${l.queue}</code>`)],
+        ["Upstream exchange / queue", null, (l) => l.upstream_exchange ?? l.upstream_queue ?? ""],
+        ["State", null, linkState],
+        ["Error", null, (l) => l.error || ""],
+        ["Last changed", null, (l) => l.timestamp],
+        ["", null, (l) => html`<button class="button small ghost" data-action="restart" data-vhost="${l.vhost}" data-id="${l.id}" data-node="${l.node}">Restart</button>`],
+      ], all, "No links")}</section>`;
+  },
+  actions: {
+    async restart(el, ctx) {
+      await api(`federation-links/vhost/${enc(el.dataset.vhost)}/${enc(el.dataset.id)}/${enc(el.dataset.node)}/restart`, { method: "DELETE" })
+        .then(() => { toast("Link restarted"); ctx.refresh(true); }, (e) => toast(e.message, "err"));
+    },
+  },
+};
+
+const federationUpstreams = {
+  title: "Federation Upstreams",
+  async render(ctx) {
+    const params = await api(ctx.state.vhost ? `parameters/federation-upstream/${enc(ctx.state.vhost)}` : "parameters/federation-upstream");
+    return html`${adminNav(ctx, "federation-upstreams")}
+      <section class="panel" data-live><h2>Upstreams</h2>${table(ctx, null, [
+        ["Virtual host", null, (p) => vhostLink(p.vhost)],
+        ["Name", null, (p) => p.name],
+        ["URI", null, (p) => [].concat(p.value.uri).join(", ")],
+        ["Definition", null, (p) => html`<code>${JSON.stringify(p.value)}</code>`],
+        ["", null, (p) => html`<button class="button small ghost" data-action="remove" data-vhost="${p.vhost}" data-name="${p.name}">Delete</button>`],
+      ], params, "No upstreams")}</section>
+      <section class="panel"><h2>Add a new upstream</h2>
+        <form data-form="add" class="form">
+          <label>Virtual host <select name="vhost">${vhostOptions(ctx, ctx.state.vhost || "/")}</select></label>
+          <label>Name <input name="name" required></label>
+          <label>URI <input name="uri" value="amqp://" required></label>
+          <label>Prefetch count <input name="prefetch" type="number" min="0" placeholder="1000"></label>
+          <label>Reconnect delay (s) <input name="delay" type="number" min="0" placeholder="5"></label>
+          <label>Acknowledgement mode <select name="ack"><option>on-confirm</option><option>on-publish</option><option>no-ack</option></select></label>
+          <label><input type="checkbox" name="trust"> Trust user-id</label>
+          <fieldset><legend>Federated exchanges</legend>
+            <label>Exchange <input name="exchange" placeholder="the federated exchange's name"></label>
+            <label>Max hops <input name="hops" type="number" min="1" placeholder="1"></label>
+            <label>Expires (ms) <input name="expires" type="number" min="1"></label>
+            <label>Message TTL (ms) <input name="ttl" type="number" min="0"></label></fieldset>
+          <fieldset><legend>Federated queues</legend>
+            <label>Queue <input name="queue" placeholder="the federated queue's name"></label>
+            <label>Consumer tag <input name="tag"></label></fieldset>
+          <div><button class="button">Add upstream</button></div></form></section>`;
+  },
+  actions: {
+    async remove(el, ctx) {
+      if (!(await confirmDialog(`Delete the upstream ${el.dataset.name}?`, "Delete"))) return;
+      await api(`parameters/federation-upstream/${enc(el.dataset.vhost)}/${enc(el.dataset.name)}`, { method: "DELETE" })
+        .then(() => ctx.refresh(true), (e) => toast(e.message, "err"));
+    },
+  },
+  forms: {
+    async add(form, ctx) {
+      const d = formData(form);
+      const value = { uri: d.uri, "ack-mode": d.ack, "trust-user-id": !!d.trust };
+      const opt = { prefetch: "prefetch-count", delay: "reconnect-delay", hops: "max-hops", expires: "expires", ttl: "message-ttl",
+        exchange: "exchange", queue: "queue", tag: "consumer-tag" };
+      for (const [k, key] of Object.entries(opt)) if (d[k] !== undefined && d[k] !== "") value[key] = d[k];
+      await api(`parameters/federation-upstream/${enc(d.vhost)}/${enc(d.name)}`, { method: "PUT", body: { value } });
+      toast("Upstream added");
+      ctx.refresh(true);
+    },
+  },
+};
+
 const adminIndex = {
   title: "Admin",
   async render(ctx) {
@@ -758,6 +845,8 @@ export const adminRoutes = [
   { path: ["admin", "tracing"], view: tracing, tab: "admin" },
   { path: ["admin", "shovels"], view: shovelStatus, tab: "admin" },
   { path: ["admin", "dynamic-shovels"], view: dynamicShovels, tab: "admin" },
+  { path: ["admin", "federation"], view: federationStatus, tab: "admin" },
+  { path: ["admin", "federation-upstreams"], view: federationUpstreams, tab: "admin" },
 ];
 
 export { readArgs };

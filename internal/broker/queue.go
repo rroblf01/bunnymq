@@ -1440,3 +1440,22 @@ func (q *Queue) SetSoftLimit(n int) {
 	q.softLimit = n
 	q.mu.Unlock()
 }
+
+// FederationState reports what RabbitMQ's queue decorators are told: whether
+// the queue has no ready messages, and whether a consumer that can take a
+// message has a priority of 0 or more (rabbit_federation_queue runs its
+// link then, and pauses it otherwise).
+func (q *Queue) FederationState() (empty, activeUnfederated bool) {
+	if q.stream != nil {
+		return false, false
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	best, has := -1<<30, false
+	for _, c := range q.consumers {
+		if !c.Closed && c.canDeliver() && c.Priority > best {
+			best, has = c.Priority, true
+		}
+	}
+	return q.readyLenLocked() == 0, has && best >= 0
+}

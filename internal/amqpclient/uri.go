@@ -34,7 +34,11 @@ type URI struct {
 
 // ParseURI parses an amqp:// or amqps:// URI. The error text is the reason
 // RabbitMQ gives, such as "unexpected_uri_scheme".
-func ParseURI(raw string) (URI, error) {
+func ParseURI(raw string) (URI, error) { return ParseURIIn(raw, "/") }
+
+// ParseURIIn parses a URI whose vhost defaults to defaultVHost when it has
+// no path, as amqp_uri:parse/2 does for federation upstreams.
+func ParseURIIn(raw, defaultVHost string) (URI, error) {
 	u := URI{Raw: raw, Heartbeat: -1}
 	scheme, rest, ok := strings.Cut(raw, "://")
 	if !ok {
@@ -73,7 +77,7 @@ func ParseURI(raw string) (URI, error) {
 	}
 	switch path := pu.EscapedPath(); {
 	case path == "":
-		u.VHost = "/"
+		u.VHost = defaultVHost
 	case strings.Count(path, "/") > 1:
 		return u, errors.New("malformed_uri")
 	default:

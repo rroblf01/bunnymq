@@ -720,6 +720,23 @@ func (ch *Channel) Ack(tag uint64, multiple bool) error {
 	return ch.c.writeMethod(ch.id, amqp.ClassBasic, amqp.BasicAck, w.Bytes())
 }
 
+// Nack negatively acknowledges deliveries.
+func (ch *Channel) Nack(tag uint64, multiple, requeue bool) error {
+	w := amqp.NewWriter()
+	w.U64(tag)
+	w.U8(bits(multiple, requeue))
+	return ch.c.writeMethod(ch.id, amqp.ClassBasic, amqp.BasicNack, w.Bytes())
+}
+
+// Cancel cancels a consumer and waits for the broker's confirmation.
+func (ch *Channel) Cancel(tag string) error {
+	w := amqp.NewWriter()
+	w.ShortStr(tag)
+	w.U8(0)
+	_, err := ch.call(amqp.ClassBasic, amqp.BasicCancel, w.Bytes(), amqp.BasicCancelOk)
+	return err
+}
+
 // Reject rejects a delivery.
 func (ch *Channel) Reject(tag uint64, requeue bool) error {
 	w := amqp.NewWriter()

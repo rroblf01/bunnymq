@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- The `rabbitmq_federation` and `rabbitmq_federation_management` plugins:
+  federated exchanges and queues from `federation-upstream` and
+  `federation-upstream-set` parameters and the `federation-upstream`,
+  `federation-upstream-set` and `federation-upstream-pattern` policy keys,
+  with RabbitMQ's upstream queues, `x-federation-upstream` exchanges,
+  `x-bound-from` and `x-received-from` headers, `max-hops`, acknowledgement
+  modes and cleanup. `/api/federation-links`, `rabbitmqctl federation_status`
+  and `restart_federation_link`, and the Federation Status and Federation
+  Upstreams pages of the UI report and manage the links.
+
+### Fixed
+
+- `rabbitmqctl list_parameters` and `shovel_status` with `--formatter json`
+  print RabbitMQ's streamed JSON, with its key order and without escaping
+  `<`, `>` and `&`.
+
 ## v1.6.0
 
 ### Added

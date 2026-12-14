@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -417,10 +418,18 @@ func runRabbitmqctl(argv []string) {
 			return formatValue(rows[i]["component"])+"\x00"+formatValue(rows[i]["name"]) < formatValue(rows[j]["component"])+"\x00"+formatValue(rows[j]["name"])
 		})
 		if x.o.json() {
+			items := make([]json.RawMessage, 0, len(rows))
 			for _, r := range rows {
-				data, _ := json.Marshal(r["value"])
-				r["value"] = string(data)
+				value, _ := json.Marshal(r["value"])
+				item, _ := json.Marshal(struct {
+					Name      any    `json:"name"`
+					Value     string `json:"value"`
+					Component any    `json:"component"`
+				}{r["name"], string(value), r["component"]})
+				items = append(items, item)
 			}
+			writeJSONStream(items)
+			break
 		}
 		x.table([]string{"component", "name", "value"}, rows)
 	case "set_parameter":
@@ -450,6 +459,31 @@ func runRabbitmqctl(argv []string) {
 			}
 			x.exitErr(err)
 		}
+	case "federation_status":
+		onlyDown := x.o.flags["only-down"] == "true"
+		if onlyDown {
+			x.o.info("Listing federation links which are down on node %s...", x.node)
+		} else {
+			x.o.info("Listing federation links on node %s...", x.node)
+		}
+		path := "/api/federation-links"
+		if onlyDown {
+			path += "/state/down"
+		}
+		x.federationStatus(x.list(path))
+	case "restart_federation_link":
+		x.need(1, "restart_federation_link <link_id>")
+		x.o.info("Restarting federation link %s on node %s", x.arg(1), x.node)
+		var vhost string
+		for _, l := range x.list("/api/federation-links") {
+			if l["id"] == x.arg(1) {
+				vhost = formatValue(l["vhost"])
+			}
+		}
+		if vhost == "" {
+			fail(exitUnavailable, "Link with the given ID was not found")
+		}
+		x.do(http.MethodDelete, "/api/federation-links/vhost/"+esc(vhost)+"/"+esc(x.arg(1))+"/"+esc(x.node)+"/restart", nil, nil)
 	case "delete_shovel":
 		x.need(1, "delete_shovel [-p <vhost>] <name>")
 		x.o.info("Deleting shovel %s in vhost %s", x.arg(1), vh)
@@ -1374,7 +1408,7 @@ func (x *cli) shovelStatus(rows []map[string]any) {
 			b.WriteByte('}')
 			out = append(out, json.RawMessage(b.String()))
 		}
-		writeJSONOut(out)
+		writeJSONStream(out)
 		return
 	}
 	for i, f := range lines {
@@ -1405,4 +1439,145 @@ func statusKey(col string) string {
 	}
 	col = strings.Replace(col, "source_", "src_", 1)
 	return strings.Replace(col, "destination_", "dest_", 1)
+}
+
+// federationStatusKeys are federation_status's fields, in the order
+// rabbitmqctl prints them.
+var federationStatusKeys = []string{"error", "id", "status", "type", "exchange", "queue", "uri", "vhost",
+	"last_changed", "local_connection", "upstream_exchange", "upstream_queue", "upstream"}
+
+// federationStatus prints federation_status: a JSON array with --formatter
+// json, else the list of Erlang maps RabbitMQ prints, wrapped at 80 columns.
+func (x *cli) federationStatus(rows []map[string]any) {
+	value := func(r map[string]any, k string) any {
+		switch k {
+		case "last_changed":
+			return r["timestamp"]
+		case "error":
+			if r["error"] == nil {
+				return ""
+			}
+		}
+		if r[k] == nil {
+			return ""
+		}
+		return r[k]
+	}
+	if x.o.json() {
+		out := make([]json.RawMessage, 0, len(rows))
+		for _, r := range rows {
+			var b strings.Builder
+			b.WriteByte('{')
+			for i, k := range federationStatusKeys {
+				if i > 0 {
+					b.WriteByte(',')
+				}
+				kj, _ := json.Marshal(k)
+				vj := marshalNoEscape(value(r, k))
+				b.Write(kj)
+				b.WriteByte(':')
+				b.Write(vj)
+			}
+			b.WriteByte('}')
+			out = append(out, json.RawMessage(b.String()))
+		}
+		writeJSONStream(out)
+		return
+	}
+	bin := func(v any) string {
+		return "<<" + strconv.Quote(formatValue(v)) + ">>"
+	}
+	maps := make([][]string, len(rows))
+	for i, r := range rows {
+		for _, k := range federationStatusKeys {
+			var v string
+			switch k {
+			case "status", "type":
+				v = formatValue(value(r, k))
+			case "error":
+				if e := formatValue(value(r, k)); e != "" {
+					v = e
+				} else {
+					v = "<<>>"
+				}
+			default:
+				if s := formatValue(value(r, k)); s != "" {
+					v = bin(s)
+				} else {
+					v = "<<>>"
+				}
+			}
+			maps[i] = append(maps[i], k+" => "+v)
+		}
+	}
+	fmt.Println(erlMapList(maps))
+}
+
+// erlMapList prints a list of maps as io_lib_pretty does: on one line when
+// it fits, else one map per line, each filling its lines.
+func erlMapList(maps [][]string) string {
+	const width = 80
+	flat := make([]string, len(maps))
+	for i, m := range maps {
+		flat[i] = "#{" + strings.Join(m, ",") + "}"
+	}
+	if all := "[" + strings.Join(flat, ",") + "]"; len(all) < width {
+		return all
+	}
+	var b strings.Builder
+	b.WriteString("[")
+	for i, m := range maps {
+		if i > 0 {
+			b.WriteString(",\n ")
+		}
+		if 1+len(flat[i])+1 < width {
+			b.WriteString(flat[i])
+			continue
+		}
+		b.WriteString("#{")
+		cur := 3
+		for j, pair := range m {
+			// io_lib_pretty keeps the pair and its comma, or the closing
+			// brace, short of the last column.
+			if j > 0 && cur+len(pair)+1 >= width-1 {
+				b.WriteString("\n   ")
+				cur = 3
+			}
+			b.WriteString(pair)
+			cur += len(pair)
+			if j < len(m)-1 {
+				b.WriteString(",")
+				cur++
+			}
+		}
+		b.WriteString("}")
+	}
+	b.WriteString("]")
+	return b.String()
+}
+
+// marshalNoEscape is json.Marshal without HTML escaping, as Elixir's JSON
+// encoder writes "<" and ">".
+func marshalNoEscape(v any) []byte {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(v)
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+}
+
+// writeJSONStream prints a list as rabbitmqctl's JSON formatter streams it:
+// one object per line, the separating commas leading.
+func writeJSONStream(items []json.RawMessage) {
+	var b strings.Builder
+	b.WriteString("[\n")
+	for i, it := range items {
+		if i > 0 {
+			b.WriteString(",")
+		}
+		b.Write(marshalNoEscape(it))
+		b.WriteString("\n")
+	}
+	b.WriteString("]")
+	fmt.Println(b.String())
 }

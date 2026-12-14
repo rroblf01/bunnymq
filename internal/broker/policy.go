@@ -227,6 +227,19 @@ func (v *VHost) reapplyPolicies() {
 	for _, e := range v.Exchanges() {
 		v.applyExchangePolicy(e)
 	}
+	v.broker.notifyChange(Change{Kind: PoliciesChanged, VHost: v.Name})
+}
+
+// PolicyDefinition returns the name and definition of the user policy that
+// applies to an exchange (kind "exchanges") or a queue ("queues").
+func (v *VHost) PolicyDefinition(kind, name, queueType string) (string, model.Table) {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	p := bestPolicy(v.policies, kind, name, queueType)
+	if p == nil {
+		return "", nil
+	}
+	return p.Name, p.Definition
 }
 
 func (v *VHost) applyQueuePolicy(q *Queue) {

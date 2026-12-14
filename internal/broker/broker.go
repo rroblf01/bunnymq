@@ -35,6 +35,9 @@ type Config struct {
 	ConsistentHashExchange bool
 	// EventExchange enables the rabbitmq_event_exchange plugin's exchange.
 	EventExchange bool
+	// Federation enables the x-federation-upstream exchange type of the
+	// rabbitmq_federation plugin.
+	Federation bool
 }
 
 // Stats holds broker-wide counters.
@@ -190,9 +193,10 @@ type SubscriptionInfo struct {
 
 // Broker is the protocol-neutral core.
 type Broker struct {
-	cfg    Config
-	params paramRegistry
-	auth   *auth.Store
+	cfg      Config
+	params   paramRegistry
+	watchers watchList
+	auth     *auth.Store
 	// store is exported through Save so protocol adapters can persist metadata.
 	store *store.Store
 
@@ -417,6 +421,7 @@ func (b *Broker) DeleteVHostAs(actor, name string) error {
 	v.delayed.close(true)
 	v.retained.close(true)
 	v.Close()
+	b.notifyChange(Change{Kind: VHostDeleted, VHost: name})
 	if b.auth != nil {
 		if b.EventsEnabled() {
 			for _, u := range b.auth.List() {

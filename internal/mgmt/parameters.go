@@ -10,6 +10,7 @@ import (
 	"github.com/rroblf01/bunnymq/internal/amqpclient"
 	"github.com/rroblf01/bunnymq/internal/broker"
 	"github.com/rroblf01/bunnymq/internal/config"
+	"github.com/rroblf01/bunnymq/internal/federation"
 )
 
 // Runtime parameters (/api/parameters) and the shovel plugin's /api/shovels.
@@ -109,8 +110,13 @@ func (s *Server) handleParameterPut(w http.ResponseWriter, r *http.Request) {
 		unsupported("vhost-limits parameters (use /api/vhost-limits)")(w, r)
 		return
 	}
-	if v := bytes.TrimSpace(value); len(v) == 0 || v[0] != '{' {
-		// RabbitMQ's handler crashes on a value that is not an object.
+	// RabbitMQ's handler crashes on a value that is not an object, or for
+	// an upstream set, a list.
+	want := byte('{')
+	if component == federation.ComponentUpstreamSet {
+		want = '['
+	}
+	if v := bytes.TrimSpace(value); len(v) == 0 || v[0] != want {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
@@ -144,7 +150,9 @@ func (s *Server) handleParameterDelete(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) shovelsOnly(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if s.Shovels == nil || s.Config != nil && !slices.Contains(s.Config.EnabledPlugins, config.PluginShovelManagement) {
+		// rabbitmqctl's shovel commands need only rabbitmq_shovel.
+		cli := currentUser(r) == CLIUser
+		if s.Shovels == nil || !cli && s.Config != nil && !slices.Contains(s.Config.EnabledPlugins, config.PluginShovelManagement) {
 			notFound(w)
 			return
 		}

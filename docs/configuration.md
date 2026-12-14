@@ -61,9 +61,11 @@ enabled: `rabbitmq_management`, `rabbitmq_prometheus`, `rabbitmq_mqtt`,
 `rabbitmq_management_agent`, `rabbitmq_amqp1_0` and `rabbitmq_web_dispatch` are
 built in. `rabbitmq_consistent_hash_exchange` (the `x-consistent-hash` exchange
 type), `rabbitmq_event_exchange` (the `amq.rabbitmq.event` exchange),
-`rabbitmq_tracing`, `rabbitmq_shovel` and `rabbitmq_shovel_management` are
-built in too but, as in RabbitMQ, only active when listed
-(`rabbitmq_shovel_management` brings `rabbitmq_shovel` with it). So are
+`rabbitmq_tracing`, `rabbitmq_shovel`, `rabbitmq_shovel_management`,
+`rabbitmq_federation` and `rabbitmq_federation_management` are built in too
+but, as in RabbitMQ, only active when listed (`rabbitmq_shovel_management`
+brings `rabbitmq_shovel` with it, and `rabbitmq_federation_management`
+`rabbitmq_federation`). So are
 `rabbitmq_auth_backend_http`, `rabbitmq_auth_backend_cache`,
 `rabbitmq_auth_backend_oauth2` and `rabbitmq_auth_backend_ldap` (see
 [Authentication backends](#authentication-backends)). Other plugins are

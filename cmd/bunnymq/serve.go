@@ -29,6 +29,7 @@ import (
 	"github.com/rroblf01/bunnymq/internal/auth"
 	"github.com/rroblf01/bunnymq/internal/broker"
 	"github.com/rroblf01/bunnymq/internal/config"
+	"github.com/rroblf01/bunnymq/internal/federation"
 	"github.com/rroblf01/bunnymq/internal/mgmt"
 	"github.com/rroblf01/bunnymq/internal/mqtt"
 	"github.com/rroblf01/bunnymq/internal/shovel"
@@ -368,6 +369,7 @@ func openBroker(cfg *config.Config) (*broker.Broker, error) {
 		ConsumerTimeout: timeout, ConsumerTimeoutClose: cfg.ConsumerTimeoutResponse == "close_channel",
 		ConsistentHashExchange: slices.Contains(cfg.EnabledPlugins, config.PluginConsistentHash),
 		EventExchange:          slices.Contains(cfg.EnabledPlugins, config.PluginEventExchange),
+		Federation:             slices.Contains(cfg.EnabledPlugins, config.PluginFederation) || slices.Contains(cfg.EnabledPlugins, config.PluginFederationManagement),
 	}, st, au)
 }
 
@@ -486,6 +488,12 @@ func runServe(cfgPath string) {
 		shovels = &shovel.Manager{Broker: b, AMQP: amqpSrv, Log: logger}
 		shovels.Register()
 	}
+	// rabbitmq_federation_management depends on rabbitmq_federation.
+	var fed *federation.Manager
+	if slices.Contains(cfg.EnabledPlugins, config.PluginFederation) || slices.Contains(cfg.EnabledPlugins, config.PluginFederationManagement) {
+		fed = &federation.Manager{Broker: b, AMQP: amqpSrv, Log: logger}
+		fed.Register()
+	}
 	if cfg.LoadDefinitions != "" {
 		warnings, err := mgmt.LoadDefinitionsPath(b, cfg.LoadDefinitions)
 		for _, w := range warnings {
@@ -595,7 +603,7 @@ func runServe(cfgPath string) {
 	serveHTTP("http/web-mqtt", cfg.WebMQTTListen, tlsCfg, wsHandler([]string{"mqtt", "mqttv3.1", "mqttv3.1.1"}, func(ws *websocket.Conn) {
 		mqttSrv.Serve(ws, bufio.NewReader(ws))
 	}))
-	m := &mgmt.Server{Broker: b, Config: cfg, Log: logger, Version: version, Shovels: shovels}
+	m := &mgmt.Server{Broker: b, Config: cfg, Log: logger, Version: version, Shovels: shovels, Federation: fed}
 	serveHTTP("http", cfg.MGMTListen, nil, m.Handler())
 	serveHTTP("http/prometheus", cfg.PrometheusListen, nil, m.PrometheusHandler())
 
@@ -617,6 +625,9 @@ func runServe(cfgPath string) {
 	}
 	// Start the components of the parameters restored from the data directory.
 	b.StartParameters()
+	if fed != nil {
+		fed.Start()
+	}
 	// Tools such as Testcontainers wait for this line, as printed by RabbitMQ.
 	logger.Info(fmt.Sprintf("Server startup complete; %d plugins started.", len(cfg.EnabledPlugins)),
 		"plugins", strings.Join(cfg.EnabledPlugins, ","))

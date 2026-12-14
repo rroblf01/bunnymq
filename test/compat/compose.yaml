@@ -16,8 +16,8 @@ services:
       retries: 20
     environment:
       BUNNYMQ_LOG_LEVEL: info
-      # The defaults, plus the tracing and shovel plugins for their UI pages.
-      RABBITMQ_ENABLED_PLUGINS: rabbitmq_management,rabbitmq_prometheus,rabbitmq_mqtt,rabbitmq_stomp,rabbitmq_web_mqtt,rabbitmq_web_stomp,rabbitmq_stream,rabbitmq_stream_management,rabbitmq_tracing,rabbitmq_shovel_management
+      # The defaults, plus the tracing, shovel and federation plugins for their UI pages.
+      RABBITMQ_ENABLED_PLUGINS: rabbitmq_management,rabbitmq_prometheus,rabbitmq_mqtt,rabbitmq_stomp,rabbitmq_web_mqtt,rabbitmq_web_stomp,rabbitmq_stream,rabbitmq_stream_management,rabbitmq_tracing,rabbitmq_shovel_management,rabbitmq_federation_management
 
   pika:
     build: ./pika

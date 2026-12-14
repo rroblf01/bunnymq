@@ -175,15 +175,15 @@ func (w *worker) status(node string) map[string]any {
 		out["forwarded"], out["pending"] = w.forwarded, w.pending
 		out["remaining"], out["remaining_unacked"] = remainingJSON(w.remaining), remainingJSON(w.unacked)
 		d := w.def
-		if q := d.str("src-queue", ""); d.has("src-queue") {
+		if q := d.Str("src-queue", ""); d.Has("src-queue") {
 			out["src_queue"] = q
 		} else {
-			out["src_exchange"] = d.str("src-exchange", "")
-			out["src_exchange_key"] = d.str("src-exchange-key", "")
+			out["src_exchange"] = d.Str("src-exchange", "")
+			out["src_exchange_key"] = d.Str("src-exchange-key", "")
 		}
 		for _, k := range []string{"dest-exchange", "dest-exchange-key", "dest-queue"} {
-			if d.has(k) {
-				out[strings.ReplaceAll(k, "-", "_")] = d.str(k, "")
+			if d.Has(k) {
+				out[strings.ReplaceAll(k, "-", "_")] = d.Str(k, "")
 			}
 		}
 	}
@@ -204,7 +204,7 @@ var errAutodelete = errors.New("autodelete")
 func (w *worker) run() {
 	defer close(w.done)
 	delay := 5 * time.Second
-	if v, ok := w.def.values["reconnect-delay"].(json.Number); ok {
+	if v, ok := w.def.Values["reconnect-delay"].(json.Number); ok {
 		if f, err := v.Float64(); err == nil {
 			delay = time.Duration(f * float64(time.Second))
 		}
@@ -245,7 +245,7 @@ type endpoint struct {
 }
 
 func (w *worker) uris(k string) []string {
-	switch x := w.def.values[k].(type) {
+	switch x := w.def.Values[k].(type) {
 	case string:
 		return []string{x}
 	case []any:
@@ -324,7 +324,7 @@ func (w *worker) session() error {
 	}
 	defer dst.close()
 
-	ackMode := d.str("ack-mode", "on-confirm")
+	ackMode := d.Str("ack-mode", "on-confirm")
 	confirms := make(chan confirm, 1024)
 	blocked := make(chan bool, 8)
 	dst.conn.NotifyBlocked(func(b bool) { blocked <- b })
@@ -347,7 +347,7 @@ func (w *worker) session() error {
 	w.mu.Unlock()
 	w.report("running", "")
 	var expire <-chan time.Time
-	if n, ok := isInteger(d.values["src-delete-after-duration"]); ok && n > 0 {
+	if n, ok := isInteger(d.Values["src-delete-after-duration"]); ok && n > 0 {
 		expire = time.After(time.Duration(n) * time.Second)
 	}
 
@@ -497,9 +497,9 @@ func reasonOr(err error) error {
 
 func (w *worker) initDest(dst *endpoint, ackMode string, confirms chan confirm) error {
 	d := w.def
-	if q, ok := d.values["dest-queue"].(string); ok {
-		args, _ := d.values["dest-queue-args"].(map[string]any)
-		if err := ensureQueue(dst.conn, q, args, d.boolean("dest-predeclared", false)); err != nil {
+	if q, ok := d.Values["dest-queue"].(string); ok {
+		args, _ := d.Values["dest-queue-args"].(map[string]any)
+		if err := ensureQueue(dst.conn, q, args, d.Bool("dest-predeclared", false)); err != nil {
 			return err
 		}
 	}
@@ -538,10 +538,10 @@ func ensureQueue(c *amqpclient.Conn, q string, args map[string]any, predeclared 
 
 func (w *worker) initSource(src *endpoint, ackMode string, deliveries chan amqpclient.Delivery, cancelled chan struct{}) (int64, error) {
 	d := w.def
-	queue, isQueue := d.values["src-queue"].(string)
+	queue, isQueue := d.Values["src-queue"].(string)
 	if isQueue {
-		args, _ := d.values["src-queue-args"].(map[string]any)
-		if err := ensureQueue(src.conn, queue, args, d.boolean("src-predeclared", false)); err != nil {
+		args, _ := d.Values["src-queue-args"].(map[string]any)
+		if err := ensureQueue(src.conn, queue, args, d.Bool("src-predeclared", false)); err != nil {
 			return 0, err
 		}
 	} else {
@@ -549,7 +549,7 @@ func (w *worker) initSource(src *endpoint, ackMode string, deliveries chan amqpc
 		if err != nil {
 			return 0, err
 		}
-		if err := src.ch.QueueBind(name, d.str("src-exchange", ""), d.str("src-exchange-key", ""), nil); err != nil {
+		if err := src.ch.QueueBind(name, d.Str("src-exchange", ""), d.Str("src-exchange-key", ""), nil); err != nil {
 			return 0, err
 		}
 		queue = name
@@ -557,7 +557,7 @@ func (w *worker) initSource(src *endpoint, ackMode string, deliveries chan amqpc
 	noAck := ackMode == "no-ack"
 	if !noAck {
 		prefetch := int64(1000)
-		if v, ok := d.first("src-prefetch-count", "prefetch-count"); ok {
+		if v, ok := d.First("src-prefetch-count", "prefetch-count"); ok {
 			if n, ok := v.(json.Number); ok {
 				if f, err := n.Float64(); err == nil {
 					prefetch = int64(f)
@@ -569,7 +569,7 @@ func (w *worker) initSource(src *endpoint, ackMode string, deliveries chan amqpc
 		}
 	}
 	remaining := int64(-1)
-	if v, ok := d.first("src-delete-after", "delete-after"); ok {
+	if v, ok := d.First("src-delete-after", "delete-after"); ok {
 		if s, _ := v.(string); s == "queue-length" {
 			n, err := src.ch.QueueDeclarePassive(queue)
 			if err != nil {
@@ -583,8 +583,8 @@ func (w *worker) initSource(src *endpoint, ackMode string, deliveries chan amqpc
 	if remaining == 0 {
 		return 0, errAutodelete
 	}
-	cargs, _ := d.values["src-consumer-args"].(map[string]any)
-	_, err := src.ch.Consume(queue, d.str("src-consumer-name", ""), noAck, false, tableOf(cargs),
+	cargs, _ := d.Values["src-consumer-args"].(map[string]any)
+	_, err := src.ch.Consume(queue, d.Str("src-consumer-name", ""), noAck, false, tableOf(cargs),
 		func(dl amqpclient.Delivery) {
 			select {
 			case deliveries <- dl:
@@ -604,34 +604,34 @@ func (w *worker) initSource(src *endpoint, ackMode string, deliveries chan amqpc
 func (w *worker) transform(dl amqpclient.Delivery, srcURI, destURI string) (string, string, model.Properties) {
 	d := w.def
 	exchange, routingKey := dl.Exchange, dl.RoutingKey
-	if q, ok := d.values["dest-queue"].(string); ok {
+	if q, ok := d.Values["dest-queue"].(string); ok {
 		exchange, routingKey = "", q
 	} else {
-		if x, ok := d.values["dest-exchange"].(string); ok {
+		if x, ok := d.Values["dest-exchange"].(string); ok {
 			exchange = x
 		}
-		if k, ok := d.values["dest-exchange-key"].(string); ok {
+		if k, ok := d.Values["dest-exchange-key"].(string); ok {
 			routingKey = k
 		}
 	}
 	props := dl.Properties
-	if pp, ok := d.first("dest-publish-properties", "publish-properties"); ok {
+	if pp, ok := d.First("dest-publish-properties", "publish-properties"); ok {
 		if m, ok := pp.(map[string]any); ok {
 			setProperties(&props, m)
 		}
 	}
-	if fwd, _ := d.first("dest-add-forward-headers", "add-forward-headers"); fwd == true {
+	if fwd, _ := d.First("dest-add-forward-headers", "add-forward-headers"); fwd == true {
 		entry := model.Table{
 			"shovelled-by": w.m.Broker.ClusterName(), "shovel-type": "dynamic",
 			"shovel-name": w.key.name, "shovel-vhost": w.key.vhost,
 			"src-uri": srcURI, "dest-uri": destURI,
 		}
 		for _, k := range []string{"src-queue", "src-exchange", "src-exchange-key", "dest-exchange", "dest-exchange-key", "dest-queue"} {
-			if s, ok := d.values[k].(string); ok {
+			if s, ok := d.Values[k].(string); ok {
 				entry[k] = s
 			}
 		}
-		if k := "src-exchange-key"; d.has("src-exchange") && !d.has(k) {
+		if k := "src-exchange-key"; d.Has("src-exchange") && !d.Has(k) {
 			entry[k] = ""
 		}
 		h := model.Table{}
@@ -642,7 +642,7 @@ func (w *worker) transform(dl amqpclient.Delivery, srcURI, destURI string) (stri
 		h["x-shovelled"] = append([]any{entry}, prev...)
 		props.Headers = h
 	}
-	if ts, _ := d.first("dest-add-timestamp-header", "add-timestamp-header"); ts == true {
+	if ts, _ := d.First("dest-add-timestamp-header", "add-timestamp-header"); ts == true {
 		h := model.Table{}
 		for k, v := range props.Headers {
 			h[k] = v

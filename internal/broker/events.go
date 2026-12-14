@@ -111,6 +111,7 @@ func (b *Broker) publishEvent(e event) {
 // ---- object events ----------------------------------------------------------
 
 func (v *VHost) emitExchangeCreated(actor string, e *Exchange) {
+	v.broker.notifyChange(Change{Kind: ExchangeChanged, VHost: v.Name, Name: e.Name})
 	if !v.broker.EventsEnabled() {
 		return
 	}
@@ -123,6 +124,7 @@ func (v *VHost) emitExchangeCreated(actor string, e *Exchange) {
 }
 
 func (v *VHost) emitExchangeDeleted(actor, name string) {
+	v.broker.notifyChange(Change{Kind: ExchangeDeleted, VHost: v.Name, Name: name})
 	if !v.broker.EventsEnabled() {
 		return
 	}
@@ -130,6 +132,7 @@ func (v *VHost) emitExchangeDeleted(actor, name string) {
 }
 
 func (v *VHost) emitQueueCreated(actor string, q *Queue) {
+	v.broker.notifyChange(Change{Kind: QueueChanged, VHost: v.Name, Name: q.Name})
 	if !v.broker.EventsEnabled() {
 		return
 	}
@@ -157,6 +160,7 @@ func (v *VHost) emitQueueCreated(actor string, q *Queue) {
 }
 
 func (v *VHost) emitQueueDeleted(actor string, q *Queue) {
+	v.broker.notifyChange(Change{Kind: QueueDeleted, VHost: v.Name, Name: q.Name})
 	if !v.broker.EventsEnabled() {
 		return
 	}
@@ -164,6 +168,7 @@ func (v *VHost) emitQueueDeleted(actor string, q *Queue) {
 }
 
 func (v *VHost) emitBinding(event, actor string, source *Exchange, b *Binding) {
+	v.broker.notifyChange(Change{Kind: BindingsChanged, VHost: v.Name, Name: source.Name})
 	if !v.broker.EventsEnabled() {
 		return
 	}

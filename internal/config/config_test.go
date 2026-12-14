@@ -166,7 +166,7 @@ func TestListenersCanBeDisabled(t *testing.T) {
 
 func TestEnabledPluginsControlListeners(t *testing.T) {
 	dir := isolate(t)
-	write(t, filepath.Join(dir, "enabled_plugins"), "[rabbitmq_management,rabbitmq_web_mqtt,rabbitmq_federation].\n")
+	write(t, filepath.Join(dir, "enabled_plugins"), "[rabbitmq_management,rabbitmq_web_mqtt,rabbitmq_sharding].\n")
 	cfg, err := Load("")
 	if err != nil {
 		t.Fatal(err)
@@ -178,7 +178,7 @@ func TestEnabledPluginsControlListeners(t *testing.T) {
 		t.Fatalf("disabled plugins still listen: stomp=%q web-stomp=%q prometheus=%q", cfg.STOMPListen, cfg.WebSTOMPListen, cfg.PrometheusListen)
 	}
 	if len(cfg.Warnings) != 1 {
-		t.Fatalf("warnings = %v, want the unsupported federation plugin", cfg.Warnings)
+		t.Fatalf("warnings = %v, want the unsupported sharding plugin", cfg.Warnings)
 	}
 }
 

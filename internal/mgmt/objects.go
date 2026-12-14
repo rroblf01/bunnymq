@@ -175,8 +175,13 @@ func (s *Server) exchangeTypes() []map[string]any {
 	if s.Config != nil && slices.Contains(s.Config.EnabledPlugins, config.PluginConsistentHash) {
 		types = append(types, map[string]any{"name": broker.ConsistentHashType, "description": "Consistent Hashing Exchange", "enabled": true})
 	}
+	types = append(types,
+		map[string]any{"name": broker.DelayedExchangeType, "description": "Delayed Message Exchange.", "enabled": true})
+	if s.Federation != nil {
+		types = append(types, map[string]any{"name": broker.FederationUpstreamType, "description": "Federation upstream helper exchange",
+			"internal_purpose": "federation", "enabled": true})
+	}
 	return append(types,
-		map[string]any{"name": broker.DelayedExchangeType, "description": "Delayed Message Exchange.", "enabled": true},
 		map[string]any{"name": broker.LocalRandomType, "description": "Picks one random local binding (queue) to route via (to).", "enabled": true},
 		map[string]any{"name": broker.ModulusHashType, "description": "Modulus Hashing Exchange", "enabled": true},
 	)

@@ -43,6 +43,10 @@ const (
 	// their /api/shovels endpoints and UI page.
 	PluginShovel           = "rabbitmq_shovel"
 	PluginShovelManagement = "rabbitmq_shovel_management"
+	// PluginFederation runs federation links, and PluginFederationManagement
+	// adds /api/federation-links and the UI's federation pages.
+	PluginFederation           = "rabbitmq_federation"
+	PluginFederationManagement = "rabbitmq_federation_management"
 )
 
 // DefaultPlugins is the plugin set used when no enabled_plugins file or
@@ -55,7 +59,8 @@ var supportedPlugins = map[string]bool{
 	PluginManagement: true, PluginPrometheus: true, PluginMQTT: true, PluginSTOMP: true,
 	PluginWebMQTT: true, PluginWebSTOMP: true, PluginStream: true, PluginStreamManagement: true,
 	PluginConsistentHash: true, PluginEventExchange: true, PluginTracing: true,
-	PluginShovel: true, PluginShovelManagement: true, PluginAuthHTTP: true, PluginAuthCache: true, PluginAuthOAuth2: true, PluginAuthLDAP: true,
+	PluginShovel: true, PluginShovelManagement: true,
+	PluginFederation: true, PluginFederationManagement: true, PluginAuthHTTP: true, PluginAuthCache: true, PluginAuthOAuth2: true, PluginAuthLDAP: true,
 	"rabbitmq_management_agent": true, "rabbitmq_amqp1_0": true, "rabbitmq_web_dispatch": true,
 }
 

@@ -199,6 +199,11 @@ func (e *Exchange) match(r *router) []*Binding {
 		return out
 	case "fanout":
 		return append([]*Binding(nil), e.bindings...)
+	case FederationUpstreamType:
+		if !e.federationForwards(r.headers) {
+			return nil
+		}
+		return append([]*Binding(nil), e.bindings...)
 	case ConsistentHashType, ModulusHashType, LocalRandomType:
 		return e.matchOne(r)
 	}

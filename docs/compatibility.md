@@ -2,8 +2,8 @@
 
 BunnyMQ speaks five protocols over one shared exchange/queue model. The goal is
 drop-in compatibility with a single RabbitMQ node for applications using these
-protocols, not compatibility with RabbitMQ's clustering, federation or plugin
-ecosystem.
+protocols, not compatibility with RabbitMQ's clustering or plugin ecosystem.
+Dynamic shovels and federation are built in.
 
 ## Protocol matrix
 
@@ -220,6 +220,27 @@ Implemented:
   were checked against RabbitMQ 4.3. Static shovels (from `advanced.config`)
   and AMQP 1.0 and `local` shovels are not supported: `src-protocol` and
   `dest-protocol` accept only `amqp091`.
+- Federation (`rabbitmq_federation`, with `rabbitmq_federation_management`
+  for `/api/federation-links` and the UI's Federation Status and Federation
+  Upstreams pages under Admin): `federation-upstream` and
+  `federation-upstream-set` parameters, and the `federation-upstream`,
+  `federation-upstream-set` (`all` included) and
+  `federation-upstream-pattern` policy keys, for exchanges and queues.
+  Exchange links declare the upstream queue
+  (`federation: X -> rabbit@node:vhost:X`) and the internal
+  `x-federation-upstream` exchange (with its A/B suffix), copy the local
+  bindings with `x-bound-from`, honour `max-hops`, `expires`, `message-ttl`,
+  `queue-type`, `bind-nowait` and the three `ack-mode`s, and add
+  `x-received-from`. Queue links consume from the upstream queue with
+  priority -1 only while the local queue is empty and has consumers, and
+  add `x-received-from` with `visit-count` and the `x-original-*` headers.
+  Links connect to this node directly (user `none`) and to the upstream
+  over the network (TLS as for shovels), reconnect after `reconnect-delay`,
+  and are named `Federation link (upstream: U, policy: P)`. Validation
+  messages, the link status objects, `rabbitmqctl federation_status` and
+  `restart_federation_link`, and the cleanup when a policy goes away were
+  checked against RabbitMQ 4.3. Link ids are hashes of their own, not
+  RabbitMQ's, and `local_channel` has no `message_stats`.
 
 Known limitations:
 
@@ -468,7 +489,8 @@ queues, exchanges and connections also carry `samples`, `avg` and
 `avg_rate`, from a history sampled every 5 seconds and kept as RabbitMQ's
 default retention policies keep it (a day for the overview and vhosts, an
 hour for the rest). Endpoints for features
-BunnyMQ lacks (federation) answer like a RabbitMQ node without the plugin.
+BunnyMQ lacks (such as `rabbitmq_sharding`) answer like a RabbitMQ node
+without the plugin.
 
 Deprecated features list RabbitMQ 4.3's eight with their phase. BunnyMQ
 still allows `queue_master_locator`, `global_qos` and
@@ -526,7 +548,7 @@ resetting forms being filled in, filters by virtual host, and follows the
 browser's light or dark preference. Charts show the last ten minutes of the
 broker's sample history. The UI is
 not a copy of RabbitMQ's: pages and labels differ, and features BunnyMQ lacks
-(federation) are absent.
+are absent.
 
 ## Stream queues
 
@@ -663,9 +685,10 @@ language uses.
 ## Not implemented
 
 - Clustering, mirrors and quorum queues with Raft.
-- Federation, static shovels and AMQP 1.0 shovels.
+- Static shovels and AMQP 1.0 shovels.
 - Arbitrary RabbitMQ plugins (the delayed message, consistent hash and event
-  exchanges, the tracing plugin and dynamic shovels are built in).
+  exchanges, the tracing plugin, dynamic shovels and federation are built
+  in).
 - AMQP 0-10.
 - Erlang distribution: `rabbitmqctl` reaches only the local node, through a
   unix socket, and cluster commands report a standalone node.

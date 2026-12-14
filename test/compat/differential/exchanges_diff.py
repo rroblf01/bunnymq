@@ -1,6 +1,6 @@
 """Exchange type, tracing and shovel differential scenarios: BunnyMQ versus
 RabbitMQ 4.3 (consistent hash and local random exchanges, the event exchange,
-the firehose tracer, the tracing plugin and dynamic shovels)."""
+the firehose tracer, the tracing plugin, dynamic shovels and federation)."""
 
 import base64
 import datetime
@@ -577,6 +577,101 @@ def scenario_shovel_plugin(host):
     wait_for(lambda: not status())
     out["status after"] = status()
     c.close()
+    return json.loads(json.dumps(out, default=str).replace(f"@{host}/", "@<host>/").replace(f"//{host}/", "//<host>/"))
+
+
+def scenario_federation_plugin(host):
+    """Federation: upstream and policy validation, exchange and queue links,
+    the upstream's queue, exchange and bindings, forwarded messages and their
+    headers, link status, restart and cleanup."""
+    setup(host)
+    up_vh = VH + "-up"
+    api(host, "DELETE", f"/api/vhosts/{up_vh}")
+    api(host, "PUT", f"/api/vhosts/{up_vh}", {})
+    api(host, "PUT", f"/api/permissions/{up_vh}/guest", {"configure": ".*", "write": ".*", "read": ".*"})
+    out = {}
+    path = f"/api/parameters/federation-upstream/{VH}/"
+    put = lambda name, value: api(host, "PUT", path + name, {"value": value})[0:2]
+    pol = lambda name, d, apply_to="all", pattern="^f": api(
+        host, "PUT", f"/api/policies/{VH}/{name}", {"pattern": pattern, "definition": d, "apply-to": apply_to})[0:2]
+    out["empty"] = put("u0", {})
+    out["bad"] = put("u0", {"uri": "http://x", "max-hops": 0.5, "ack-mode": "x", "zz": 1, "prefetch-count": "a"})
+    out["set bad"] = api(host, "PUT", f"/api/parameters/federation-upstream-set/{VH}/s0", {"value": [{"uri": "amqp://"}]})[0:2]
+    out["set not list"] = api(host, "PUT", f"/api/parameters/federation-upstream-set/{VH}/s0", {"value": {"a": 1}})[0]
+    out["federation component"] = api(host, "PUT", f"/api/parameters/federation/{VH}/x", {"value": {"a": 1}})[0:2]
+    out["policy two keys"] = pol("p0", {"federation-upstream": "a", "federation-upstream-set": "b"})
+    out["policy bad upstream"] = pol("p0", {"federation-upstream": 5})
+    out["policy bad set"] = pol("p0", {"federation-upstream-set": True})
+    out["policy bad pattern"] = pol("p0", {"federation-upstream-pattern": "("})
+    out["u1"] = put("u1", {"uri": f"amqp://guest:guest@{host}/{up_vh}", "expires": 3600000})
+    out["u2"] = put("u2", {"uri": "amqp://guest:guest@nowhere.invalid", "reconnect-delay": 30})
+    out["policy x"] = pol("px", {"federation-upstream-set": "all"}, "exchanges", "^fx")
+    out["policy q"] = pol("pq", {"federation-upstream": "u1"}, "queues", "^fq")
+
+    up = connect(host, up_vh)
+    uch = up.channel()
+    dn = connect(host)
+    dch = dn.channel()
+    uch.exchange_declare("fx", "topic")
+    uch.queue_declare("fq", durable=True)
+    dch.exchange_declare("fx", "topic")
+    dch.queue_declare("dq", durable=True)
+    dch.queue_bind("dq", "fx", "a.#")
+    dch.queue_bind("dq", "fx", "b", {"h": 1})
+    dch.queue_declare("fq", durable=True)
+
+    links = lambda: sorted(api(host, "GET", f"/api/federation-links/{VH}")[1],
+                           key=lambda l: (l.get("exchange", l.get("queue")), l["upstream"]))
+    running = lambda: sum(l["status"] == "running" for l in links())
+    up_bindings = lambda: sorted([b["source"], b["destination"], b["routing_key"], b["arguments"]]
+                                 for b in api(host, "GET", f"/api/bindings/{up_vh}")[1] if b["source"])
+    wait_for(lambda: running() == 2 and len(up_bindings()) == 3)
+    out["upstream queues"] = sorted([q["name"], q["durable"], q["arguments"]] for q in api(host, "GET", f"/api/queues/{up_vh}")[1])
+    out["upstream exchanges"] = sorted([x["name"], x["type"], x["durable"], x["internal"], x["auto_delete"], x["arguments"]]
+                                       for x in api(host, "GET", f"/api/exchanges/{up_vh}")[1] if x["name"] in ("fx",) or x["name"].startswith("federation"))
+    out["upstream bindings"] = up_bindings()
+    out["xfu declare"] = refused(lambda: uch.exchange_declare("xf1", "x-federation-upstream"))
+    uch = up.channel()
+    uch.basic_publish("fx", "a.b", b"hello", pika.BasicProperties(headers={"x": 1}, user_id="guest"))
+    uch.basic_publish("fx", "zzz", b"nope")
+    wait_for(lambda: api(host, "GET", f"/api/queues/{VH}/dq")[1].get("messages") == 1)
+    out["exchange messages"] = [[body, props.user_id, props.headers] for _, props, body in drain(dch, "dq")]
+    for i in range(3):
+        uch.basic_publish("", "fq", b"q%d" % i, pika.BasicProperties(headers={"CC": ["c"]} if i == 0 else None))
+    got = []
+    dch.basic_consume("fq", lambda ch, m, p, b: (got.append([b, p.headers]), ch.basic_ack(m.delivery_tag)))
+    deadline = time.time() + 15
+    while len(got) < 3 and time.time() < deadline:
+        dn.process_data_events(0.2)
+    out["queue messages"] = got
+
+    stat = []
+    # RabbitMQ adds a channel's message_stats once its stats timer fires.
+    for l in links():
+        lc = l.pop("local_channel", None)
+        stat.append(dict(l, id="<id>", timestamp=re.sub(r"\d", "0", l["timestamp"]),
+                         local_channel=lc and sorted(k for k in lc if k != "message_stats")))
+    out["links"] = stat
+    out["down"] = [l["upstream"] for l in api(host, "GET", "/api/federation-links/state/down")[1] if l["vhost"] == VH]
+    out["down vhost"] = [l["upstream"] for l in api(host, "GET", f"/api/federation-links/{VH}/state/down")[1]]
+    lid = [l for l in links() if l["upstream"] == "u1" and l.get("exchange") == "fx"][0]["id"]
+    out["restart"] = [api(host, "DELETE", f"/api/federation-links/vhost/{VH}/{i}/rabbit@{host}/restart")[0] for i in (lid, "zz")]
+    out["restart other node"] = api(host, "DELETE", f"/api/federation-links/vhost/{VH}/{lid}/rabbit@other/restart")[0]
+    # RabbitMQ lists connections once their first stats are emitted.
+    conns = lambda: sorted([c["type"], c["vhost"], c["user"], c["client_properties"].get("connection_name")]
+                           for c in api(host, "GET", "/api/connections")[1]
+                           if c["vhost"] in (VH, up_vh) and "Federation" in str(c["client_properties"].get("connection_name")))
+    out["connections"] = wait_for(lambda: len(conns()) >= 4 and conns())
+    out["exchange types"] = sorted(t["name"] for t in api(host, "GET", "/api/overview")[1]["exchange_types"] if t["name"] != "x-delayed-message")
+    dch.queue_delete("fq")
+    wait_for(lambda: all(l.get("queue") != "fq" for l in links()))
+    api(host, "DELETE", f"/api/policies/{VH}/px")
+    wait_for(lambda: not links())
+    wait_for(lambda: not [x for x in api(host, "GET", f"/api/exchanges/{up_vh}")[1] if x["name"].startswith("federation")])
+    out["upstream queues after"] = sorted(q["name"] for q in api(host, "GET", f"/api/queues/{up_vh}")[1])
+    for c in (up, dn):
+        c.close()
+    api(host, "DELETE", f"/api/vhosts/{up_vh}")
     return json.loads(json.dumps(out, default=str).replace(f"@{host}/", "@<host>/").replace(f"//{host}/", "//<host>/"))
 
 
