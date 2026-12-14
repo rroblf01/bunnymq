@@ -25,6 +25,12 @@
   consumer events for MQTT, STOMP, AMQP 1.0 and stream protocol clients, and
   events for operator policies, user limits and topic permissions, with
   RabbitMQ's headers.
+- Sample history in the management API: with `lengths_age`, `msg_rates_age`
+  or `data_rates_age` (and their `_incr`), `*_details` carry `samples`,
+  `avg` and `avg_rate`, as in RabbitMQ. Queues report
+  `messages_ready_details` and `messages_unacknowledged_details`, and the
+  UI charts show the broker's history instead of what the open page
+  sampled.
 
 ### Fixed
 

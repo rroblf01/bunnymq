@@ -8,6 +8,7 @@ import {
 import { fetchList, listControls, table, withLists, rate } from "./lists.js";
 import { queueLink, exchangeLink, chanLink, connLink, rateChart, queuedChart, stateTag, publishersTable, streamConsumersTable } from "./views.js";
 import { fmtRate } from "./core.js";
+import { HISTORY } from "./charts.js";
 
 const urlName = (n) => enc(n || "amq.default");
 const realName = (n) => (n === "amq.default" ? "" : n);
@@ -73,7 +74,7 @@ export const exchangeView = {
     const base = `exchanges/${enc(vhost)}/${urlName(name)}`;
     const isDefault = realName(name) === "";
     const [e, src, dst] = await Promise.all([
-      api(base),
+      api(`${base}?${HISTORY}`),
       isDefault ? [] : api(`${base}/bindings/source`),
       isDefault ? [] : api(`${base}/bindings/destination`),
     ]);
@@ -288,7 +289,7 @@ export const queueView = {
   async render(ctx) {
     const { vhost, name } = ctx.params;
     const base = `queues/${enc(vhost)}/${enc(name)}`;
-    const [q, bindings] = await Promise.all([api(base), api(`${base}/bindings`)]);
+    const [q, bindings] = await Promise.all([api(`${base}?${HISTORY}`), api(`${base}/bindings`)]);
     const stream = q.type === "stream";
     const streamMgmt = stream && ctx.state.streamMgmt;
     let pubs = [], scons = [];

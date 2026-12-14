@@ -4,7 +4,7 @@ import {
   api, enc, html, raw, fmtNum, fmtRate, fmtBytes, fmtDuration, fmtTime, tag, yes, props, kvTable,
   toast, run, confirmDialog, download,
 } from "./core.js";
-import { sample, chart, meter } from "./charts.js";
+import { sample, chart, meter, fromSamples, HISTORY } from "./charts.js";
 import { fetchList, listControls, table, withLists, rate } from "./lists.js";
 import { exchangesView, exchangeView, queuesView, queueView } from "./objects.js";
 import { adminRoutes } from "./admin.js";
@@ -34,14 +34,18 @@ export function rateChart(key, stats) {
   for (const [k] of rateSeries) if (typeof stats?.[k] === "number") counters[k] = stats[k];
   if (typeof stats?.publish_in === "number") counters.publish_in = stats.publish_in;
   if (typeof stats?.publish_out === "number") counters.publish_out = stats.publish_out;
-  sample(key, counters, { counters: true });
+  const details = Object.fromEntries(Object.keys(counters).map((k) => [k, stats[`${k}_details`]]));
+  if (!fromSamples(key, details, { counters: true })) sample(key, counters, { counters: true });
   const series = [...rateSeries, ["publish_in", "Publish (in)"], ["publish_out", "Publish (out)"]].filter(([k]) => k in counters);
   if (!series.length) return html`<div class="empty small">No message activity yet.</div>`;
   return chart(key, series, { rate: true });
 }
 
 export function queuedChart(key, obj) {
-  sample(key, { ready: obj.messages_ready || 0, unacked: obj.messages_unacknowledged || 0, total: obj.messages || 0 });
+  const details = { ready: obj.messages_ready_details, unacked: obj.messages_unacknowledged_details, total: obj.messages_details };
+  if (!fromSamples(key, details)) {
+    sample(key, { ready: obj.messages_ready || 0, unacked: obj.messages_unacknowledged || 0, total: obj.messages || 0 });
+  }
   return chart(key, [["ready", "Ready"], ["unacked", "Unacked"], ["total", "Total"]]);
 }
 
@@ -253,7 +257,7 @@ const connection = {
   title: (ctx) => `Connection ${ctx.params.name}`,
   async render(ctx) {
     const name = ctx.params.name;
-    const [c, channels] = await Promise.all([api(`connections/${enc(name)}`), api(`connections/${enc(name)}/channels`).catch(() => [])]);
+    const [c, channels] = await Promise.all([api(`connections/${enc(name)}?${HISTORY}`), api(`connections/${enc(name)}/channels`).catch(() => [])]);
     const p = c.client_properties || {};
     const stream = c.protocol === "stream" && ctx.state.streamMgmt;
     let pubs = [], cons = [];
@@ -304,7 +308,9 @@ const connection = {
 };
 
 function trafficChart(c) {
-  sample(`conn-${c.name}`, { recv: c.recv_oct || 0, send: c.send_oct || 0 }, { counters: true });
+  if (!fromSamples(`conn-${c.name}`, { recv: c.recv_oct_details, send: c.send_oct_details }, { counters: true })) {
+    sample(`conn-${c.name}`, { recv: c.recv_oct || 0, send: c.send_oct || 0 }, { counters: true });
+  }
   return chart(`conn-${c.name}`, [["recv", "From client (B/s)"], ["send", "To client (B/s)"]], { rate: true, wide: true });
 }
 

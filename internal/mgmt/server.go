@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/rroblf01/bunnymq/internal/auth"
 	"github.com/rroblf01/bunnymq/internal/broker"
@@ -31,7 +32,8 @@ type Server struct {
 	Log     *slog.Logger
 	Version string
 
-	rates rates
+	rates   rates
+	history history
 
 	// watermark is the memory high watermark setting changed by
 	// rabbitmqctl set_vm_memory_high_watermark, as {"relative": f} or
@@ -48,6 +50,7 @@ const userKey ctxKey = "user"
 func (s *Server) Handler() http.Handler {
 	rt := &router{s: s}
 	s.routes(rt)
+	s.startHistory()
 	mux := http.NewServeMux()
 	mux.Handle("/api/", rt)
 	mux.HandleFunc("GET /metrics", s.handleMetrics)
@@ -308,6 +311,11 @@ func (a netAddr) Network() string { return "tcp" }
 func (a netAddr) String() string  { return string(a) }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
+	if hw, ok := w.(*histWriter); ok {
+		hw.s.expandDetails(v, hw.params, time.Now().Unix())
+	} else {
+		stripDetails(v)
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
@@ -383,9 +391,9 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		},
 		"queue_totals": map[string]any{
 			"messages": ready + unacked, "messages_ready": ready, "messages_unacknowledged": unacked,
-			"messages_details":                map[string]any{"rate": s.rates.rate("overview/messages", uint64(ready+unacked))},
-			"messages_ready_details":          map[string]any{"rate": s.rates.rate("overview/ready", uint64(ready))},
-			"messages_unacknowledged_details": map[string]any{"rate": s.rates.rate("overview/unacked", uint64(unacked))},
+			"messages_details":                s.detail("overview/messages", uint64(ready+unacked)),
+			"messages_ready_details":          s.detail("overview/ready", uint64(ready)),
+			"messages_unacknowledged_details": s.detail("overview/unacked", uint64(unacked)),
 		},
 		"message_stats": s.stats("overview", map[string]uint64{
 			"publish": st.Published.Load(), "deliver_get": st.Delivered.Load(),

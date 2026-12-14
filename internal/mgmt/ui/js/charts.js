@@ -1,10 +1,39 @@
-// Small SVG time-series charts. History is kept in the page: each sampler
-// records counters at every refresh and derives per-second rates from them.
+// Small SVG time-series charts. The broker keeps the history: objects
+// fetched with HISTORY carry "samples" in their *_details, which become the
+// chart's points. Without them, each sampler records values at every refresh.
 
 import { html, raw, fmtNum, fmtRate } from "./core.js";
 
 const WINDOW_MS = 10 * 60 * 1000;
 const samplers = new Map();
+
+// HISTORY asks the API for ten minutes of samples, every five seconds.
+export const HISTORY = ["lengths", "msg_rates", "data_rates"].map((k) => `${k}_age=600&${k}_incr=5`).join("&");
+
+// fromSamples sets a chart's points from the broker's samples: details maps
+// series keys to *_details objects. Counters become per-second rates. It
+// returns false when the objects carry no samples.
+export function fromSamples(key, details, { counters = false } = {}) {
+  const entries = Object.entries(details).filter(([, d]) => Array.isArray(d?.samples) && d.samples.length > 1);
+  if (!entries.length) return false;
+  const byTime = new Map();
+  for (const [k, d] of entries) {
+    const s = [...d.samples].reverse(); // oldest first
+    s.forEach((p, i) => {
+      let v = p.sample;
+      if (counters) {
+        if (!i) return;
+        const dt = (p.timestamp - s[i - 1].timestamp) / 1000;
+        v = dt > 0 && p.sample >= s[i - 1].sample ? (p.sample - s[i - 1].sample) / dt : 0;
+      }
+      if (!byTime.has(p.timestamp)) byTime.set(p.timestamp, {});
+      byTime.get(p.timestamp)[k] = v;
+    });
+  }
+  const points = [...byTime.entries()].sort((a, b) => a[0] - b[0]).map(([t, v]) => ({ t, v }));
+  samplers.set(key, { points, last: null });
+  return true;
+}
 
 // sample records values for a chart key. Counters (cumulative totals) become
 // rates; gauges are stored as they are.

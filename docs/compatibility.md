@@ -425,7 +425,13 @@ defaults. Implemented endpoints:
 - `/metrics`, `/healthz`, `/readyz`
 
 List endpoints accept `page`, `page_size`, `name`, `use_regex`, `sort`,
-`sort_reverse` and `columns`, and return `message_stats` with rates. Parameters
+`sort_reverse` and `columns`, and return `message_stats` with rates. With
+`lengths_age`/`lengths_incr`, `msg_rates_age`/`msg_rates_incr` or
+`data_rates_age`/`data_rates_incr`, the `*_details` of the overview, vhosts,
+queues, exchanges and connections also carry `samples`, `avg` and
+`avg_rate`, from a history sampled every 5 seconds and kept as RabbitMQ's
+default retention policies keep it (a day for the overview and vhosts, an
+hour for the rest). Parameters
 other than `vhost-limits` answer empty lists; endpoints for features BunnyMQ
 lacks (federation, shovels) answer like a RabbitMQ node without the plugin.
 
@@ -482,8 +488,8 @@ It covers:
 
 The view refreshes every 5 seconds by default (configurable or off) without
 resetting forms being filled in, filters by virtual host, and follows the
-browser's light or dark preference. Charts show the last ten minutes sampled
-by the open page, rather than RabbitMQ's server-side sample history. The UI is
+browser's light or dark preference. Charts show the last ten minutes of the
+broker's sample history. The UI is
 not a copy of RabbitMQ's: pages and labels differ, and features BunnyMQ lacks
 (federation, shovels, tracing) are absent.
 

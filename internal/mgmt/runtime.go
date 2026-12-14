@@ -153,8 +153,8 @@ func (s *Server) connectionJSON(c broker.ConnectionInfo) map[string]any {
 	}
 	key := "c/" + c.Name()
 	out["recv_oct"], out["send_oct"], out["recv_cnt"], out["send_cnt"] = io.RecvOct, io.SendOct, io.RecvCnt, io.SendCnt
-	out["recv_oct_details"] = map[string]any{"rate": s.rates.rate(key+"/recv_oct", io.RecvOct)}
-	out["send_oct_details"] = map[string]any{"rate": s.rates.rate(key+"/send_oct", io.SendOct)}
+	out["recv_oct_details"] = s.detail(key+"/recv_oct", io.RecvOct)
+	out["send_oct_details"] = s.detail(key+"/send_oct", io.SendOct)
 	if name, ok := c.ClientProperties["connection_name"].(string); ok {
 		out["user_provided_name"] = name
 	}

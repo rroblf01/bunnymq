@@ -6,6 +6,7 @@
 
 import { api, session, html, esc, toast, run, ApiError, bindArgEditors } from "./core.js";
 import { routes } from "./views.js";
+import { HISTORY } from "./charts.js";
 
 const app = document.getElementById("app");
 const state = {
@@ -131,7 +132,7 @@ function renderShell() {
 }
 
 async function loadHeader() {
-  const [overview, vhosts] = await Promise.all([api("overview"), api("vhosts").catch(() => [])]);
+  const [overview, vhosts] = await Promise.all([api(`overview?${HISTORY}`), api(`vhosts?${HISTORY}`).catch(() => [])]);
   state.overview = overview;
   state.vhosts = vhosts;
   if (state.vhost && !vhosts.some((v) => v.name === state.vhost)) state.vhost = "";

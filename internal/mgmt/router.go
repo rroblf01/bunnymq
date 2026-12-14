@@ -69,6 +69,9 @@ func splitEscaped(escaped string) ([]string, bool) {
 }
 
 func (rt *router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if params := parseHistParams(r); params != nil {
+		w = &histWriter{ResponseWriter: w, s: rt.s, params: params}
+	}
 	parts, ok := splitEscaped(strings.TrimPrefix(r.URL.EscapedPath(), "/api/"))
 	if !ok {
 		notFound(w)
@@ -434,7 +437,7 @@ func (s *Server) stats(prefix string, counters map[string]uint64) map[string]any
 	out := make(map[string]any, len(counters)*2)
 	for name, v := range counters {
 		out[name] = v
-		out[name+"_details"] = map[string]any{"rate": s.rates.rate(prefix+"/"+name, v)}
+		out[name+"_details"] = s.detail(prefix+"/"+name, v)
 	}
 	return out
 }
