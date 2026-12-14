@@ -38,7 +38,10 @@ type NodeConfig struct {
 	// FormationWait is how long a node waits for the seed node before
 	// forming a cluster with the nodes it can reach (10 s).
 	FormationWait time.Duration
-	Logger        *slog.Logger
+	// JoinOnly makes a node with no state wait to join a cluster, never
+	// forming one (rabbitmqctl join_cluster).
+	JoinOnly bool
+	Logger   *slog.Logger
 }
 
 // Node is this broker's membership in a cluster.
@@ -158,7 +161,7 @@ func (n *Node) Start(ctx context.Context) error {
 	deadline := time.Now().Add(n.cfg.FormationWait)
 	for attempt := 0; ; attempt++ {
 		peers := n.peers()
-		if len(peers) == 0 {
+		if len(peers) == 0 && !n.cfg.JoinOnly {
 			return n.bootstrap()
 		}
 		reachable := []string{n.self}
@@ -183,7 +186,7 @@ func (n *Node) Start(ctx context.Context) error {
 		all := append(append([]string(nil), peers...), n.self)
 		slices.Sort(all)
 		slices.Sort(reachable)
-		if all[0] == n.self || (time.Now().After(deadline) && reachable[0] == n.self) {
+		if !n.cfg.JoinOnly && (all[0] == n.self || (time.Now().After(deadline) && reachable[0] == n.self)) {
 			return n.bootstrap()
 		}
 		if attempt%10 == 0 {

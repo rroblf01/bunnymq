@@ -39,6 +39,11 @@ type Server struct {
 	// Federation runs the federation links, when rabbitmq_federation is
 	// enabled.
 	Federation *federation.Manager
+	// Cluster is set on a cluster member, and Control, when set, lets
+	// rabbitmqctl join or change a cluster.
+	Cluster   ClusterView
+	Control   ClusterControl
+	clusterMu sync.RWMutex
 
 	rates   rates
 	history history
@@ -300,6 +305,8 @@ func (s *Server) TrustedHandler() http.Handler {
 	rt.handle(http.MethodPost, "cli/authenticate", accessAdmin, s.handleCLIAuthenticate)
 	rt.handle(http.MethodPut, "cli/alarm-limits", accessAdmin, s.handleCLIAlarmLimits)
 	rt.handle(http.MethodGet, "cli/alarm-limits", accessAdmin, s.handleCLIWatermark)
+	rt.handle(http.MethodPost, "cli/join-cluster", accessAdmin, s.handleCLIJoinCluster)
+	rt.handle(http.MethodPost, "cli/forget-cluster-node", accessAdmin, s.handleCLIForgetClusterNode)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r = r.WithContext(context.WithValue(r.Context(), userKey, CLIUser))
 		if strings.HasPrefix(r.URL.Path, "/api/") {
@@ -373,11 +380,16 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 			a, c := q.Depth()
 			ready += a
 			unacked += c
-			consumers += len(q.Consumers())
+			if q.IsRemote() {
+				consumers += q.Info().Consumers
+			} else {
+				consumers += len(q.Consumers())
+			}
 		}
 		exchanges += len(v.Exchanges())
 	}
 	conns := s.visibleConnections(r)
+	peerConns, peerChannels := s.peerTotals(r)
 	st := b.Stats()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"management_version": s.Version, "rabbitmq_version": s.Version,
@@ -393,7 +405,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		"is_op_policy_updating_enabled": false,
 		"exchange_types":                s.exchangeTypes(),
 		"object_totals": map[string]any{
-			"connections": len(conns), "channels": totalChannels(conns),
+			"connections": len(conns) + peerConns, "channels": totalChannels(conns) + peerChannels,
 			"exchanges": exchanges, "queues": queues, "consumers": consumers,
 		},
 		"queue_totals": map[string]any{
@@ -408,7 +420,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		}),
 		"churn_rates":               map[string]any{},
 		"statistics_db_event_queue": 0,
-		"listeners":                 s.listeners(),
+		"listeners":                 s.clusterListeners(r),
 		"contexts":                  s.contexts(),
 	})
 }
@@ -999,7 +1011,7 @@ func (s *Server) handleVHostChannels(w http.ResponseWriter, r *http.Request) {
 		notFound(w)
 		return
 	}
-	writeList(w, r, s.channels(r))
+	s.writeClusterList(w, r, s.channels(r))
 }
 
 // handleMetrics serves the same RabbitMQ-style metrics as the Prometheus

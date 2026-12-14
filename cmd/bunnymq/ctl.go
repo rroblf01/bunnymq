@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -744,6 +745,29 @@ func runRabbitmqctl(argv []string) {
 		}
 		x.do(http.MethodDelete, path, nil, nil)
 		x.o.info("Queue was successfully deleted with %s messages", formatValue(q["messages"]))
+	case "join_cluster":
+		x.need(1, "join_cluster [--disc|--ram] <existing_cluster_member>")
+		target := x.arg(len(x.o.args) - 1)
+		if !strings.Contains(target, "@") {
+			target = "rabbit@" + target
+		}
+		x.o.info("Clustering node %s with %s", x.node, target)
+		x.do(http.MethodPost, "/api/cli/join-cluster", map[string]any{"node": target}, nil)
+	case "forget_cluster_node":
+		x.need(1, "forget_cluster_node [--offline] <existing_cluster_member_node>")
+		target := x.arg(len(x.o.args) - 1)
+		if !strings.Contains(target, "@") {
+			target = "rabbit@" + target
+		}
+		x.o.info("Removing node %s from the cluster", target)
+		x.do(http.MethodPost, "/api/cli/forget-cluster-node", map[string]any{"node": target}, nil)
+	case "stop_app":
+		// The node keeps serving: join_cluster does not need it stopped.
+		x.o.info("Stopping rabbit application on node %s ...", x.node)
+		x.do(http.MethodGet, "/api/overview", nil, nil)
+	case "start_app":
+		x.o.info("Starting node %s ...", x.node)
+		x.do(http.MethodGet, "/api/overview", nil, nil)
 	case "set_cluster_name":
 		x.need(1, "set_cluster_name <name>")
 		x.o.info("Setting cluster name to %s ...", x.arg(1))
@@ -796,9 +820,8 @@ func runRabbitmqctl(argv []string) {
 
 func (x *cli) unsupported(cmd string) {
 	switch cmd {
-	case "join_cluster", "forget_cluster_node", "update_cluster_nodes", "change_cluster_node_type",
-		"reset", "force_reset", "stop_app", "start_app", "rename_cluster_node", "eval":
-		fail(exitUsage, "'%s' is not supported by BunnyMQ, which runs as a single node", cmd)
+	case "update_cluster_nodes", "change_cluster_node_type", "reset", "force_reset", "rename_cluster_node", "eval":
+		fail(exitUsage, "'%s' is not supported by BunnyMQ", cmd)
 	}
 	usageError(x.o, fmt.Sprintf("command '%s' not found", cmd))
 }
@@ -956,6 +979,8 @@ func (x *cli) printListeners(v any) {
 
 func listenerPurpose(proto string) string {
 	switch proto {
+	case "clustering":
+		return "inter-node and CLI tool communication"
 	case "amqp":
 		return "AMQP 0-9-1 and AMQP 1.0"
 	case "amqp/ssl":
@@ -1006,25 +1031,91 @@ func lookupPath(m map[string]any, keys ...string) any {
 func (x *cli) clusterStatus() {
 	sd := x.fetchStatus()
 	ov := sd.overview
-	node := formatValue(ov["node"])
+	var nodes []map[string]any
+	x.do(http.MethodGet, "/api/nodes", nil, &nodes)
+	var all, running []string
+	cores := map[string]any{}
+	versions := map[string]any{}
+	maintenance := map[string]any{}
+	var alarms []any
+	for _, n := range nodes {
+		name := formatValue(n["name"])
+		all = append(all, name)
+		if up, _ := n["running"].(bool); !up {
+			continue
+		}
+		running = append(running, name)
+		cores[name] = n["processors"]
+		versions[name] = map[string]any{"rabbitmq_version": ov["rabbitmq_version"], "rabbitmq_name": "RabbitMQ", "erlang_version": "none"}
+		maintenance[name] = "not under maintenance"
+		alarms = append(alarms, alarmObjects(n)...)
+	}
+	if len(all) == 0 {
+		node := formatValue(ov["node"])
+		all, running = []string{node}, []string{node}
+		cores[node] = runtime.NumCPU()
+	}
+	slices.Sort(all)
+	slices.Sort(running)
+	// Each node's listeners, by port as RabbitMQ lists them.
+	listeners := map[string][]map[string]any{}
+	for _, l := range anyList(ov["listeners"]) {
+		m, _ := l.(map[string]any)
+		node := formatValue(m["node"])
+		listeners[node] = append(listeners[node], map[string]any{"node": node, "port": m["port"], "protocol": m["protocol"],
+			"interface": "[" + strings.Trim(formatValue(m["ip_address"]), "[]") + "]", "purpose": listenerPurpose(formatValue(m["protocol"]))})
+	}
+	for _, ls := range listeners {
+		slices.SortStableFunc(ls, func(a, b map[string]any) int {
+			return strings.Compare(formatValue(a["port"]), formatValue(b["port"]))
+		})
+	}
+	if alarms == nil {
+		alarms = []any{}
+	}
 	if x.o.json() {
+		ls := map[string]any{}
+		for n, l := range listeners {
+			ls[n] = l
+		}
 		writeJSONOut(map[string]any{
-			"cluster_name": ov["cluster_name"], "disk_nodes": []string{node}, "ram_nodes": []string{},
-			"running_nodes": []string{node}, "alarms": alarmObjects(sd.node), "network_partitions": map[string]any{},
-			"listeners": map[string]any{node: ov["listeners"]}, "versions": map[string]any{node: map[string]any{"rabbitmq_version": ov["rabbitmq_version"]}},
+			"cluster_name": ov["cluster_name"], "cluster_tags": []any{}, "disk_nodes": all,
+			"running_nodes": running, "alarms": alarms, "partitions": map[string]any{},
+			"listeners": ls, "versions": versions, "cpu_cores": cores, "maintenance_status": maintenance,
+			"feature_flags": []any{},
 		})
 		return
 	}
 	x.o.info("Cluster status of node %s ...", x.node)
-	fmt.Printf("Basics\n\nCluster name: %s\nTotal CPU cores available cluster-wide: %d\n\nDisk Nodes\n\n%s\n\nRunning Nodes\n\n%s\n\n"+
-		"Versions\n\n%s: RabbitMQ %s (BunnyMQ)\n\nAlarms\n\n%s\n\nNetwork Partitions\n\n(none)\n\nListeners\n\n",
-		formatValue(ov["cluster_name"]), runtime.NumCPU(), node, node, node, formatValue(ov["rabbitmq_version"]), alarmSection(sd.node))
-	for _, l := range anyList(ov["listeners"]) {
-		m, _ := l.(map[string]any)
-		fmt.Printf("Node: %s, interface: [%s], port: %s, protocol: %s, purpose: %s\n", node,
-			strings.Trim(formatValue(m["ip_address"]), "[]"), formatValue(m["port"]), formatValue(m["protocol"]), listenerPurpose(formatValue(m["protocol"])))
+	total := 0
+	for _, c := range cores {
+		n, _ := strconv.Atoi(formatValue(c))
+		total += n
 	}
-	fmt.Println("\nFeature flags\n\nFlag: implicit_default_bindings, state: enabled\nFlag: quorum_queue, state: enabled")
+	var b strings.Builder
+	fmt.Fprintf(&b, "Basics\n\nCluster name: %s\nTotal CPU cores available cluster-wide: %d\n\nCluster Tags\n\n(none)\n\n",
+		formatValue(ov["cluster_name"]), total)
+	fmt.Fprintf(&b, "Disk Nodes\n\n%s\n\nRunning Nodes\n\n%s\n\nVersions\n\n", strings.Join(all, "\n"), strings.Join(running, "\n"))
+	for _, n := range running {
+		fmt.Fprintf(&b, "%s: RabbitMQ %s (BunnyMQ)\n", n, formatValue(ov["rabbitmq_version"]))
+	}
+	b.WriteString("\nCPU Cores\n\n")
+	for _, n := range running {
+		fmt.Fprintf(&b, "Node: %s, available CPU cores: %s\n", n, formatValue(cores[n]))
+	}
+	b.WriteString("\nMaintenance status\n\n")
+	for _, n := range running {
+		fmt.Fprintf(&b, "Node: %s, status: not under maintenance\n", n)
+	}
+	fmt.Fprintf(&b, "\nAlarms\n\n%s\n\nNetwork Partitions\n\n(none)\n\nListeners\n\n", alarmSection(sd.node))
+	for _, n := range running {
+		for _, m := range listeners[n] {
+			fmt.Fprintf(&b, "Node: %s, interface: %s, port: %s, protocol: %s, purpose: %s\n", n,
+				formatValue(m["interface"]), formatValue(m["port"]), formatValue(m["protocol"]), m["purpose"])
+		}
+	}
+	b.WriteString("\nFeature flags\n\nFlag: implicit_default_bindings, state: enabled\nFlag: quorum_queue, state: enabled\n")
+	fmt.Print(b.String())
 }
 
 // ---- rabbitmq-diagnostics ----

@@ -363,10 +363,18 @@ func (s *Server) queueJSON(v *broker.VHost, q *broker.Queue) map[string]any {
 		util = 1.0
 	}
 	key := "q/" + v.Name + "/" + q.Name
+	node, state := s.node(), "running"
+	if q.Home != "" {
+		node = q.Home
+	}
+	if !q.Running() {
+		// Its node is down.
+		state = "down"
+	}
 	out := map[string]any{
-		"name": q.Name, "vhost": v.Name, "node": s.node(),
+		"name": q.Name, "vhost": v.Name, "node": node,
 		"durable": q.Durable, "auto_delete": q.AutoDelete, "exclusive": q.Exclusive,
-		"arguments": nonNilTable(q.Args), "type": qt, "state": "running",
+		"arguments": nonNilTable(q.Args), "type": qt, "state": state,
 		"messages":                        info.Ready + info.Unacked,
 		"messages_ready":                  info.Ready,
 		"messages_unacknowledged":         info.Unacked,
@@ -452,7 +460,12 @@ func (s *Server) handleQueueGetInfo(w http.ResponseWriter, r *http.Request) {
 		notFound(w)
 		return
 	}
-	writeJSON(w, http.StatusOK, s.queueJSON(v, q))
+	out := s.queueJSON(v, q)
+	if out["state"] == "down" {
+		// The queue's own page says so differently, as in RabbitMQ.
+		out["state"] = "stopped"
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 // handleQueuePut declares a queue. As in RabbitMQ's HTTP API, durable

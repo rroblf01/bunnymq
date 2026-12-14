@@ -195,7 +195,7 @@ func (s *Server) handleConnections(w http.ResponseWriter, r *http.Request) {
 	for _, c := range s.visibleConnections(r) {
 		out = append(out, s.connectionJSON(c))
 	}
-	writeList(w, r, out)
+	s.writeClusterList(w, r, out)
 }
 
 func (s *Server) findConnection(r *http.Request) (broker.ConnectionInfo, bool) {
@@ -211,7 +211,9 @@ func (s *Server) findConnection(r *http.Request) (broker.ConnectionInfo, bool) {
 func (s *Server) handleConnectionGet(w http.ResponseWriter, r *http.Request) {
 	c, ok := s.findConnection(r)
 	if !ok {
-		notFound(w)
+		if !s.forwardToPeers(w, r) {
+			notFound(w)
+		}
 		return
 	}
 	writeJSON(w, http.StatusOK, s.connectionJSON(c))
@@ -222,7 +224,9 @@ func (s *Server) handleConnectionGet(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleConnectionDelete(w http.ResponseWriter, r *http.Request) {
 	c, ok := s.findConnection(r)
 	if !ok {
-		notFound(w)
+		if !s.forwardToPeers(w, r) {
+			notFound(w)
+		}
 		return
 	}
 	if !s.Broker.CloseConnection(c.ID, r.Header.Get("X-Reason")) {
@@ -263,7 +267,7 @@ func (s *Server) channels(r *http.Request) []map[string]any {
 }
 
 func (s *Server) handleChannels(w http.ResponseWriter, r *http.Request) {
-	writeList(w, r, s.channels(r))
+	s.writeClusterList(w, r, s.channels(r))
 }
 
 func (s *Server) handleChannelGet(w http.ResponseWriter, r *http.Request) {
@@ -273,13 +277,17 @@ func (s *Server) handleChannelGet(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	notFound(w)
+	if !s.forwardToPeers(w, r) {
+		notFound(w)
+	}
 }
 
 func (s *Server) handleConnectionChannels(w http.ResponseWriter, r *http.Request) {
 	c, ok := s.findConnection(r)
 	if !ok {
-		notFound(w)
+		if !s.forwardToPeers(w, r) {
+			notFound(w)
+		}
 		return
 	}
 	out := []map[string]any{}
@@ -352,7 +360,7 @@ func (s *Server) handleConsumers(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	writeList(w, r, out)
+	s.writeClusterList(w, r, out)
 }
 
 // ---- node, cluster and health ----
@@ -381,7 +389,7 @@ func (s *Server) nodeJSON() map[string]any {
 		"rabbitmq_version": s.Version, "erlang_version": "none", "erlang_full_version": "none (BunnyMQ is written in Go)",
 		"crypto_lib_version": "Go " + runtime.Version(), "os_pid": strconv.Itoa(os.Getpid()),
 		"mem_calculation_strategy": "rss", "db_dir": s.Config.DataDir, "net_ticktime": 60,
-		"config_files": []string{}, "log_files": []string{"<stdout>"}, "cluster_links": []any{},
+		"config_files": []string{}, "log_files": []string{"<stdout>"}, "cluster_links": s.clusterLinks(),
 		"contexts": s.contexts(),
 		"auth_mechanisms": []map[string]any{
 			{"name": "PLAIN", "description": "SASL PLAIN authentication mechanism", "enabled": true},
@@ -398,11 +406,19 @@ func rss(m *runtime.MemStats) uint64 {
 }
 
 func (s *Server) handleNodes(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, []map[string]any{s.nodeJSON()})
+	writeJSON(w, http.StatusOK, s.clusterNodes(r))
 }
 
 func (s *Server) handleNodeGet(w http.ResponseWriter, r *http.Request) {
 	if r.PathValue("node") != s.node() {
+		if !isLocal(r) {
+			for _, n := range s.clusterNodes(r) {
+				if n["name"] == r.PathValue("node") {
+					writeJSON(w, http.StatusOK, n)
+					return
+				}
+			}
+		}
 		notFound(w)
 		return
 	}
@@ -411,7 +427,9 @@ func (s *Server) handleNodeGet(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleNodeMemory(w http.ResponseWriter, r *http.Request) {
 	if r.PathValue("node") != s.node() {
-		notFound(w)
+		if !s.forwardToNode(w, r, r.PathValue("node")) {
+			notFound(w)
+		}
 		return
 	}
 	var m runtime.MemStats

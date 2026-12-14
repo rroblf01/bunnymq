@@ -36,7 +36,7 @@ const (
 	mCancel    = "q.cancel"    // cast to the queue's node: cid, ids to release
 	mGet       = "q.get"       // call: basic.get
 	mPurge     = "q.purge"     // call
-	mStatus    = "q.status"    // call: counters and consumers
+	mStatus    = "q.status"    // call: every queue's counters and consumers
 )
 
 // Settlement operations.
@@ -69,6 +69,17 @@ type remote struct {
 	// they hold from basic.get.
 	homed map[homedKey]*remoteConsumer
 	gets  map[string]map[getKey]struct{}
+
+	// statuses caches, by node, the counters of the queues it holds.
+	statuses map[string]*nodeStatus
+}
+
+// nodeStatus is the counters of the queues one node holds, fetched at once.
+type nodeStatus struct {
+	mu     sync.Mutex
+	at     time.Time
+	ok     bool
+	queues map[string]queueStatus // by vhost and name
 }
 
 type homedKey struct {
@@ -89,8 +100,14 @@ type pendingPublish struct {
 // SetPeers links the broker to the other nodes, so that it can use the
 // queues they hold and serve its own to them.
 func (b *Broker) SetPeers(p Peers) {
+	if p == nil {
+		b.mu.Lock()
+		b.remote = nil
+		b.mu.Unlock()
+		return
+	}
 	r := &remote{b: b, p: p, proxies: map[uint64]*proxy{}, pending: map[uint64]pendingPublish{},
-		homed: map[homedKey]*remoteConsumer{}, gets: map[string]map[getKey]struct{}{}}
+		homed: map[homedKey]*remoteConsumer{}, gets: map[string]map[getKey]struct{}{}, statuses: map[string]*nodeStatus{}}
 	p.HandleCast(mPublish, r.onPublish)
 	p.HandleCast(mPublished, r.onPublished)
 	p.HandleCall(mConsume, r.onConsume)
@@ -412,19 +429,20 @@ type queueStatus struct {
 	IdleSince                 time.Time
 }
 
-func (r *remote) onStatus(_ string, req []byte) ([]byte, error) {
-	var gr getRequest
-	if err := json.Unmarshal(req, &gr); err != nil {
-		return nil, err
+func (r *remote) onStatus(string, []byte) ([]byte, error) {
+	out := map[string]queueStatus{}
+	for _, v := range r.b.VHosts() {
+		for _, q := range v.Queues() {
+			if q.remote != nil {
+				continue
+			}
+			i := q.Info()
+			out[v.Name+"\x00"+q.Name] = queueStatus{Ready: i.Ready, Unacked: i.Unacked, ReadyBytes: i.ReadyBytes,
+				UnackedBytes: i.UnackedBytes, ReadyRAM: i.ReadyRAM, Paged: i.Paged, ReadyRAMBytes: i.ReadyRAMBytes,
+				PagedBytes: i.PagedBytes, Consumers: i.Consumers, Stats: i.Stats, IdleSince: i.IdleSince}
+		}
 	}
-	q, qerr := r.homeQueue(gr.VHost, gr.Queue)
-	if qerr != nil {
-		return nil, qerr
-	}
-	i := q.Info()
-	return json.Marshal(queueStatus{Ready: i.Ready, Unacked: i.Unacked, ReadyBytes: i.ReadyBytes,
-		UnackedBytes: i.UnackedBytes, ReadyRAM: i.ReadyRAM, Paged: i.Paged, ReadyRAMBytes: i.ReadyRAMBytes,
-		PagedBytes: i.PagedBytes, Consumers: i.Consumers, Stats: i.Stats, IdleSince: i.IdleSince})
+	return json.Marshal(out)
 }
 
 // remoteConsumer stands, on a queue's node, for a consumer of another node.
@@ -504,11 +522,6 @@ type remoteQueue struct {
 
 	// proxies are the local consumers, guarded by the queue's lock.
 	proxies map[*Consumer]*proxy
-
-	statusMu sync.Mutex
-	status   queueStatus
-	statusAt time.Time
-	statusOK bool
 }
 
 // newRemoteQueue makes the stand-in of a queue held by home.
@@ -740,29 +753,33 @@ func (rq *remoteQueue) purge(q *Queue) int {
 	return n
 }
 
-// queueStatus fetches the queue's counters, reusing them for a moment so
-// that listing many queues does not ask for each many times.
+// queueStatus returns the queue's counters. Those of every queue of its
+// node are fetched at once and reused for a moment, so that listing many
+// queues costs one call per node.
 func (rq *remoteQueue) queueStatus(q *Queue) (queueStatus, bool) {
-	rq.statusMu.Lock()
-	defer rq.statusMu.Unlock()
-	if time.Since(rq.statusAt) < 500*time.Millisecond {
-		return rq.status, rq.statusOK
+	r := rq.r
+	r.mu.Lock()
+	ns := r.statuses[rq.home]
+	if ns == nil {
+		ns = &nodeStatus{}
+		r.statuses[rq.home] = ns
 	}
-	rq.statusAt = time.Now()
-	rq.statusOK = false
-	if !rq.r.p.Connected(rq.home) {
-		return queueStatus{}, false
+	r.mu.Unlock()
+	ns.mu.Lock()
+	defer ns.mu.Unlock()
+	if time.Since(ns.at) >= 500*time.Millisecond {
+		ns.at, ns.ok, ns.queues = time.Now(), false, nil
+		if r.p.Connected(rq.home) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			out, err := r.p.Call(ctx, rq.home, mStatus, nil)
+			cancel()
+			if err == nil && json.Unmarshal(out, &ns.queues) == nil {
+				ns.ok = true
+			}
+		}
 	}
-	out, err := rq.call(q, mStatus, getRequest{VHost: q.VHost.Name, Queue: q.Name})
-	if err != nil {
-		return queueStatus{}, false
-	}
-	var st queueStatus
-	if json.Unmarshal(out, &st) != nil {
-		return queueStatus{}, false
-	}
-	rq.status, rq.statusOK = st, true
-	return st, true
+	st, ok := ns.queues[q.VHost.Name+"\x00"+q.Name]
+	return st, ok && ns.ok
 }
 
 // Running reports whether the queue can be used: it is on this node, or its

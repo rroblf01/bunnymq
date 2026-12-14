@@ -11,10 +11,13 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/rroblf01/bunnymq/internal/broker"
 	"github.com/rroblf01/bunnymq/internal/cluster"
 	"github.com/rroblf01/bunnymq/internal/config"
+	"github.com/rroblf01/bunnymq/internal/mgmt"
 	"github.com/rroblf01/bunnymq/internal/raft"
 )
 
@@ -101,7 +104,7 @@ func dnsPeers(host string, logger *slog.Logger) []string {
 
 // startCluster links the broker to the other nodes and joins or forms the
 // cluster; it returns once the node is a member.
-func startCluster(ctx context.Context, cfg *config.Config, b *broker.Broker, logger *slog.Logger) (*cluster.Node, *cluster.Transport, error) {
+func startCluster(ctx context.Context, cfg *config.Config, b *broker.Broker, logger *slog.Logger, joinOnly bool) (*cluster.Node, *cluster.Transport, error) {
 	cookie, err := erlangCookie(cfg)
 	if err != nil {
 		return nil, nil, err
@@ -116,7 +119,7 @@ func startCluster(ctx context.Context, cfg *config.Config, b *broker.Broker, log
 		return nil, nil, err
 	}
 	node := cluster.NewNode(cluster.NodeConfig{Transport: tr, Storage: st, Metadata: b.StateMachine(),
-		Discover: discoverPeers(cfg, logger), Logger: logger})
+		Discover: discoverPeers(cfg, logger), JoinOnly: joinOnly, Logger: logger})
 	// The broker replicates its metadata and reaches the other nodes'
 	// queues from now on, before the log is applied.
 	b.SetReplicator(node)
@@ -125,6 +128,13 @@ func startCluster(ctx context.Context, cfg *config.Config, b *broker.Broker, log
 	if err := node.Start(ctx); err != nil {
 		node.Stop()
 		tr.Close()
+		st.Close()
+		b.SetReplicator(nil)
+		b.SetPeers(nil)
+		if joinOnly {
+			// Leave no state that would make the node a member on restart.
+			_ = os.RemoveAll(filepath.Join(cfg.DataDir, "raft"))
+		}
 		return nil, nil, err
 	}
 	for _, m := range node.Members() {
@@ -137,4 +147,77 @@ func startCluster(ctx context.Context, cfg *config.Config, b *broker.Broker, log
 	b.DropQueuesOf(cfg.NodeName)
 	logger.Info("cluster member", "members", node.Members(), "leader", node.Leader())
 	return node, tr, nil
+}
+
+// clusterView is the management API's view of the cluster.
+type clusterView struct {
+	n *cluster.Node
+	t *cluster.Transport
+}
+
+func (c clusterView) Self() string      { return c.n.Self() }
+func (c clusterView) Members() []string { return c.n.Members() }
+func (c clusterView) Running() []string { return c.n.Running() }
+
+func (c clusterView) Call(ctx context.Context, node, method string, req []byte) ([]byte, error) {
+	return c.t.Call(ctx, node, method, req)
+}
+
+func (c clusterView) HandleCall(method string, fn func(string, []byte) ([]byte, error)) {
+	c.t.HandleCall(method, fn)
+}
+
+// clusterControl joins and changes the cluster for rabbitmqctl.
+type clusterControl struct {
+	ctx    context.Context
+	cfg    *config.Config
+	b      *broker.Broker
+	logger *slog.Logger
+
+	mu   sync.Mutex
+	node *cluster.Node
+	tr   *cluster.Transport
+}
+
+// Join makes this standalone node a member of node's cluster, taking the
+// cluster's state in place of its own, as join_cluster does.
+func (c *clusterControl) Join(node string) (mgmt.ClusterView, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.node != nil {
+		return nil, errors.New("the node is already clustered")
+	}
+	cfg := *c.cfg
+	cfg.PeerDiscovery, cfg.ClusterNodes = "classic_config", []string{node}
+	ctx, cancel := context.WithTimeout(c.ctx, time.Minute)
+	defer cancel()
+	n, tr, err := startCluster(ctx, &cfg, c.b, c.logger, true)
+	if err != nil {
+		return nil, fmt.Errorf("cannot join %s: %w", node, err)
+	}
+	c.node, c.tr = n, tr
+	return clusterView{n, tr}, nil
+}
+
+// Forget removes a member from the cluster.
+func (c *clusterControl) Forget(node string) error {
+	c.mu.Lock()
+	n := c.node
+	c.mu.Unlock()
+	if n == nil {
+		return errors.New("the node is not clustered")
+	}
+	ctx, cancel := context.WithTimeout(c.ctx, 30*time.Second)
+	defer cancel()
+	return n.Forget(ctx, node)
+}
+
+// stop leaves the cluster machinery on shutdown.
+func (c *clusterControl) stop() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.node != nil {
+		c.node.Stop()
+		c.tr.Close()
+	}
 }

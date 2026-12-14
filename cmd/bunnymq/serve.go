@@ -465,14 +465,17 @@ func runServe(cfgPath string) {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	var view mgmt.ClusterView
+	control := &clusterControl{ctx: ctx, cfg: cfg, b: b, logger: logger}
+	defer control.stop()
 	if clustered(cfg) {
-		node, tr, err := startCluster(ctx, cfg, b, logger)
+		node, tr, err := startCluster(ctx, cfg, b, logger, false)
 		if err != nil {
 			logger.Error("cannot join the cluster", "error", err)
 			os.Exit(1)
 		}
-		defer tr.Close()
-		defer node.Stop()
+		control.node, control.tr = node, tr
+		view = clusterView{node, tr}
 	}
 	b.StartAlarms(memLimit, cfg.DiskFreeLimitBytes(total), cfg.DataDir)
 	if cfg.ClusterName != "" {
@@ -612,7 +615,8 @@ func runServe(cfgPath string) {
 	serveHTTP("http/web-mqtt", cfg.WebMQTTListen, tlsCfg, wsHandler([]string{"mqtt", "mqttv3.1", "mqttv3.1.1"}, func(ws *websocket.Conn) {
 		mqttSrv.Serve(ws, bufio.NewReader(ws))
 	}))
-	m := &mgmt.Server{Broker: b, Config: cfg, Log: logger, Version: version, Shovels: shovels, Federation: fed}
+	m := &mgmt.Server{Broker: b, Config: cfg, Log: logger, Version: version, Shovels: shovels, Federation: fed, Cluster: view, Control: control}
+	m.ServePeers()
 	serveHTTP("http", cfg.MGMTListen, nil, m.Handler())
 	serveHTTP("http/prometheus", cfg.PrometheusListen, nil, m.PrometheusHandler())
 
