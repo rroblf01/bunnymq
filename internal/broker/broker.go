@@ -235,6 +235,9 @@ type Broker struct {
 	// remote serves and uses the queues of the other nodes.
 	repl   Replicator
 	remote *remote
+	// singletonWatchers are told when the node running the singletons
+	// may have changed.
+	singletonWatchers []func()
 }
 
 // ClusterName returns the cluster name reported by the management API.

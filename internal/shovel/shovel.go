@@ -36,12 +36,19 @@ type Manager struct {
 type key struct{ vhost, name string }
 
 // Register installs the shovel parameter component.
-func (m *Manager) Register() { m.Broker.RegisterParameterComponent(Component, m) }
+func (m *Manager) Register() {
+	m.Broker.RegisterParameterComponent(Component, m)
+	m.Broker.OnSingletonsMoved(m.Rebalance)
+}
 
 // Notify implements broker.ParameterHandler: it (re)starts the shovel.
 func (m *Manager) Notify(v *broker.VHost, name string, value json.RawMessage, user string) {
 	d, err := parseDefinition(value)
 	if err != nil {
+		return
+	}
+	if !m.Broker.RunsSingletons() {
+		// Another node of the cluster runs the shovels.
 		return
 	}
 	k := key{v.Name, name}
@@ -57,6 +64,31 @@ func (m *Manager) Notify(v *broker.VHost, name string, value json.RawMessage, us
 		old.stop()
 	}
 	go w.run()
+}
+
+// Rebalance starts the shovels when this node runs them and stops them
+// when another does, as the cluster's members come and go.
+func (m *Manager) Rebalance() {
+	if !m.Broker.RunsSingletons() {
+		m.mu.Lock()
+		workers := m.workers
+		m.workers = map[key]*worker{}
+		m.mu.Unlock()
+		for _, w := range workers {
+			w.stop()
+		}
+		return
+	}
+	for _, v := range m.Broker.VHosts() {
+		for _, p := range v.Parameters(Component) {
+			m.mu.Lock()
+			_, running := m.workers[key{v.Name, p.Name}]
+			m.mu.Unlock()
+			if !running {
+				m.Notify(v, p.Name, p.Value, broker.InternalActor)
+			}
+		}
+	}
 }
 
 // NotifyClear implements broker.ParameterHandler: it stops the shovel.

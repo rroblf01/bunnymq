@@ -62,6 +62,7 @@ func (m *Manager) Register() {
 		m.Broker.RegisterParameterComponent(c, component{m, c})
 	}
 	m.Broker.Watch(m.onChange)
+	m.Broker.OnSingletonsMoved(m.Start)
 	go m.loop()
 }
 
@@ -162,7 +163,8 @@ type desired struct {
 
 func (m *Manager) reconcile(vhost string) {
 	want := map[linkKey]desired{}
-	if v, ok := m.Broker.VHost(vhost); ok {
+	// In a cluster one node runs the links.
+	if v, ok := m.Broker.VHost(vhost); ok && m.Broker.RunsSingletons() {
 		m.desiredLinks(v, want)
 	}
 	m.mu.Lock()

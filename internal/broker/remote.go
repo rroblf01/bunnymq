@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -1021,7 +1022,41 @@ func (b *Broker) DropQueuesOf(node string) {
 	}()
 }
 
+// RunsSingletons reports whether this node runs what a cluster runs once
+// (dynamic shovels, federation links): the first running member does.
+func (b *Broker) RunsSingletons() bool {
+	r := b.replicator()
+	if r == nil {
+		return true
+	}
+	m, ok := r.(interface{ Running() []string })
+	if !ok {
+		return true
+	}
+	running := m.Running()
+	slices.Sort(running)
+	return len(running) == 0 || running[0] == r.Self()
+}
+
+// OnSingletonsMoved registers fn, called when the node that runs the
+// singletons may have changed, as nodes come and go.
+func (b *Broker) OnSingletonsMoved(fn func()) {
+	b.mu.Lock()
+	b.singletonWatchers = append(b.singletonWatchers, fn)
+	b.mu.Unlock()
+}
+
+func (b *Broker) singletonsMoved() {
+	b.mu.RLock()
+	fns := slices.Clone(b.singletonWatchers)
+	b.mu.RUnlock()
+	for _, fn := range fns {
+		fn()
+	}
+}
+
 func (r *remote) peerChanged(node string, up bool) {
+	go r.b.singletonsMoved()
 	if up {
 		return
 	}
