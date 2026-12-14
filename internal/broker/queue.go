@@ -95,6 +95,8 @@ type Queue struct {
 	// Kind is the type shown for queues a protocol plugin declares with a
 	// type of its own (rabbit_mqtt_qos0_queue); empty means Opts.QueueType.
 	Kind string
+	// Home is the node the queue lives on in a cluster.
+	Home string
 	// softLimit, when positive, drops the oldest ready messages beyond it:
 	// RabbitMQ's MQTT QoS 0 queue drops messages for a client that does not
 	// keep up (mqtt.mailbox_soft_limit).

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/rroblf01/bunnymq/internal/auth"
 	"github.com/rroblf01/bunnymq/internal/model"
 	"github.com/rroblf01/bunnymq/internal/store"
 )
@@ -28,6 +29,26 @@ func (b *Broker) SetReplicator(r Replicator) {
 	b.mu.Lock()
 	b.repl = r
 	b.mu.Unlock()
+	if b.auth == nil {
+		return
+	}
+	if r == nil {
+		b.auth.SetReplicator(nil)
+		return
+	}
+	b.auth.SetReplicator(func(m auth.Mutation) (auth.Outcome, error) {
+		res, err := b.execResult(&command{Op: opAuth, Auth: &m})
+		if err != nil {
+			return auth.Outcome{}, err
+		}
+		if res.Auth == nil {
+			if err := res.err(); err != nil {
+				return auth.Outcome{}, err
+			}
+			return auth.Outcome{}, nil
+		}
+		return *res.Auth, nil
+	})
 }
 
 // Clustered reports whether the broker replicates its metadata.
@@ -65,6 +86,7 @@ const (
 	opLimits          = "vhost.limits"
 	opTracing         = "vhost.tracing"
 	opClusterName     = "cluster.name"
+	opAuth            = "auth"
 )
 
 // command is one replicated metadata change. Its fields are shared by the
@@ -93,14 +115,14 @@ type command struct {
 	ToExchange bool   `json:"to_exchange,omitempty"`
 	Key        string `json:"key,omitempty"`
 
-	Metadata  *VHostMetadata    `json:"metadata,omitempty"`
-	Policy    *wirePolicy       `json:"policy,omitempty"`
-	Operator  bool              `json:"operator,omitempty"`
-	Component string            `json:"component,omitempty"`
-	Value     json.RawMessage   `json:"value,omitempty"`
-	Limits    map[string]int64  `json:"limits,omitempty"`
-	On        bool              `json:"on,omitempty"`
-	Extra     map[string]string `json:"extra,omitempty"`
+	Metadata  *VHostMetadata   `json:"metadata,omitempty"`
+	Policy    *wirePolicy      `json:"policy,omitempty"`
+	Operator  bool             `json:"operator,omitempty"`
+	Component string           `json:"component,omitempty"`
+	Value     json.RawMessage  `json:"value,omitempty"`
+	Limits    map[string]int64 `json:"limits,omitempty"`
+	On        bool             `json:"on,omitempty"`
+	Auth      *auth.Mutation   `json:"auth,omitempty"`
 }
 
 // wireTable carries a table in its typed binary form, so that its values
@@ -142,6 +164,8 @@ type result struct {
 	Text     string   `json:"text,omitempty"`
 	Limit    bool     `json:"limit,omitempty"`
 	Problems []string `json:"problems,omitempty"`
+	// Auth is the outcome of a change to the users.
+	Auth *auth.Outcome `json:"auth,omitempty"`
 }
 
 const (
@@ -227,28 +251,30 @@ func init() {
 // exec performs a metadata command: directly on a single node, and through
 // the replicated log in a cluster, where every node applies it.
 func (b *Broker) exec(c *command) error {
-	c.Origin = b.self()
-	data, err := json.Marshal(c)
+	res, err := b.execResult(c)
 	if err != nil {
-		return err
-	}
-	r := b.replicator()
-	if r == nil {
-		var res result
-		if err := json.Unmarshal(b.ApplyCommand(data), &res); err != nil {
-			return err
-		}
-		return res.err()
-	}
-	out, err := r.Propose(context.Background(), data)
-	if err != nil {
-		return timeoutError(c, b.self(), err)
-	}
-	var res result
-	if err := json.Unmarshal(out, &res); err != nil {
 		return err
 	}
 	return res.err()
+}
+
+func (b *Broker) execResult(c *command) (result, error) {
+	c.Origin = b.self()
+	data, err := json.Marshal(c)
+	if err != nil {
+		return result{}, err
+	}
+	var out []byte
+	if r := b.replicator(); r == nil {
+		out = b.ApplyCommand(data)
+	} else if out, err = r.Propose(context.Background(), data); err != nil {
+		return result{}, timeoutError(c, b.self(), err)
+	}
+	var res result
+	if err := json.Unmarshal(out, &res); err != nil {
+		return result{}, err
+	}
+	return res, nil
 }
 
 // timeoutError is the error a command that could not be committed fails
@@ -275,6 +301,13 @@ func (b *Broker) ApplyCommand(data []byte) []byte {
 	var res result
 	if err := json.Unmarshal(data, &c); err != nil {
 		res = resultOf(fmt.Errorf("broker: bad command: %w", err))
+	} else if c.Op == opAuth && c.Auth != nil {
+		if b.auth == nil {
+			res = resultOf(errors.New("broker: no user store"))
+		} else {
+			o := b.auth.Apply(*c.Auth)
+			res.Auth = &o
+		}
 	} else if h, ok := ops[c.Op]; !ok {
 		res = resultOf(fmt.Errorf("broker: unknown command %q", c.Op))
 	} else {

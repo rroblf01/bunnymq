@@ -377,6 +377,31 @@ func (g *Group) process() error {
 	return nil
 }
 
+// TakeSnapshot compacts the log into a snapshot of the state machine now,
+// rather than after SnapshotEvery entries. A new member then receives the
+// state as a snapshot rather than as the log.
+func (g *Group) TakeSnapshot(ctx context.Context) error {
+	errc := make(chan error, 1)
+	err := g.call(ctx, func() {
+		if g.applied <= g.r.log.snapIndex() {
+			errc <- nil
+			return
+		}
+		errc <- g.snapshot()
+	})
+	if err != nil {
+		return err
+	}
+	select {
+	case err := <-errc:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-g.done:
+		return ErrStopped
+	}
+}
+
 func (g *Group) snapshot() error {
 	data, err := g.cfg.StateMachine.Snapshot()
 	if err != nil {

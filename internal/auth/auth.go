@@ -102,6 +102,12 @@ type Store struct {
 	chain      []chainEntry
 	idMu       sync.RWMutex
 	identities map[string]*Identity
+
+	// repl replicates the changes of a cluster member; replicated is set
+	// with it.
+	replMu     sync.RWMutex
+	repl       func(Mutation) (Outcome, error)
+	replicated bool
 }
 
 // New creates a store, loading users.json when present.
@@ -210,54 +216,9 @@ func (s *Store) tagsInternal(username string) []string {
 	return nil
 }
 
-// Update modifies a user, creating it when absent, and persists the change.
-func (s *Store) Update(name string, fn func(u *User) error) error {
-	if name == "" {
-		return errors.New("auth: empty user name")
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	u, ok := s.users[name]
-	var copyU User
-	if ok {
-		copyU = u.clone()
-	} else {
-		copyU = User{Name: name}
-	}
-	if err := fn(&copyU); err != nil {
-		return err
-	}
-	s.users[name] = &copyU
-	return s.saveLocked()
-}
-
-// SetPermission grants or replaces a user's permissions in a virtual host.
-func (s *Store) SetPermission(name string, p Permission) error {
-	for _, re := range []string{p.Configure, p.Write, p.Read} {
-		if _, err := regexp.Compile(re); err != nil {
-			return fmt.Errorf("auth: invalid permission pattern %q: %v", re, err)
-		}
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	u, ok := s.users[name]
-	if !ok {
-		return fmt.Errorf("auth: user %q not found", name)
-	}
-	c := u.clone()
-	perms := make([]Permission, 0, len(u.Permissions)+1)
-	for _, old := range u.Permissions {
-		if old.VHost != p.VHost {
-			perms = append(perms, old)
-		}
-	}
-	c.Permissions = append(perms, p)
-	s.users[name] = &c
-	return s.saveLocked()
-}
-
 // DeleteVHostPermissions revokes every user's permissions and topic
-// permissions on a vhost.
+// permissions on a vhost. It changes this node's users only: every node
+// calls it as it deletes the vhost.
 func (s *Store) DeleteVHostPermissions(vhost string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -289,32 +250,6 @@ func (s *Store) DeleteVHostPermissions(vhost string) {
 	}
 }
 
-// DeletePermission revokes a user's permissions in a virtual host.
-func (s *Store) DeletePermission(name, vhost string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	u, ok := s.users[name]
-	if !ok {
-		return fmt.Errorf("auth: user %q not found", name)
-	}
-	c := u.clone()
-	perms := c.Permissions[:0]
-	found := false
-	for _, old := range c.Permissions {
-		if old.VHost == vhost {
-			found = true
-			continue
-		}
-		perms = append(perms, old)
-	}
-	if !found {
-		return fmt.Errorf("auth: no permissions for user %q in vhost %q", name, vhost)
-	}
-	c.Permissions = perms
-	s.users[name] = &c
-	return s.saveLocked()
-}
-
 func (s *Store) load() error {
 	b, err := os.ReadFile(s.path)
 	if err != nil {
@@ -333,6 +268,10 @@ func (s *Store) load() error {
 }
 
 func (s *Store) saveLocked() error {
+	if s.replicated {
+		// The replicated log keeps the users of a cluster.
+		return nil
+	}
 	if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err != nil {
 		return err
 	}
@@ -457,56 +396,6 @@ func (s *Store) Get(name string) (User, bool) {
 // ErrUserNotFound is returned for an operation on a missing user.
 var ErrUserNotFound = errors.New("auth: user not found")
 
-// SetTopicPermission grants or replaces a user's topic permission on an
-// exchange of a virtual host. It reports whether one existed.
-func (s *Store) SetTopicPermission(name string, p TopicPermission) (bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	u, ok := s.users[name]
-	if !ok {
-		return false, ErrUserNotFound
-	}
-	c := u.clone()
-	existed := false
-	for i, old := range c.TopicPermissions {
-		if old.VHost == p.VHost && old.Exchange == p.Exchange {
-			c.TopicPermissions[i] = p
-			existed = true
-		}
-	}
-	if !existed {
-		c.TopicPermissions = append(c.TopicPermissions, p)
-	}
-	s.users[name] = &c
-	return existed, s.saveLocked()
-}
-
-// DeleteTopicPermissions revokes a user's topic permissions in a virtual
-// host: on one exchange, or on every exchange when exchange is empty. It
-// reports whether any was removed.
-func (s *Store) DeleteTopicPermissions(name, vhost, exchange string) (bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	u, ok := s.users[name]
-	if !ok {
-		return false, ErrUserNotFound
-	}
-	c := u.clone()
-	kept := c.TopicPermissions[:0]
-	for _, p := range c.TopicPermissions {
-		if p.VHost == vhost && (exchange == "" || p.Exchange == exchange) {
-			continue
-		}
-		kept = append(kept, p)
-	}
-	if len(kept) == len(u.TopicPermissions) {
-		return false, nil
-	}
-	c.TopicPermissions = kept
-	s.users[name] = &c
-	return true, s.saveLocked()
-}
-
 // CanTopic checks write or read access to a routing key on a topic exchange
 // like rabbit_auth_backend_internal: without a topic permission for the
 // exchange access is granted; otherwise the routing key must match the
@@ -563,43 +452,6 @@ func (s *Store) hasTopicPermissionsInternal(username, vhost string) bool {
 	return false
 }
 
-// SetLimit sets a user limit (max-connections or max-channels).
-func (s *Store) SetLimit(name, limit string, value int64) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	u, ok := s.users[name]
-	if !ok {
-		return ErrUserNotFound
-	}
-	c := u.clone()
-	if c.Limits == nil {
-		c.Limits = map[string]int64{}
-	}
-	c.Limits[limit] = value
-	s.users[name] = &c
-	return s.saveLocked()
-}
-
-// ClearLimit removes a user limit; removing one that is not set succeeds.
-func (s *Store) ClearLimit(name, limit string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	u, ok := s.users[name]
-	if !ok {
-		return ErrUserNotFound
-	}
-	if _, set := u.Limits[limit]; !set {
-		return nil
-	}
-	c := u.clone()
-	delete(c.Limits, limit)
-	if len(c.Limits) == 0 {
-		c.Limits = nil
-	}
-	s.users[name] = &c
-	return s.saveLocked()
-}
-
 // Limit returns a user limit; ok is false when it is not set or negative.
 func (s *Store) Limit(name, limit string) (int64, bool) {
 	s.mu.RLock()
@@ -621,61 +473,6 @@ func (s *Store) List() []User {
 		out = append(out, u.clone())
 	}
 	return out
-}
-
-// Add creates or replaces a user and persists the change.
-func (s *Store) Add(name, password string, tags []string, permissions []Permission) error {
-	if name == "" {
-		return errors.New("auth: empty user name")
-	}
-	u := &User{Name: name, Tags: tags, Permissions: permissions}
-	if err := SetPassword(u, password); err != nil {
-		return err
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.users[name] = u
-	return s.saveLocked()
-}
-
-// Upsert stores a user as-is, including a pre-hashed password. It is used by
-// definitions import.
-func (s *Store) Upsert(u User) error {
-	if u.Name == "" {
-		return errors.New("auth: empty user name")
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	copyU := u
-	s.users[u.Name] = &copyU
-	return s.saveLocked()
-}
-
-// Delete removes a user.
-func (s *Store) Delete(name string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, ok := s.users[name]; !ok {
-		return fmt.Errorf("auth: user %q not found", name)
-	}
-	delete(s.users, name)
-	return s.saveLocked()
-}
-
-// SetPassword updates a user's password.
-func (s *Store) SetPassword(name, password string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	u, ok := s.users[name]
-	if !ok {
-		return fmt.Errorf("auth: user %q not found", name)
-	}
-	c := u.clone()
-	if err := SetPassword(&c, password); err != nil {
-		return err
-	}
-	s.users[name] = &c
-	return s.saveLocked()
 }
 
 // HashingModule is the algorithm used for new passwords, as RabbitMQ's

@@ -216,6 +216,19 @@ func (n *Node) bootstrap() error {
 	if err := n.startMeta(&raft.Membership{Voters: []string{n.self}}); err != nil {
 		return err
 	}
+	// The cluster starts from this node's state: a snapshot of it is what
+	// the nodes that join receive.
+	ctx, cancel := context.WithTimeout(context.Background(), n.cfg.Timeout)
+	defer cancel()
+	n.mu.Lock()
+	g = n.meta
+	n.mu.Unlock()
+	if err := g.WaitApplied(ctx, 1); err != nil {
+		return err
+	}
+	if err := g.TakeSnapshot(ctx); err != nil {
+		return err
+	}
 	n.cfg.Logger.Info("Formed a new cluster", "node", n.self)
 	n.markFormed()
 	return nil

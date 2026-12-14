@@ -440,6 +440,7 @@ func applyQueueDeclare(b *Broker, c *command) error {
 	q, qerr := newQueue(v, name, c.Durable, c.Exclusive, c.AutoDelete, args, c.Owner)
 	if qerr == nil {
 		q.Kind = c.Kind
+		q.Home = c.Home
 		v.applyQueuePolicy(q)
 	}
 	v.mu.Lock()
