@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- The management UI uses the project's rabbit icon as its favicon
+  (`/favicon.ico`).
+
 ## v1.1.0
 
 Correctness and drop-in release. Every change below was checked against

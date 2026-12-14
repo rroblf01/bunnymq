@@ -317,7 +317,7 @@ func TestUIIsPublic(t *testing.T) {
 		"/":            "text/html",
 		"/js/app.js":   "javascript",
 		"/style.css":   "text/css",
-		"/favicon.svg": "image/svg+xml",
+		"/favicon.ico": "image/",
 	} {
 		res, err := http.Get(ts.URL + path)
 		if err != nil {
