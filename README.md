@@ -123,6 +123,11 @@ includes kernel memory charged for the page cache of the files written. The
 image is under 10 MB. These numbers are a starting point, not a guarantee: run
 `test/perf/run.sh` on the hardware and workload you care about.
 
+`benchmark/run.sh` runs a FastAPI + Celery application on RabbitMQ and on
+BunnyMQ with the same Docker Compose file, switched with `BROKER`, and
+compares functional checks, throughput, latency and memory. See
+[`benchmark/README.md`](benchmark/README.md).
+
 ## Development
 
 Requirements: Go 1.27+ and Docker (optional).

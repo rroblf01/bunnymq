@@ -1,0 +1,68 @@
+# FastAPI + Celery on RabbitMQ or BunnyMQ. The broker is picked with BROKER:
+#
+#   docker compose up -d --build --wait               # RabbitMQ 4.3.8
+#   BROKER=bunnymq docker compose up -d --build --wait  # BunnyMQ
+#
+# Nothing else changes between the two: same service name, configuration
+# files, healthcheck and connection URL. ./run.sh runs both and compares them.
+name: celery-benchmark
+
+x-app: &app
+  build: ./app
+  environment:
+    CELERY_BROKER_URL: amqp://bench:bench@broker:5672//
+  depends_on:
+    broker:
+      condition: service_healthy
+
+services:
+  broker:
+    build:
+      context: ./broker
+      dockerfile: ${BROKER:-rabbitmq}.Dockerfile
+      args:
+        RABBITMQ_IMAGE: ${RABBITMQ_IMAGE:-rabbitmq:4.3.8-management}
+        BUNNYMQ_IMAGE: ${BUNNYMQ_IMAGE:-ghcr.io/rroblf01/bunnymq:latest}
+    image: celery-benchmark-broker:${BROKER:-rabbitmq}
+    hostname: broker
+    volumes:
+      - ./broker/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+      - ./broker/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
+    ports:
+      - "${MANAGEMENT_PORT:-15672}:15672"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+
+  api:
+    <<: *app
+    command: ["uvicorn", "main:api", "--host", "0.0.0.0", "--port", "8000"]
+    ports:
+      - "${API_PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+
+  worker:
+    <<: *app
+    command: ["celery", "-A", "tasks", "worker", "-Q", "celery,slow",
+              "-c", "${WORKER_CONCURRENCY:-8}", "--loglevel=INFO"]
+
+  loadtest:
+    <<: *app
+    profiles: ["loadtest"]
+    command: ["python", "loadtest.py"]
+    environment:
+      API_URL: http://api:8000
+      BROKER: ${BROKER:-rabbitmq}
+      BENCH_TASKS: ${BENCH_TASKS:-5000}
+      BENCH_LATENCY_SAMPLES: ${BENCH_LATENCY_SAMPLES:-200}
+    volumes:
+      - ./results:/results
+    depends_on:
+      api:
+        condition: service_healthy

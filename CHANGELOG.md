@@ -266,6 +266,12 @@ the image itself with the drop-in test.
 
 ### Added
 
+- `benchmark/`: a FastAPI application with a Celery worker, run with Docker
+  Compose on RabbitMQ or BunnyMQ (picked with `BROKER`, same configuration
+  files). `benchmark/run.sh` runs functional checks (chains, groups, retries,
+  failures, countdowns, routing, large payloads, remote control, revoke),
+  a throughput and latency run and memory measurements on both, and compares
+  them.
 - Operator policies, as in RabbitMQ: `/api/operator-policies`,
   `rabbitmqctl set_operator_policy`, `clear_operator_policy` and
   `list_operator_policies`, and a section on the UI's policies page. Only
