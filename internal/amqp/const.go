@@ -158,6 +158,15 @@ var replyNames = map[uint16]string{
 // RabbitMQ does: the reply code's name, " - ", then the explanation. Texts
 // that already carry the name are returned unchanged.
 func replyText(code uint16, text string) string {
+	s := fullReplyText(code, text)
+	if len(s) > 255 {
+		// A short string: RabbitMQ cuts longer texts to 252 bytes and "...".
+		s = s[:252] + "..."
+	}
+	return s
+}
+
+func fullReplyText(code uint16, text string) string {
 	name, ok := replyNames[code]
 	if !ok || strings.HasPrefix(text, name) {
 		return text

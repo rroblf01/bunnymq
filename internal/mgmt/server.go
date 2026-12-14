@@ -214,13 +214,17 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			return
 		}
 		u, p, ok := r.BasicAuth()
-		if !ok || !s.Broker.Auth().Authenticate(u, p, remoteAddr(r.RemoteAddr)) {
+		if ok {
+			u, ok = s.Broker.Auth().Login(auth.LoginRequest{Username: u, Password: p, Remote: remoteAddr(r.RemoteAddr)})
+		}
+		if !ok {
+			// RabbitMQ 4's bodies, spelling included.
 			w.Header().Set("WWW-Authenticate", `Basic realm="RabbitMQ Management"`)
-			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "not_authorized", "reason": "Login failed"})
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "not_authorized", "reason": "Not_Authorized"})
 			return
 		}
 		if !s.isManagementUser(u) {
-			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "not_authorized", "reason": "Not management user"})
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "not_authorised", "reason": "Not management user"})
 			return
 		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), userKey, u)))
@@ -329,7 +333,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	queues, ready, unacked, consumers, exchanges := 0, 0, 0, 0, 0
 	var vhosts []*broker.VHost
 	for _, v := range b.VHosts() {
-		if s.canSeeVHost(user, v.Name) {
+		if s.canSeeVHost(r, user, v.Name) {
 			vhosts = append(vhosts, v)
 		}
 	}
@@ -582,11 +586,11 @@ func (s *Server) logWarn(msg string, args ...any) {
 
 func (s *Server) handleWhoami(w http.ResponseWriter, r *http.Request) {
 	user := currentUser(r)
-	tags := []string{}
-	if u, ok := s.Broker.Auth().Get(user); ok && u.Tags != nil {
-		tags = u.Tags
+	tags := s.Broker.Auth().Tags(user)
+	if tags == nil {
+		tags = []string{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"name": user, "tags": tags, "is_admin": s.isAdmin(user), "is_internal_user": true})
+	writeJSON(w, http.StatusOK, map[string]any{"name": user, "tags": tags, "is_internal_user": s.Broker.Auth().IsInternal(user)})
 }
 
 func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {

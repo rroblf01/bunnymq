@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/rroblf01/bunnymq/internal/auth"
 	"github.com/rroblf01/bunnymq/internal/broker"
 	"github.com/rroblf01/bunnymq/internal/model"
 )
@@ -281,7 +282,13 @@ func (c *conn) connect() bool {
 	if password == "" {
 		password = "guest"
 	}
-	if !c.srv.Broker.Auth().Authenticate(username, password, c.nc.RemoteAddr()) {
+	vhost := c.srv.VHost
+	if vhost == "" {
+		vhost = "/"
+	}
+	name, authOK := c.srv.Broker.Auth().Login(auth.LoginRequest{Username: username, Password: password, Remote: c.nc.RemoteAddr(),
+		Extra: [][2]string{{"vhost", vhost}, {"client_id", c.clientID}, {"password", ""}}})
+	if !authOK {
 		if level == 5 {
 			c.sendConnack(0, 0x86)
 		} else {
@@ -289,12 +296,9 @@ func (c *conn) connect() bool {
 		}
 		return false
 	}
-	vhost := c.srv.VHost
-	if vhost == "" {
-		vhost = "/"
-	}
+	username = name
 	v, ok := c.srv.Broker.VHost(vhost)
-	if !ok || !c.srv.Broker.Auth().HasVHost(username, vhost) {
+	if !ok || !c.srv.Broker.Auth().HasVHostFrom(username, vhost, c.nc.RemoteAddr(), [][2]string{{"client_id", c.clientID}}) {
 		c.sendConnack(0, 5)
 		return false
 	}
@@ -520,7 +524,7 @@ func (c *conn) handlePublish(h byte, payload []byte) {
 		}
 		qos = 1
 	}
-	if !c.allowed("amq.topic", "write") || !c.topicAllowed(topic, "write") {
+	if !c.allowed("exchange", "amq.topic", "write") || !c.topicAllowed(topic, "write") {
 		// RabbitMQ's default (mqtt.disconnect_on_unauthorized) closes the
 		// connection on a refused publish, whatever its QoS.
 		c.cleanup(false)
@@ -708,8 +712,8 @@ func (c *conn) topicAllowed(topic, action string) bool {
 
 // allowed checks the user's configure, write or read permission on a
 // resource of the vhost.
-func (c *conn) allowed(resource, action string) bool {
-	return c.v == nil || c.srv.Broker.Auth().Can(c.user, c.v.Name, resource, action)
+func (c *conn) allowed(kind, name, action string) bool {
+	return c.v == nil || c.srv.Broker.Auth().Can(c.user, c.v.Name, kind, name, action)
 }
 
 // sessionQueue is the name RabbitMQ gives a session's queue for a QoS.
@@ -754,7 +758,7 @@ func (c *conn) subscribe(filter string, opts subOptions) byte {
 	q, ok := c.v.Queue(name)
 	if !ok {
 		// As in RabbitMQ: configure on the queue to declare it.
-		if !c.allowed(name, "configure") {
+		if !c.allowed("queue", name, "configure") {
 			return c.subscribeFailure(0x87)
 		}
 		var err *broker.Error
@@ -780,7 +784,7 @@ func (c *conn) subscribe(filter string, opts subOptions) byte {
 	}
 	// Binding needs write on the queue and read on the exchange; consuming
 	// read on the queue.
-	if !c.allowed(name, "write") || !c.allowed("amq.topic", "read") || !c.allowed(name, "read") {
+	if !c.allowed("queue", name, "write") || !c.allowed("exchange", "amq.topic", "read") || !c.allowed("queue", name, "read") {
 		return c.subscribeFailure(0x87)
 	}
 	c.stateMu.Lock()

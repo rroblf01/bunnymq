@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/rroblf01/bunnymq/internal/amqp"
+	"github.com/rroblf01/bunnymq/internal/auth"
 	"github.com/rroblf01/bunnymq/internal/broker"
 )
 
@@ -232,11 +233,15 @@ func (c *conn) sasl() bool {
 		_ = c.send(FrameSASL, 0, perfSASLOutcome, []any{uint8(1)}, nil)
 		return false
 	}
-	if user == "" || !c.srv.Broker.Auth().Authenticate(user, pass, c.nc.RemoteAddr()) {
+	name, ok := "", false
+	if user != "" {
+		name, ok = c.srv.Broker.Auth().Login(auth.LoginRequest{Username: user, Password: pass, Remote: c.nc.RemoteAddr()})
+	}
+	if !ok {
 		_ = c.send(FrameSASL, 0, perfSASLOutcome, []any{uint8(1)}, nil)
 		return false
 	}
-	c.user = user
+	c.user = name
 	return c.send(FrameSASL, 0, perfSASLOutcome, []any{uint8(0)}, nil) == nil
 }
 
@@ -347,7 +352,7 @@ func (c *conn) handleOpen(f *frame) bool {
 		c.closeWith(newError(condNotFound, "vhost '%s' does not exist", vhost))
 		return false
 	}
-	if !c.srv.Broker.Auth().HasVHost(c.user, vhost) {
+	if !c.srv.Broker.Auth().HasVHostFrom(c.user, vhost, c.nc.RemoteAddr(), nil) {
 		c.closeWith(newError("amqp:not-allowed", "access to vhost '%s' refused for user '%s'", vhost, c.user))
 		return false
 	}

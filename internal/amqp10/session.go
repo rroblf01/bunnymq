@@ -284,7 +284,7 @@ func (s *session) v1Target(addr string, f *frame) (destination, *amqpError) {
 // declareV1Queue declares the queue of a /queue/:q address, durable when
 // the terminus is.
 func (s *session) declareV1Queue(name string, terminus any) *amqpError {
-	if !s.c.srv.Broker.Auth().Can(s.c.user, s.c.vhost, name, "configure") {
+	if !s.c.srv.Broker.Auth().Can(s.c.user, s.c.vhost, "queue", name, "configure") {
 		return s.accessRefused("configure", "queue", name)
 	}
 	durable := asUint(describedField(terminus, 1)) != 0
@@ -300,7 +300,7 @@ func (s *session) checkAccess(exchange, queue, perm string) *amqpError {
 	if queue != "" {
 		kind, name = "queue", queue
 	}
-	if !s.c.srv.Broker.Auth().Can(s.c.user, s.c.vhost, name, perm) {
+	if !s.c.srv.Broker.Auth().Can(s.c.user, s.c.vhost, kind, name, perm) {
 		return s.accessRefused(perm, kind, name)
 	}
 	return nil

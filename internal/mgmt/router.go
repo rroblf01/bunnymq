@@ -162,14 +162,15 @@ func (s *Server) allowed(user string, a access, r *http.Request, params map[stri
 		return true
 	}
 	if r.Method == http.MethodGet || r.Method == http.MethodHead {
-		return s.canSeeVHost(user, vhost)
+		return s.canSeeVHost(r, user, vhost)
 	}
-	return au.HasVHost(user, vhost)
+	return au.HasVHostFrom(user, vhost, remoteAddr(r.RemoteAddr), nil)
 }
 
 // canSeeVHost reports whether the user may read objects in a vhost.
-func (s *Server) canSeeVHost(user, vhost string) bool {
-	return s.isAdmin(user) || s.Broker.Auth().HasTag(user, auth.TagMonitoring) || s.Broker.Auth().HasVHost(user, vhost)
+func (s *Server) canSeeVHost(r *http.Request, user, vhost string) bool {
+	return s.isAdmin(user) || s.Broker.Auth().HasTag(user, auth.TagMonitoring) ||
+		s.Broker.Auth().HasVHostFrom(user, vhost, remoteAddr(r.RemoteAddr), nil)
 }
 
 // seesAllConnections reports whether the user may list other users'
@@ -191,7 +192,7 @@ func (s *Server) visibleVHosts(r *http.Request) ([]*broker.VHost, bool) {
 	}
 	var out []*broker.VHost
 	for _, v := range s.Broker.VHosts() {
-		if s.canSeeVHost(user, v.Name) {
+		if s.canSeeVHost(r, user, v.Name) {
 			out = append(out, v)
 		}
 	}

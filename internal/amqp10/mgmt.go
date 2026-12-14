@@ -250,7 +250,7 @@ func decodeSeg(s string) string {
 }
 
 func (s *session) mustAccess(kind, name, perm string) {
-	if !s.c.srv.Broker.Auth().Can(s.c.user, s.c.vhost, name, perm) {
+	if !s.c.srv.Broker.Auth().Can(s.c.user, s.c.vhost, kind, name, perm) {
 		panic(s.accessRefused(perm, kind, name))
 	}
 }
@@ -345,7 +345,7 @@ func (s *session) getQueue(name string) (string, any, *httpError, *amqpError) {
 func (s *session) mustAccessAny(kind, name string) {
 	a := s.c.srv.Broker.Auth()
 	for _, perm := range []string{"read", "write", "configure"} {
-		if a.Can(s.c.user, s.c.vhost, name, perm) {
+		if a.Can(s.c.user, s.c.vhost, kind, name, perm) {
 			return
 		}
 	}

@@ -104,7 +104,7 @@ func (c *conn) subscribe(corr uint32, r *reader) bool {
 		c.respond(cmdSubscribe, corr, codeStreamDoesNotExist)
 		return true
 	}
-	if !c.allowed(name, "read") {
+	if !c.allowed("queue", name, "read") {
 		c.respond(cmdSubscribe, corr, codeAccessRefused)
 		return true
 	}

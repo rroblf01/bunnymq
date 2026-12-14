@@ -3,9 +3,11 @@ package amqp
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 
+	"github.com/rroblf01/bunnymq/internal/auth"
 	"github.com/rroblf01/bunnymq/internal/broker"
 	"github.com/rroblf01/bunnymq/internal/model"
 )
@@ -47,6 +49,12 @@ type channel struct {
 	closedEvent atomic.Bool
 	id          uint16
 	conn        *amqpConn
+
+	// permCache holds the latest successful permission checks, as
+	// RabbitMQ's channels do, so that repeated operations do not query the
+	// authorization backend again.
+	permMu    sync.Mutex
+	permCache []string
 
 	mu         sync.Mutex
 	closed     bool
@@ -90,11 +98,89 @@ func newChannel(c *amqpConn, id uint16) *channel {
 	}
 }
 
-func (ch *channel) allowed(resource, action string) bool {
-	if resource == "" {
-		resource = "amq.default"
+// permCacheSize is RabbitMQ's MAX_PERMISSION_CACHE_SIZE.
+const permCacheSize = 12
+
+// The cache is kept for users of external backends only: checks of
+// internal users are cheap and see permission changes at once.
+func (ch *channel) cached(key string) bool {
+	if ch.conn.srv.Broker.Auth().IsInternal(ch.conn.user) {
+		return false
 	}
-	return ch.conn.srv.Broker.Auth().Can(ch.conn.user, ch.conn.vhostName, resource, action)
+	ch.permMu.Lock()
+	defer ch.permMu.Unlock()
+	return slices.Contains(ch.permCache, key)
+}
+
+func (ch *channel) cache(key string) {
+	if ch.conn.srv.Broker.Auth().IsInternal(ch.conn.user) {
+		return
+	}
+	ch.permMu.Lock()
+	defer ch.permMu.Unlock()
+	if len(ch.permCache) >= permCacheSize {
+		ch.permCache = ch.permCache[:permCacheSize-1]
+	}
+	ch.permCache = slices.Insert(ch.permCache, 0, key)
+}
+
+// allowed checks an action (configure, write or read) on an exchange or
+// queue; on a refusal it closes the channel with RabbitMQ's message. The
+// default exchange is checked as "amq.default", as in RabbitMQ.
+func (ch *channel) allowed(kind, name, action string) bool {
+	if kind == "exchange" && name == "" {
+		name = "amq.default"
+	}
+	key := kind + "\x00" + name + "\x00" + action
+	if ch.cached(key) {
+		return true
+	}
+	c := ch.conn
+	ok, berr := c.srv.Broker.Auth().Check(c.user, c.vhostName, kind, name, action)
+	if ok {
+		ch.cache(key)
+		return true
+	}
+	ch.refuse(kind, name, action, berr)
+	return false
+}
+
+func (ch *channel) refuse(kind, name, action string, berr *auth.BackendError) {
+	c := ch.conn
+	msg := fmt.Sprintf("%s access to %s '%s' in vhost '%s' refused for user '%s'", action, kind, name, c.vhostName, c.user)
+	if berr != nil {
+		msg = berr.Describe(msg, 0)
+	}
+	ch.fail(ReplyAccessRefused, msg)
+}
+
+// allowedAny is the check of a passive declare: any permission on the
+// resource will do, tried in the order read, write, configure. A refusal
+// is reported as a configure refusal, as in RabbitMQ.
+func (ch *channel) allowedAny(kind, name string) bool {
+	if kind == "exchange" && name == "" {
+		name = "amq.default"
+	}
+	actions := []string{"read", "write", "configure"}
+	for _, action := range actions {
+		if ch.cached(kind + "\x00" + name + "\x00" + action) {
+			return true
+		}
+	}
+	c := ch.conn
+	var berr *auth.BackendError
+	for _, action := range actions {
+		ok, err := c.srv.Broker.Auth().Check(c.user, c.vhostName, kind, name, action)
+		if ok {
+			ch.cache(kind + "\x00" + name + "\x00" + action)
+			return true
+		}
+		if err != nil {
+			berr = err
+		}
+	}
+	ch.refuse(kind, name, "configure", berr)
+	return false
 }
 
 // topicAllowed checks the user's topic permission for a routing or binding
@@ -109,10 +195,20 @@ func (ch *channel) topicAllowed(exchange, key, action string) bool {
 	if ex, ok := c.vhost.Exchange(exchange); !ok || ex.Type != "topic" {
 		return true
 	}
-	if a.CanTopic(c.user, c.vhostName, exchange, key, action, nil) {
+	ckey := "topic\x00" + exchange + "\x00" + key + "\x00" + action
+	if ch.cached(ckey) {
 		return true
 	}
-	ch.fail(ReplyAccessRefused, fmt.Sprintf("%s access to topic '%s' in exchange '%s' in vhost '%s' refused for user '%s'", action, key, exchange, c.vhostName, c.user))
+	ok, berr := a.CheckTopic(c.user, c.vhostName, exchange, key, action, nil)
+	if ok {
+		ch.cache(ckey)
+		return true
+	}
+	msg := fmt.Sprintf("%s access to topic '%s' in exchange '%s' in vhost '%s' refused for user '%s'", action, key, exchange, c.vhostName, c.user)
+	if berr != nil {
+		msg = berr.Describe(msg, 0)
+	}
+	ch.fail(ReplyAccessRefused, msg)
 	return false
 }
 
@@ -416,8 +512,7 @@ func (ch *channel) handleExchange(methodID uint16, r *Reader) bool {
 			ch.fail(ReplySyntaxError, r.Err().Error())
 			return false
 		}
-		if !ch.allowed(name, "configure") {
-			ch.fail(ReplyAccessRefused, "access refused to exchange "+name)
+		if passive && !ch.allowedAny("exchange", name) || !passive && !ch.allowed("exchange", name, "configure") {
 			return false
 		}
 		_, err := v.As(ch.conn.user).DeclareExchange(name, typ, passive, durable, autoDelete, internal, args)
@@ -442,8 +537,7 @@ func (ch *channel) handleExchange(methodID uint16, r *Reader) bool {
 			ch.fail(ReplySyntaxError, r.Err().Error())
 			return false
 		}
-		if !ch.allowed(name, "configure") {
-			ch.fail(ReplyAccessRefused, "access refused to exchange "+name)
+		if !ch.allowed("exchange", name, "configure") {
 			return false
 		}
 		if name == "" {
@@ -470,8 +564,7 @@ func (ch *channel) handleExchange(methodID uint16, r *Reader) bool {
 			ch.fail(ReplySyntaxError, r.Err().Error())
 			return false
 		}
-		if !ch.allowed(destination, "write") || !ch.allowed(source, "read") {
-			ch.fail(ReplyAccessRefused, "access refused to exchange binding")
+		if !ch.allowed("exchange", destination, "write") || !ch.allowed("exchange", source, "read") {
 			return false
 		}
 		if !ch.topicAllowed(source, key, "read") {
@@ -496,8 +589,7 @@ func (ch *channel) handleExchange(methodID uint16, r *Reader) bool {
 			ch.fail(ReplySyntaxError, r.Err().Error())
 			return false
 		}
-		if !ch.allowed(destination, "write") || !ch.allowed(source, "read") {
-			ch.fail(ReplyAccessRefused, "access refused to exchange binding")
+		if !ch.allowed("exchange", destination, "write") || !ch.allowed("exchange", source, "read") {
 			return false
 		}
 		if !ch.topicAllowed(source, key, "read") {
@@ -548,8 +640,7 @@ func (ch *channel) handleQueue(methodID uint16, r *Reader) bool {
 		if resource == "" {
 			resource = "amq.gen"
 		}
-		if !ch.allowed(resource, "configure") {
-			ch.fail(ReplyAccessRefused, "access refused to queue "+resource)
+		if passive && !ch.allowedAny("queue", resource) || !passive && !ch.allowed("queue", resource, "configure") {
 			return false
 		}
 		q, err := v.As(ch.conn.user).DeclareQueue(name, passive, durable, exclusive, autoDelete, args, ch.conn.baseCtx)
@@ -580,8 +671,7 @@ func (ch *channel) handleQueue(methodID uint16, r *Reader) bool {
 			ch.fail(ReplySyntaxError, r.Err().Error())
 			return false
 		}
-		if !ch.allowed(queue, "write") || !ch.allowed(exchange, "read") {
-			ch.fail(ReplyAccessRefused, "access refused to queue binding")
+		if !ch.allowed("queue", queue, "write") || !ch.allowed("exchange", exchange, "read") {
 			return false
 		}
 		if !ch.topicAllowed(exchange, key, "read") {
@@ -609,8 +699,7 @@ func (ch *channel) handleQueue(methodID uint16, r *Reader) bool {
 			ch.fail(ReplySyntaxError, r.Err().Error())
 			return false
 		}
-		if !ch.allowed(queue, "write") || !ch.allowed(exchange, "read") {
-			ch.fail(ReplyAccessRefused, "access refused to queue binding")
+		if !ch.allowed("queue", queue, "write") || !ch.allowed("exchange", exchange, "read") {
 			return false
 		}
 		if !ch.topicAllowed(exchange, key, "read") {
@@ -634,8 +723,7 @@ func (ch *channel) handleQueue(methodID uint16, r *Reader) bool {
 			ch.fail(ReplySyntaxError, r.Err().Error())
 			return false
 		}
-		if !ch.allowed(queue, "read") {
-			ch.fail(ReplyAccessRefused, "access refused to queue "+queue)
+		if !ch.allowed("queue", queue, "read") {
 			return false
 		}
 		pq, err := v.QueueFor(queue, ch.conn.baseCtx)
@@ -669,8 +757,7 @@ func (ch *channel) handleQueue(methodID uint16, r *Reader) bool {
 			ch.fail(ReplySyntaxError, r.Err().Error())
 			return false
 		}
-		if !ch.allowed(queue, "configure") {
-			ch.fail(ReplyAccessRefused, "access refused to queue "+queue)
+		if !ch.allowed("queue", queue, "configure") {
 			return false
 		}
 		var count int
@@ -751,8 +838,7 @@ func (ch *channel) handleBasic(methodID uint16, r *Reader) bool {
 		if queueName == broker.ReplyToQueue {
 			return ch.consumeReplyTo(tag, noAck, noWait)
 		}
-		if !ch.allowed(queueName, "read") {
-			ch.fail(ReplyAccessRefused, "access refused to queue "+queueName)
+		if !ch.allowed("queue", queueName, "read") {
 			return false
 		}
 		q, qerr := ch.conn.vhost.QueueFor(queueName, ch.conn.baseCtx)
@@ -897,8 +983,7 @@ func (ch *channel) handleBasic(methodID uint16, r *Reader) bool {
 			ch.fail(ReplySyntaxError, r.Err().Error())
 			return false
 		}
-		if !ch.allowed(queueName, "read") {
-			ch.fail(ReplyAccessRefused, "access refused to queue "+queueName)
+		if !ch.allowed("queue", queueName, "read") {
 			return false
 		}
 		q, qerr := ch.conn.vhost.QueueFor(queueName, ch.conn.baseCtx)
@@ -1168,14 +1253,8 @@ func (ch *channel) finishPublish() bool {
 // nack) is sent by the confirm tracker once the message is durable; durable,
 // when not nil, is used by transactions to wait for the disk instead.
 func (ch *channel) routePublish(p *pendingPublish, durable *sync.WaitGroup) bool {
-	// basic.publish needs write permission on the exchange; the default
-	// exchange is checked as "amq.default", as in RabbitMQ.
-	if !ch.allowed(p.exchange, "write") {
-		name := p.exchange
-		if name == "" {
-			name = "amq.default"
-		}
-		ch.fail(ReplyAccessRefused, "access to exchange '"+name+"' in vhost '"+ch.conn.vhostName+"' refused for user '"+ch.conn.user+"'")
+	// basic.publish needs write permission on the exchange.
+	if !ch.allowed("exchange", p.exchange, "write") {
 		return false
 	}
 	if !ch.topicAllowed(p.exchange, p.routingKey, "write") {

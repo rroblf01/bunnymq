@@ -114,6 +114,14 @@ type Config struct {
 	AnonymousLoginUser string `json:"anonymous_login_user"`
 	AnonymousLoginPass string `json:"anonymous_login_pass"`
 
+	// AuthBackends is the auth_backends chain; empty means the internal
+	// backend only. AuthHTTP and AuthCache configure the HTTP and cache
+	// backends.
+	AuthBackends     []AuthBackend        `json:"auth_backends"`
+	AuthHTTP         AuthHTTP             `json:"auth_http"`
+	AuthCache        AuthCache            `json:"auth_cache"`
+	authBackendIndex map[int]*AuthBackend `json:"-"`
+
 	// EnabledPlugins is the effective plugin list (rabbitmq_* names).
 	EnabledPlugins []string `json:"-"`
 	// Warnings collects configuration that was accepted but ignored.

@@ -47,7 +47,7 @@ var DefaultPlugins = []string{PluginManagement, PluginPrometheus, PluginMQTT, Pl
 var supportedPlugins = map[string]bool{
 	PluginManagement: true, PluginPrometheus: true, PluginMQTT: true, PluginSTOMP: true,
 	PluginWebMQTT: true, PluginWebSTOMP: true, PluginStream: true, PluginStreamManagement: true,
-	PluginConsistentHash: true, PluginEventExchange: true,
+	PluginConsistentHash: true, PluginEventExchange: true, PluginAuthHTTP: true, PluginAuthCache: true,
 	"rabbitmq_management_agent": true, "rabbitmq_amqp1_0": true, "rabbitmq_web_dispatch": true,
 }
 
@@ -136,6 +136,9 @@ func applyRabbitConf(cfg *Config, path string) error {
 }
 
 func applyRabbitKey(cfg *Config, key, value string, seen map[string]bool) error {
+	if handled, err := applyAuthKey(cfg, key, value); handled {
+		return err
+	}
 	// listener sets the address of one protocol listener; BunnyMQ binds one
 	// listener per protocol, so later ones are reported and ignored.
 	listener := func(dst *string, name string) error {
@@ -533,6 +536,7 @@ func applyPlugins(cfg *Config, plugins []string) {
 	if !enabled[PluginWebSTOMP] {
 		cfg.WebSTOMPListen = ""
 	}
+	checkAuthBackends(cfg)
 }
 
 func appendUnique(list []string, v string) []string {

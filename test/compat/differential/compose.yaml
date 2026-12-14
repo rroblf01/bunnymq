@@ -44,6 +44,57 @@ services:
       retries: 20
       start_period: 20s
 
+  # Authentication backends (auth-diff): both brokers use the same
+  # configuration and the same HTTP authentication service.
+  authserver:
+    build:
+      context: auth
+      dockerfile: authserver.Dockerfile
+
+  bunnymq-auth:
+    image: bunnymq:compat
+    hostname: bunnymq-auth
+    depends_on: [authserver]
+    volumes:
+      - ./auth/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+      - ./auth/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
+    healthcheck:
+      test: rabbitmq-diagnostics -q ping
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  rabbitmq-auth:
+    image: rabbitmq:4.3.8-management
+    hostname: rabbitmq-auth
+    depends_on: [authserver]
+    volumes:
+      - ./auth/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+      - ./auth/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 10s
+      retries: 20
+      start_period: 20s
+
+  auth-diff:
+    build:
+      context: .
+      dockerfile: exchanges.Dockerfile
+    command: ["python", "-u", "/auth_diff.py"]
+    volumes:
+      - ./auth_diff.py:/auth_diff.py:ro
+    depends_on:
+      bunnymq-auth:
+        condition: service_healthy
+      rabbitmq-auth:
+        condition: service_healthy
+    environment:
+      BROKER_A: bunnymq-auth
+      BROKER_B: rabbitmq-auth
+      AUTHSERVER: authserver
+
   pika-diff:
     build:
       context: .

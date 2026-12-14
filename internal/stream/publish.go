@@ -28,7 +28,7 @@ func (c *conn) declarePublisher(corr uint32, r *reader) {
 		c.respond(cmdDeclarePublisher, corr, codeStreamDoesNotExist)
 		return
 	}
-	if !c.allowed(name, "write") {
+	if !c.allowed("queue", name, "write") {
 		c.respond(cmdDeclarePublisher, corr, codeAccessRefused)
 		return
 	}
@@ -60,7 +60,7 @@ func (c *conn) queryPublisherSequence(corr uint32, r *reader) {
 	case !ok:
 		w.u16(codeStreamDoesNotExist)
 		w.u64(0)
-	case !c.allowed(name, "read"):
+	case !c.allowed("queue", name, "read"):
 		w.u16(codeAccessRefused)
 		w.u64(0)
 	default:
@@ -178,7 +178,7 @@ func (c *conn) storeOffset(r *reader) {
 		return
 	}
 	q, ok := c.stream(name)
-	if !ok || !c.allowed(name, "read") {
+	if !ok || !c.allowed("queue", name, "read") {
 		return
 	}
 	_ = q.StreamLog().StoreOffset(ref, offset)
@@ -194,7 +194,7 @@ func (c *conn) queryOffset(corr uint32, r *reader) {
 		c.send(w.bytesOut())
 		return
 	}
-	if !c.allowed(name, "read") {
+	if !c.allowed("queue", name, "read") {
 		w.u16(codeAccessRefused)
 		w.u64(0)
 		c.send(w.bytesOut())

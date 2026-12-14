@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/rroblf01/bunnymq/internal/amqp"
+	"github.com/rroblf01/bunnymq/internal/auth"
 	"github.com/rroblf01/bunnymq/internal/broker"
 	"github.com/rroblf01/bunnymq/internal/store"
 )
@@ -350,8 +351,12 @@ func (c *conn) handshake() bool {
 		case key == cmdSaslAuthenticate && step == cmdSaslAuthenticate:
 			mechanism = r.str()
 			user, pass, code := c.sasl(mechanism, r.bytes())
-			if code == codeOK && !c.srv.Broker.Auth().Authenticate(user, pass, c.nc.RemoteAddr()) {
-				code = codeAuthenticationFailure
+			if code == codeOK {
+				name, ok := c.srv.Broker.Auth().Login(auth.LoginRequest{Username: user, Password: pass, Remote: c.nc.RemoteAddr()})
+				if !ok {
+					code = codeAuthenticationFailure
+				}
+				user = name
 			}
 			w := reply(cmdSaslAuthenticate, corr)
 			w.u16(code)
@@ -368,7 +373,7 @@ func (c *conn) handshake() bool {
 		case key == cmdOpen && step == cmdOpen:
 			vhost := r.str()
 			v, ok := c.srv.Broker.VHost(vhost)
-			if !ok || !c.srv.Broker.Auth().HasVHost(c.user, vhost) {
+			if !ok || !c.srv.Broker.Auth().HasVHostFrom(c.user, vhost, c.nc.RemoteAddr(), nil) {
 				w := reply(cmdOpen, corr)
 				w.u16(codeVHostAccessFailure)
 				c.send(w.bytesOut())
@@ -525,8 +530,8 @@ func (c *conn) respond(key uint16, corr uint32, code uint16) {
 	c.send(w.bytesOut())
 }
 
-func (c *conn) allowed(resource, action string) bool {
-	return c.srv.Broker.Auth().Can(c.user, c.v.Name, resource, action)
+func (c *conn) allowed(kind, name, action string) bool {
+	return c.srv.Broker.Auth().Can(c.user, c.v.Name, kind, name, action)
 }
 
 // stream returns a stream queue of the connection's vhost.

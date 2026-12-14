@@ -265,7 +265,7 @@ func TestUserAndPermissionEndpoints(t *testing.T) {
 	if res := requestAs(t, ts, "guest", "guest", "PUT", "/api/permissions/%2F/svc", `{"configure":"","write":"^svc","read":".*"}`); res.StatusCode != 201 {
 		t.Fatalf("set permissions: status %d", res.StatusCode)
 	}
-	if !b.Auth().Can("svc", "/", "svc.queue", "write") || b.Auth().Can("svc", "/", "other", "write") {
+	if !b.Auth().Can("svc", "/", "queue", "svc.queue", "write") || b.Auth().Can("svc", "/", "queue", "other", "write") {
 		t.Fatal("permissions were not applied")
 	}
 	if res := requestAs(t, ts, "guest", "guest", "DELETE", "/api/permissions/%2F/svc", ""); res.StatusCode != 204 {

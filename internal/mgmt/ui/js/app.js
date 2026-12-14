@@ -50,7 +50,7 @@ async function start() {
     state.whoami = await api("whoami");
   } catch (e) {
     session.clear();
-    showLogin(e instanceof ApiError && e.status === 401 ? (e.message === "Login failed" ? "Login failed" : e.message) : e.message);
+    showLogin(e instanceof ApiError && e.status === 401 ? (e.message === "Not_Authorized" ? "Login failed" : e.message) : e.message);
     return;
   }
   session.user = state.whoami;

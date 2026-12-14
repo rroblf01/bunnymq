@@ -79,6 +79,66 @@ func seedUsers(cfg *config.Config) []auth.SeedUser {
 	return seeds
 }
 
+// authChain builds the auth_backends chain; nil means the internal backend
+// alone.
+func authChain(cfg *config.Config, au *auth.Store) []auth.ChainEntry {
+	if len(cfg.AuthBackends) == 0 {
+		return nil
+	}
+	var httpBackend auth.Backend
+	backend := func(name string) auth.Backend {
+		switch name {
+		case "http":
+			if httpBackend == nil {
+				h := cfg.AuthHTTP
+				httpBackend = auth.NewHTTPBackend(h.Method == "post", h.UserPath, h.VHostPath, h.ResourcePath, h.TopicPath,
+					time.Duration(h.RequestTimeout)*time.Millisecond, time.Duration(h.ConnectionTimeout)*time.Millisecond)
+			}
+			return httpBackend
+		case "internal":
+			return au.Internal()
+		}
+		return nil
+	}
+	var cache auth.Backend
+	resolve := func(name string) auth.Backend {
+		if name != "cache" {
+			return backend(name)
+		}
+		if cache == nil {
+			cb := cfg.AuthCache
+			authn, authz := backend(cb.Backend.Authn), backend(cb.Backend.Authz)
+			if authn == nil {
+				authn = authz
+			}
+			if authz == nil {
+				authz = authn
+			}
+			ttl := 15 * time.Second
+			if cb.TTL > 0 {
+				ttl = time.Duration(cb.TTL) * time.Millisecond
+			}
+			cache = auth.NewCacheBackend(authn, authz, ttl, cb.CacheRefusals)
+		}
+		return cache
+	}
+	var chain []auth.ChainEntry
+	for _, b := range cfg.AuthBackends {
+		authn, authz := resolve(b.Authn), resolve(b.Authz)
+		if authz == nil || (b.Authn != "" && authn == nil) {
+			slog.Warn("authentication backend not supported; ignored", "authn", b.Authn, "authz", b.Authz)
+			continue
+		}
+		if authn == nil {
+			// An authorization-only entry authenticates with the internal
+			// backend, as rabbit_access_control does.
+			authn = au.Internal()
+		}
+		chain = append(chain, auth.ChainEntry{Authn: authn, Authz: []auth.Backend{authz}})
+	}
+	return chain
+}
+
 // openBroker opens the data directory, users and broker core.
 func openBroker(cfg *config.Config) (*broker.Broker, error) {
 	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
@@ -88,6 +148,7 @@ func openBroker(cfg *config.Config) (*broker.Broker, error) {
 	if err != nil {
 		return nil, fmt.Errorf("cannot initialize users: %w", err)
 	}
+	au.SetChain(authChain(cfg, au))
 	st, err := store.New(cfg.DataDir)
 	if err != nil {
 		return nil, fmt.Errorf("cannot initialize store: %w", err)

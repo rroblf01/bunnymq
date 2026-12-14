@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/rroblf01/bunnymq/internal/auth"
 	"github.com/rroblf01/bunnymq/internal/broker"
 	"github.com/rroblf01/bunnymq/internal/model"
 )
@@ -221,11 +222,13 @@ func (c *amqpConn) handshake() error {
 	}
 	c.mechanism = mechanism
 	c.pid = c.newPid()
-	if !c.srv.Broker.Auth().Authenticate(username, password, c.nc.RemoteAddr()) {
+	name, ok := c.srv.Broker.Auth().Login(auth.LoginRequest{Username: username, Password: password, Remote: c.nc.RemoteAddr()})
+	if !ok {
 		c.emitAuthentication(false, username)
-		return &authError{text: "ACCESS_REFUSED - Login was refused using authentication mechanism " + mechanism}
+		return &authError{text: "ACCESS_REFUSED - Login was refused using authentication mechanism " + mechanism + ". For details see the broker logfile."}
 	}
-	c.user = username
+	c.user = name
+	username = name
 	c.emitAuthentication(true, username)
 
 	if err := c.sendTune(); err != nil {
@@ -294,10 +297,10 @@ func (c *amqpConn) handshake() error {
 	}
 	v, ok := c.srv.Broker.VHost(c.vhostName)
 	if !ok {
-		return &authError{code: ReplyNotFound, text: "NOT_FOUND - virtual host " + c.vhostName + " not found"}
+		return &authError{code: ReplyNotAllowed, text: "NOT_ALLOWED - vhost " + c.vhostName + " not found"}
 	}
-	if !c.srv.Broker.Auth().HasVHost(c.user, c.vhostName) {
-		return &authError{text: "ACCESS_REFUSED - no permissions for virtual host " + c.vhostName}
+	if !c.srv.Broker.Auth().HasVHostFrom(c.user, c.vhostName, c.nc.RemoteAddr(), nil) {
+		return &authError{code: ReplyNotAllowed, text: "NOT_ALLOWED - access to vhost '" + c.vhostName + "' refused for user '" + c.user + "'"}
 	}
 	c.vhost = v
 

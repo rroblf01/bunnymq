@@ -19,7 +19,7 @@ func TestPasswordAndPermissions(t *testing.T) {
 	if s.Authenticate("guest", "wrong", &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 1}) {
 		t.Fatal("wrong password accepted")
 	}
-	if !s.Can("guest", "/", "anything", "read") {
+	if !s.Can("guest", "/", "queue", "anything", "read") {
 		t.Fatal("default permission missing")
 	}
 	if err := s.Add("app", "secret", []string{"monitoring"}, []Permission{{
@@ -27,10 +27,10 @@ func TestPasswordAndPermissions(t *testing.T) {
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	if !s.Can("app", "/", "app.orders", "write") {
+	if !s.Can("app", "/", "queue", "app.orders", "write") {
 		t.Fatal("expected write permission")
 	}
-	if s.Can("app", "/", "other", "write") {
+	if s.Can("app", "/", "queue", "other", "write") {
 		t.Fatal("unexpected write permission")
 	}
 	if !s.HasVHost("app", "/") || s.HasVHost("app", "/missing") {

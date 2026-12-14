@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/rroblf01/bunnymq/internal/auth"
 	"github.com/rroblf01/bunnymq/internal/broker"
 	"github.com/rroblf01/bunnymq/internal/model"
 )
@@ -138,16 +139,21 @@ func (c *conn) connect(f *frame) bool {
 	if passcode == "" {
 		passcode = "guest"
 	}
-	if !c.srv.Broker.Auth().Authenticate(login, passcode, c.nc.RemoteAddr()) {
-		c.sendError("access refused")
-		return false
-	}
 	vhost := c.srv.VHost
 	if vhost == "" {
 		vhost = "/"
 	}
+	name, authOK := c.srv.Broker.Auth().Login(auth.LoginRequest{Username: login, Password: passcode, Remote: c.nc.RemoteAddr(),
+		Extra: [][2]string{{"vhost", vhost}}})
+	if !authOK {
+		// As RabbitMQ's STOMP plugin.
+		c.writeFrame("ERROR", map[string]string{"message": "Bad CONNECT", "content-type": "text/plain", "version": "1.0,1.1,1.2"},
+			[]byte("Access refused for user '"+login+"'"))
+		return false
+	}
+	login = name
 	v, ok := c.srv.Broker.VHost(vhost)
-	if !ok || !c.srv.Broker.Auth().HasVHost(login, vhost) {
+	if !ok || !c.srv.Broker.Auth().HasVHostFrom(login, vhost, c.nc.RemoteAddr(), nil) {
 		c.sendError("virtual host not found")
 		return false
 	}
@@ -258,7 +264,13 @@ func (c *conn) readLoop() {
 
 func (c *conn) handleSend(f *frame) {
 	exchange, key := mapDestination(f.headers["destination"])
-	if !c.allowed(exchangeOrKey(exchange, key), "write") {
+	// Publishing needs write on the exchange; the default exchange is
+	// checked as "amq.default", as in RabbitMQ.
+	target := exchange
+	if target == "" {
+		target = "amq.default"
+	}
+	if !c.allowed("exchange", target, "write") {
 		c.sendError("access refused")
 		return
 	}
@@ -282,13 +294,6 @@ func (c *conn) handleSend(f *frame) {
 	c.receipt(f)
 }
 
-func exchangeOrKey(exchange, key string) string {
-	if exchange == "" {
-		return key
-	}
-	return exchange
-}
-
 func (c *conn) handleSubscribe(f *frame) {
 	id := f.headers["id"]
 	dest := f.headers["destination"]
@@ -296,7 +301,13 @@ func (c *conn) handleSubscribe(f *frame) {
 		c.sendError("missing id or destination")
 		return
 	}
-	if !c.allowed(dest, "read") {
+	kind, name := "queue", dest
+	if ex, key := mapDestination(dest); ex != "" {
+		kind, name = "exchange", ex
+	} else if key != "" {
+		name = key
+	}
+	if !c.allowed(kind, name, "read") {
 		c.sendError("access refused")
 		return
 	}
@@ -686,14 +697,19 @@ func (c *conn) topicCheck(exchange, key, action string) *broker.Error {
 	if ex, ok := c.v.Exchange(exchange); !ok || ex.Type != "topic" {
 		return nil
 	}
-	if a.CanTopic(c.user, c.v.Name, exchange, key, action, nil) {
+	ok, berr := a.CheckTopic(c.user, c.v.Name, exchange, key, action, nil)
+	if ok {
 		return nil
 	}
-	return &broker.Error{Code: broker.CodeAccessRefused, Text: fmt.Sprintf("%s access to topic '%s' in exchange '%s' in vhost '%s' refused for user '%s'", action, key, exchange, c.v.Name, c.user)}
+	msg := fmt.Sprintf("%s access to topic '%s' in exchange '%s' in vhost '%s' refused for user '%s'", action, key, exchange, c.v.Name, c.user)
+	if berr != nil {
+		msg = berr.Describe(msg, 0)
+	}
+	return &broker.Error{Code: broker.CodeAccessRefused, Text: msg}
 }
 
-func (c *conn) allowed(resource, action string) bool {
-	return c.srv.Broker.Auth().Can(c.user, c.v.Name, resource, action)
+func (c *conn) allowed(kind, name, action string) bool {
+	return c.srv.Broker.Auth().Can(c.user, c.v.Name, kind, name, action)
 }
 
 func (c *conn) receipt(f *frame) {

@@ -95,6 +95,13 @@ type Store struct {
 	users    map[string]*User
 	path     string
 	loopback map[string]bool
+
+	// chain is the auth_backends configuration; empty means the internal
+	// backend alone. identities holds the users the chain authenticated
+	// with another backend than the internal one, by name.
+	chain      []chainEntry
+	idMu       sync.RWMutex
+	identities map[string]*Identity
 }
 
 // New creates a store, loading users.json when present.
@@ -186,7 +193,7 @@ func hasTag(tags []string, tag string) bool {
 }
 
 // HasTag reports whether a user carries a management tag.
-func (s *Store) HasTag(username, tag string) bool {
+func (s *Store) hasTagInternal(username, tag string) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	u := s.users[username]
@@ -194,7 +201,7 @@ func (s *Store) HasTag(username, tag string) bool {
 }
 
 // Tags returns a user's tags.
-func (s *Store) Tags(username string) []string {
+func (s *Store) tagsInternal(username string) []string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if u := s.users[username]; u != nil {
@@ -346,7 +353,7 @@ func (s *Store) saveLocked() error {
 
 // Authenticate validates a username and password. The remote address is used
 // to enforce loopback-only accounts.
-func (s *Store) Authenticate(username, password string, remote net.Addr) bool {
+func (s *Store) authenticateInternal(username, password string, remote net.Addr) bool {
 	s.mu.RLock()
 	u := s.users[username]
 	restricted := s.loopback[username]
@@ -388,7 +395,7 @@ func compilePermission(pattern string) *regexp.Regexp {
 }
 
 // Can checks an action (configure, write or read) on a resource in a vhost.
-func (s *Store) Can(username, vhost, resource, action string) bool {
+func (s *Store) canInternal(username, vhost, resource, action string) bool {
 	s.mu.RLock()
 	u := s.users[username]
 	s.mu.RUnlock()
@@ -421,7 +428,7 @@ func (s *Store) Can(username, vhost, resource, action string) bool {
 }
 
 // HasVHost reports whether a user has any permission in a virtual host.
-func (s *Store) HasVHost(username, vhost string) bool {
+func (s *Store) hasVHostInternal(username, vhost string) bool {
 	s.mu.RLock()
 	u := s.users[username]
 	s.mu.RUnlock()
@@ -505,7 +512,7 @@ func (s *Store) DeleteTopicPermissions(name, vhost, exchange string) (bool, erro
 // exchange access is granted; otherwise the routing key must match the
 // pattern after {username}, {vhost} and the other variables are expanded. An
 // empty pattern matches only the empty routing key.
-func (s *Store) CanTopic(username, vhost, exchange, routingKey, action string, vars map[string]string) bool {
+func (s *Store) canTopicInternal(username, vhost, exchange, routingKey, action string, vars map[string]string) bool {
 	s.mu.RLock()
 	u := s.users[username]
 	s.mu.RUnlock()
@@ -543,7 +550,7 @@ func expandTopicPattern(pattern, username, vhost string, vars map[string]string)
 
 // HasTopicPermissions reports whether a user has topic permissions in a
 // virtual host, so callers can skip building the check's arguments.
-func (s *Store) HasTopicPermissions(username, vhost string) bool {
+func (s *Store) hasTopicPermissionsInternal(username, vhost string) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if u := s.users[username]; u != nil {

@@ -76,7 +76,7 @@ func (c *conn) declareStream(name string, args model.Table, code uint16) uint16 
 		return code
 	case !validStreamName(name):
 		return codePreconditionFailed
-	case !c.allowed(name, "configure"):
+	case !c.allowed("queue", name, "configure"):
 		return codeAccessRefused
 	}
 	if q, exists := c.v.Queue(name); exists {
@@ -97,7 +97,7 @@ func (c *conn) deleteStream(corr uint32, r *reader) {
 		c.respond(cmdDelete, corr, codeStreamDoesNotExist)
 		return
 	}
-	if !c.allowed(name, "configure") {
+	if !c.allowed("queue", name, "configure") {
 		c.respond(cmdDelete, corr, codeAccessRefused)
 		return
 	}
@@ -153,7 +153,7 @@ func (c *conn) streamStats(corr uint32, r *reader) {
 		c.send(w.bytesOut())
 		return
 	}
-	if !c.allowed(name, "read") {
+	if !c.allowed("queue", name, "read") {
 		w.u16(codeAccessRefused)
 		w.u32(0)
 		c.send(w.bytesOut())
@@ -233,7 +233,7 @@ func (c *conn) partitions(corr uint32, r *reader) {
 	switch {
 	case !ok:
 		w.u16(codeStreamDoesNotExist)
-	case !c.allowed(name, "read"):
+	case !c.allowed("queue", name, "read"):
 		w.u16(codeAccessRefused)
 		list = nil
 	default:
@@ -251,7 +251,7 @@ func (c *conn) route(corr uint32, r *reader) {
 	switch {
 	case err != nil:
 		w.u16(codeStreamDoesNotExist)
-	case !c.allowed(name, "read"):
+	case !c.allowed("queue", name, "read"):
 		w.u16(codeAccessRefused)
 	default:
 		w.u16(codeOK)
@@ -300,11 +300,11 @@ func (c *conn) declareSuperStream(name string, parts, keys []string, args model.
 			return codeStreamAlreadyExists
 		}
 	}
-	if !c.allowed(name, "configure") || !c.allowed(name, "write") {
+	if !c.allowed("exchange", name, "configure") || !c.allowed("exchange", name, "write") {
 		return codeAccessRefused
 	}
 	for _, p := range parts {
-		if !c.allowed(p, "configure") || !c.allowed(p, "write") {
+		if !c.allowed("queue", p, "configure") || !c.allowed("queue", p, "write") {
 			return codeAccessRefused
 		}
 	}
@@ -334,12 +334,12 @@ func (c *conn) deleteSuperStream(corr uint32, r *reader) {
 		c.respond(cmdDeleteSuperStream, corr, codeStreamDoesNotExist)
 		return
 	}
-	if !c.allowed(name, "configure") {
+	if !c.allowed("exchange", name, "configure") {
 		c.respond(cmdDeleteSuperStream, corr, codeAccessRefused)
 		return
 	}
 	for _, p := range parts {
-		if !c.allowed(p, "configure") {
+		if !c.allowed("queue", p, "configure") {
 			c.respond(cmdDeleteSuperStream, corr, codeAccessRefused)
 			return
 		}
