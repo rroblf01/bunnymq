@@ -16,6 +16,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -96,6 +97,7 @@ func openBroker(cfg *config.Config) (*broker.Broker, error) {
 	return broker.New(broker.Config{
 		DefaultVHost: cfg.DefaultVHost, SyncWrites: cfg.SyncWrites, NodeName: cfg.NodeName,
 		ConsumerTimeout: timeout, ConsumerTimeoutClose: cfg.ConsumerTimeoutResponse == "close_channel",
+		ConsistentHashExchange: slices.Contains(cfg.EnabledPlugins, config.PluginConsistentHash),
 	}, st, au)
 }
 

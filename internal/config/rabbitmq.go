@@ -31,6 +31,11 @@ const (
 	// PluginStreamManagement adds the stream pages and /api/stream endpoints
 	// to the management plugin.
 	PluginStreamManagement = "rabbitmq_stream_management"
+	// PluginConsistentHash adds the x-consistent-hash exchange type, and
+	// PluginEventExchange the amq.rabbitmq.event exchange. Like RabbitMQ,
+	// neither is enabled by default.
+	PluginConsistentHash = "rabbitmq_consistent_hash_exchange"
+	PluginEventExchange  = "rabbitmq_event_exchange"
 )
 
 // DefaultPlugins is the plugin set used when no enabled_plugins file or
@@ -42,6 +47,7 @@ var DefaultPlugins = []string{PluginManagement, PluginPrometheus, PluginMQTT, Pl
 var supportedPlugins = map[string]bool{
 	PluginManagement: true, PluginPrometheus: true, PluginMQTT: true, PluginSTOMP: true,
 	PluginWebMQTT: true, PluginWebSTOMP: true, PluginStream: true, PluginStreamManagement: true,
+	PluginConsistentHash: true, PluginEventExchange: true,
 	"rabbitmq_management_agent": true, "rabbitmq_amqp1_0": true, "rabbitmq_web_dispatch": true,
 }
 

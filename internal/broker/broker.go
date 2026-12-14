@@ -27,6 +27,9 @@ type Config struct {
 	// (consumer_timeout_response = close_channel) instead of cancelling the
 	// consumer and returning its messages.
 	ConsumerTimeoutClose bool
+	// ConsistentHashExchange enables the x-consistent-hash exchange type
+	// (rabbitmq_consistent_hash_exchange).
+	ConsistentHashExchange bool
 }
 
 // Stats holds broker-wide counters.

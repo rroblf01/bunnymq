@@ -1,0 +1,447 @@
+"""Exchange type and tracing differential scenarios: BunnyMQ versus RabbitMQ
+4.3 (consistent hash and local random exchanges, the event exchange and the
+firehose tracer)."""
+
+import base64
+import datetime
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+
+import pika
+from pika.exceptions import ChannelClosedByBroker, ConnectionClosedByBroker, UnroutableError
+
+VH = "exchanges-diff"
+
+
+def api(host, method, path, body=None, user="guest", password="guest"):
+    data = json.dumps(body).encode() if body is not None else None
+    r = urllib.request.Request(f"http://{host}:15672{path}", data=data, method=method)
+    r.add_header("Authorization", "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode())
+    r.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(r, timeout=10) as res:
+            raw = res.read()
+            return res.status, (json.loads(raw) if raw else None)
+    except urllib.error.HTTPError as e:
+        raw = e.read()
+        try:
+            return e.code, json.loads(raw)
+        except ValueError:
+            return e.code, None
+
+
+def connect(host, vhost=VH, user="guest", password="guest", name=None):
+    props = {"connection_name": name} if name else None
+    return pika.BlockingConnection(pika.ConnectionParameters(
+        host=host, virtual_host=vhost, credentials=pika.PlainCredentials(user, password),
+        client_properties=props))
+
+
+def refused(fn):
+    try:
+        fn()
+        return "ok"
+    except ChannelClosedByBroker as e:
+        return ["channel", e.reply_code, e.reply_text]
+    except ConnectionClosedByBroker as e:
+        return ["connection", e.reply_code, e.reply_text]
+
+
+def setup(host):
+    api(host, "DELETE", f"/api/vhosts/{VH}")
+    api(host, "PUT", f"/api/vhosts/{VH}", {})
+    api(host, "PUT", f"/api/permissions/{VH}/guest", {"configure": ".*", "write": ".*", "read": ".*"})
+
+
+def drain(ch, queue):
+    out = []
+    while True:
+        method, props, body = ch.basic_get(queue, auto_ack=True)
+        if method is None:
+            return out
+        out.append((method, props, body))
+
+
+def norm(value, host):
+    """Makes broker-specific values (host names, pids, addresses, times)
+    comparable."""
+    if isinstance(value, dict) and "exchange_types" in value:
+        # BunnyMQ always has the delayed message exchange; this RabbitMQ
+        # runs without its plugin.
+        value = dict(value, exchange_types=[t for t in value["exchange_types"] if t != "x-delayed-message"])
+    if isinstance(value, dict):
+        return {k: norm(v, host) for k, v in sorted(value.items())}
+    if isinstance(value, (list, tuple)):
+        return [norm(v, host) for v in value]
+    if isinstance(value, bytes):
+        try:
+            value = value.decode()
+        except UnicodeDecodeError:
+            return "<binary>"
+    if isinstance(value, datetime.datetime):
+        return "<time>"
+    if isinstance(value, str):
+        value = value.replace(f"rabbit@{host}", "rabbit@<node>")
+        value = re.sub(r"<[\w@.-]*\.\d+\.\d+>", "<pid>", value)
+        value = re.sub(r"\d+\.\d+\.\d+\.\d+:\d+", "<addr>", value)
+        value = re.sub(r"amq\.gen-[\w-]+", "amq.gen-<id>", value)
+        value = re.sub(r"amq\.ctag-[\w-]+", "amq.ctag-<id>", value)
+    return value
+
+
+# ---- x-consistent-hash -----------------------------------------------------
+
+def hash_setup(host, name, args=None, weights=(1, 1, 2, 3)):
+    c = connect(host)
+    ch = c.channel()
+    ch.exchange_declare(name, "x-consistent-hash", durable=True, arguments=args)
+    queues = []
+    for i, w in enumerate(weights):
+        q = f"{name}.q{i}"
+        ch.queue_declare(q, durable=True)
+        ch.queue_bind(q, name, str(w))
+        queues.append(q)
+    return c, ch, queues
+
+
+def assignment(ch, queues, field):
+    """Which queue each message landed in, by the given body or header."""
+    out = {}
+    for q in queues:
+        for _, props, body in drain(ch, q):
+            out[field(props, body)] = q
+    return out
+
+
+def scenario_consistent_hash_routing_key(host):
+    setup(host)
+    c, ch, queues = hash_setup(host, "chx")
+    for i in range(2000):
+        ch.basic_publish("chx", f"key-{i}", f"key-{i}".encode())
+    time.sleep(0.5)
+    where = assignment(ch, queues, lambda p, b: b.decode())
+    counts = {q: sum(1 for v in where.values() if v == q) for q in queues}
+    # The same key always lands in the same queue.
+    for i in range(50):
+        ch.basic_publish("chx", f"key-{i}", f"again-{i}".encode())
+    time.sleep(0.3)
+    again = assignment(ch, queues, lambda p, b: b.decode().replace("again", "key"))
+    stable = all(where[k] == q for k, q in again.items())
+    c.close()
+    return {"counts": counts, "first": [where[f"key-{i}"] for i in range(40)], "stable": stable}
+
+
+def scenario_consistent_hash_header_and_property(host):
+    setup(host)
+    out = {}
+    for label, args, publish in [
+        ("header", {"hash-header": "user"},
+         lambda i: pika.BasicProperties(headers={"user": f"u{i}"})),
+        ("message_id", {"hash-property": "message_id"},
+         lambda i: pika.BasicProperties(message_id=f"m{i}")),
+        ("correlation_id", {"hash-property": "correlation_id"},
+         lambda i: pika.BasicProperties(correlation_id=f"c{i}")),
+        ("timestamp", {"hash-property": "timestamp"},
+         lambda i: pika.BasicProperties(timestamp=1_700_000_000 + i)),
+    ]:
+        name = f"chx-{label}"
+        c, ch, queues = hash_setup(host, name, args)
+        for i in range(300):
+            ch.basic_publish(name, "ignored", str(i).encode(), publish(i))
+        # Without the header or property.
+        ch.basic_publish(name, "ignored", b"missing")
+        time.sleep(0.5)
+        where = assignment(ch, queues, lambda p, b: b.decode())
+        out[label] = {"first": [where.get(str(i)) for i in range(25)],
+                      "missing": where.get("missing"), "total": len(where)}
+        c.close()
+    return out
+
+
+def attempt(host, fn):
+    """Runs fn(channel) on a new connection; returns 'ok' or the error."""
+    c = connect(host)
+    try:
+        return refused(lambda: fn(c.channel()))
+    finally:
+        if c.is_open:
+            c.close()
+
+
+def scenario_consistent_hash_errors(host):
+    setup(host)
+    out = {}
+    for label, args in [("both_args", {"hash-header": "h", "hash-property": "message_id"}),
+                        ("bad_property", {"hash-property": "nope"}),
+                        ("header_not_string", {"hash-header": 5}),
+                        ("property_not_string", {"hash-property": 5})]:
+        out[label] = attempt(host, lambda ch, a=args, l=label: ch.exchange_declare(
+            f"chx-{l}", "x-consistent-hash", arguments=a))
+    c = connect(host)
+    ch = c.channel()
+    ch.exchange_declare("chx-e", "x-consistent-hash")
+    ch.queue_declare("chx-e.q", durable=True)
+    ch.exchange_declare("chx-dst", "fanout")
+    c.close()
+    for label, key in [("weight_word", "abc"), ("weight_zero", "0"), ("weight_negative", "-1"),
+                       ("weight_empty", ""), ("weight_max", "10000"), ("weight_too_big", "10001"),
+                       ("weight_spaces", " 2")]:
+        out[label] = attempt(host, lambda ch, k=key: ch.queue_bind("chx-e.q", "chx-e", k))
+        attempt(host, lambda ch, k=key: ch.queue_unbind("chx-e.q", "chx-e", k))
+    out["exchange_destination"] = attempt(host, lambda ch: ch.exchange_bind("chx-dst", "chx-e", "2"))
+    c = connect(host)
+    ch = c.channel()
+    # Unbinding removes the queue from the ring; with no binding left the
+    # message is unroutable.
+    ch.queue_bind("chx-e.q", "chx-e", "3")
+    ch.queue_unbind("chx-e.q", "chx-e", "3")
+    ch.exchange_unbind("chx-dst", "chx-e", "2")
+    ch.confirm_delivery()
+    try:
+        ch.basic_publish("chx-e", "k", b"x", mandatory=True)
+        out["after_unbind"] = "routed"
+    except UnroutableError:
+        out["after_unbind"] = "unroutable"
+    c.close()
+    status, x = api(host, "GET", f"/api/exchanges/{VH}/chx-e")
+    out["api"] = {k: x.get(k) for k in ("type", "durable", "auto_delete", "internal", "arguments")} if status == 200 else status
+    status, overview = api(host, "GET", "/api/overview")
+    out["exchange_types"] = sorted(t["name"] for t in overview.get("exchange_types", []))
+    return out
+
+
+def scenario_consistent_hash_rebinding(host):
+    """Adding a queue moves only part of the keys; removing it moves them back."""
+    setup(host)
+    c, ch, queues = hash_setup(host, "chx-r", weights=(1, 1, 1))
+    ch.queue_declare("chx-r.extra", durable=True)
+    def route():
+        for i in range(600):
+            ch.basic_publish("chx-r", f"k{i}", f"k{i}".encode())
+        time.sleep(0.5)
+        return assignment(ch, queues + ["chx-r.extra"], lambda p, b: b.decode())
+    before = route()
+    ch.queue_bind("chx-r.extra", "chx-r", "1")
+    added = route()
+    ch.queue_unbind("chx-r.extra", "chx-r", "1")
+    removed = route()
+    c.close()
+    return {"moved_when_added": sum(1 for k in before if before[k] != added[k]),
+            "only_to_new_queue": all(added[k] in (before[k], "chx-r.extra") for k in before),
+            "same_after_removal": before == removed,
+            "first": [added[f"k{i}"] for i in range(30)]}
+
+
+# ---- x-local-random ---------------------------------------------------------
+
+def scenario_local_random(host):
+    setup(host)
+    out = {}
+    out["declare"] = attempt(host, lambda ch: ch.exchange_declare("lr", "x-local-random"))
+    out["declare_durable"] = attempt(host, lambda ch: ch.exchange_declare("lr-d", "x-local-random", durable=True))
+    queues = [f"lr.q{i}" for i in range(3)]
+    for i, q in enumerate(queues):
+        attempt(host, lambda ch, q=q: ch.queue_declare(q, durable=True))
+        out[f"bind_{i}"] = attempt(host, lambda ch, q=q: ch.queue_bind(q, "lr", ""))
+    out["bind_with_key"] = attempt(host, lambda ch: ch.queue_bind(queues[0], "lr", "anything"))
+    attempt(host, lambda ch: ch.exchange_declare("lr-dst", "fanout"))
+    out["exchange_destination"] = attempt(host, lambda ch: ch.exchange_bind("lr-dst", "lr", ""))
+    c = connect(host)
+    ch = c.channel()
+    for i in range(300):
+        ch.basic_publish("lr", f"rk{i}", str(i).encode())
+    time.sleep(0.5)
+    got = {q: len(drain(ch, q)) for q in queues}
+    out["total"] = sum(got.values())
+    out["every_queue_used"] = all(n > 0 for n in got.values())
+    ch.exchange_declare("lr-empty", "x-local-random")
+    ch.confirm_delivery()
+    try:
+        ch.basic_publish("lr-empty", "k", b"x", mandatory=True)
+        out["no_binding"] = "routed"
+    except UnroutableError:
+        out["no_binding"] = "unroutable"
+    c.close()
+    status, x = api(host, "GET", f"/api/exchanges/{VH}/lr")
+    out["api"] = {k: x.get(k) for k in ("type", "durable", "auto_delete", "internal")} if status == 200 else status
+    return out
+
+
+# ---- x-modulus-hash and sender-selected distribution (CC/BCC) ------------
+
+def scenario_modulus_hash(host):
+    setup(host)
+    c = connect(host)
+    ch = c.channel()
+    ch.exchange_declare("mx", "x-modulus-hash")
+    queues = [f"mx.q{i}" for i in (3, 1, 2)]
+    for q in queues:
+        ch.queue_declare(q, durable=True)
+        ch.queue_bind(q, "mx", "whatever")
+    ch.exchange_declare("mx-dst", "fanout")
+    ch.exchange_bind("mx-dst", "mx", "")
+    ch.queue_declare("mx.via-exchange", durable=True)
+    ch.queue_bind("mx.via-exchange", "mx-dst", "")
+    for i in range(400):
+        ch.basic_publish("mx", f"k{i}", f"k{i}".encode())
+    ch.basic_publish("mx", "k0", b"cc", pika.BasicProperties(headers={"CC": ["k1", "k2"]}))
+    time.sleep(0.5)
+    where = {}
+    for q in queues + ["mx.via-exchange"]:
+        for _, _, body in drain(ch, q):
+            where[body.decode()] = q
+    c.close()
+    return {"keys": [where.get(f"k{i}") for i in range(400)], "with_cc": where.get("cc")}
+
+
+def scenario_sender_selected(host):
+    setup(host)
+    c = connect(host)
+    ch = c.channel()
+    ch.exchange_declare("ssd", "direct")
+    ch.exchange_declare("sst", "topic")
+    for q in ("ss.a", "ss.b", "ss.c", "ss.d"):
+        ch.queue_declare(q, durable=True)
+    ch.queue_bind("ss.a", "ssd", "a")
+    ch.queue_bind("ss.b", "ssd", "b")
+    ch.queue_bind("ss.c", "ssd", "c")
+    ch.queue_bind("ss.d", "sst", "d.*")
+    ch.basic_publish("ssd", "a", b"direct", pika.BasicProperties(headers={"CC": ["b"], "BCC": ["c", "a"], "x": 1}))
+    ch.basic_publish("sst", "none", b"topic", pika.BasicProperties(headers={"CC": ["d.1", "d.2"]}))
+    ch.basic_publish("", "ss.a", b"default", pika.BasicProperties(headers={"CC": ["ss.b"], "BCC": ["ss.c"]}))
+    time.sleep(0.5)
+    out = {}
+    out["cc_not_list"] = refused(lambda: (ch.basic_publish("ssd", "z", b"x", pika.BasicProperties(headers={"CC": "a"})), ch.queue_declare("ss.a", passive=True)))
+    ch = c.channel()
+    for q in ("ss.a", "ss.b", "ss.c", "ss.d"):
+        out[q] = [[b.decode(), m.routing_key, p.headers] for m, p, b in drain(ch, q)]
+    c.close()
+    return out
+
+
+# ---- the event exchange (rabbitmq_event_exchange) --------------------------
+
+def scenario_event_exchange(host):
+    setup(host)
+    out = {}
+    status, x = api(host, "GET", "/api/exchanges/%2F/amq.rabbitmq.event")
+    out["exchange"] = {k: x.get(k) for k in ("type", "durable", "auto_delete", "internal")} if status == 200 else status
+    out["in_other_vhost"] = api(host, "GET", f"/api/exchanges/{VH}/amq.rabbitmq.event")[0]
+
+    listener = connect(host, vhost="/")
+    lch = listener.channel()
+    q = lch.queue_declare("", exclusive=True).method.queue
+    lch.queue_bind(q, "amq.rabbitmq.event", "#")
+    time.sleep(0.5)
+    drain(lch, q)
+
+    # Actions whose events we expect, in this order.
+    c = connect(host, name="events-actor")
+    ch = c.channel()
+    ch.exchange_declare("ev.x", "direct", durable=True)
+    ch.queue_declare("ev.q", durable=True, arguments={"x-max-length": 10})
+    ch.queue_bind("ev.q", "ev.x", "rk", arguments={"a": 1})
+    tag = ch.basic_consume("ev.q", lambda *a: None, consumer_tag="ev-consumer")
+    ch.basic_cancel(tag)
+    ch.queue_unbind("ev.q", "ev.x", "rk", arguments={"a": 1})
+    ch.queue_delete("ev.q")
+    ch.exchange_delete("ev.x")
+    c.close()
+    api(host, "PUT", "/api/users/ev-user", {"password": "p", "tags": "monitoring"})
+    api(host, "PUT", "/api/users/ev-user", {"password": "p2", "tags": "monitoring"})
+    api(host, "PUT", f"/api/permissions/{VH}/ev-user", {"configure": ".*", "write": ".*", "read": ".*"})
+    api(host, "DELETE", f"/api/permissions/{VH}/ev-user")
+    api(host, "DELETE", "/api/users/ev-user")
+    api(host, "PUT", f"/api/policies/{VH}/ev-policy", {"pattern": "^x", "definition": {"max-length": 5}})
+    api(host, "DELETE", f"/api/policies/{VH}/ev-policy")
+    api(host, "PUT", f"/api/vhost-limits/{VH}/max-queues", {"value": 10})
+    api(host, "DELETE", f"/api/vhost-limits/{VH}/max-queues")
+    api(host, "PUT", "/api/vhosts/ev-vhost", {})
+    api(host, "DELETE", "/api/vhosts/ev-vhost")
+    try:
+        connect(host, password="wrong").close()
+    except Exception:
+        pass
+    time.sleep(1)
+
+    events = []
+    for _, props, body in drain(lch, q):
+        events.append({"key": _.routing_key, "headers": norm(props.headers or {}, host),
+                       "body": body.decode(), "timestamp": props.timestamp is not None,
+                       "content_type": props.content_type, "delivery_mode": props.delivery_mode})
+    listener.close()
+    out["events"] = events
+    return out
+
+
+# ---- the firehose tracer ---------------------------------------------------
+
+def scenario_firehose(host):
+    setup(host)
+    out = {}
+    status, x = api(host, "GET", f"/api/exchanges/{VH}/amq.rabbitmq.trace")
+    out["exchange"] = {k: x.get(k) for k in ("type", "durable", "auto_delete", "internal")} if status == 200 else status
+    out["tracing_before"] = api(host, "GET", f"/api/vhosts/{VH}")[1].get("tracing")
+    out["trace_on"] = api(host, "PUT", f"/api/vhosts/{VH}", {"tracing": True})[0]
+    out["tracing_after"] = api(host, "GET", f"/api/vhosts/{VH}")[1].get("tracing")
+
+    c = connect(host, name="tracer")
+    ch = c.channel()
+    tq = ch.queue_declare("", exclusive=True).method.queue
+    ch.queue_bind(tq, "amq.rabbitmq.trace", "#")
+    ch.exchange_declare("fx", "direct")
+    ch.queue_declare("fq", durable=True)
+    ch.queue_bind("fq", "fx", "rk")
+    ch.basic_publish("fx", "rk", b"traced body", pika.BasicProperties(
+        content_type="text/plain", message_id="m1", headers={"h": "v"}, delivery_mode=2))
+    ch.basic_publish("fx", "nowhere", b"unrouted")
+    time.sleep(0.3)
+    method, props, body = ch.basic_get("fq", auto_ack=False)
+    ch.basic_nack(method.delivery_tag, requeue=True)
+    method, props, body = ch.basic_get("fq", auto_ack=True)
+    time.sleep(0.5)
+    traces = []
+    for m, p, b in drain(ch, tq):
+        traces.append({"key": m.routing_key, "exchange": m.exchange, "headers": norm(p.headers or {}, host),
+                       "body": b.decode(), "props": norm({k: v for k, v in vars(p).items() if v is not None and k != "headers"}, host)})
+    out["traces"] = traces
+
+    out["trace_off"] = api(host, "PUT", f"/api/vhosts/{VH}", {"tracing": False})[0]
+    ch.basic_publish("fx", "rk", b"not traced")
+    time.sleep(0.3)
+    out["after_off"] = len(drain(ch, tq))
+    c.close()
+    return out
+
+
+SCENARIOS = [v for k, v in sorted(globals().items()) if k.startswith("scenario_")]
+if len(sys.argv) > 1:
+    SCENARIOS = [s for s in SCENARIOS if any(a in s.__name__ for a in sys.argv[1:])]
+
+hosts = [h for h in (os.environ.get("BROKER_A"), os.environ.get("BROKER_B")) if h]
+failures = []
+for scenario in SCENARIOS:
+    results = []
+    for host in hosts:
+        try:
+            results.append(norm(scenario(host), host))
+        except Exception as e:  # report, keep going
+            results.append(f"exception {type(e).__name__}: {e}")
+        api(host, "DELETE", f"/api/vhosts/{VH}")
+    if len(hosts) == 1:
+        print(f"{scenario.__name__}: {json.dumps(results[0], indent=1)}", flush=True)
+        continue
+    status = "ok" if results[0] == results[1] else "MISMATCH"
+    print(f"{status:8} {scenario.__name__}: A={json.dumps(results[0])}\n         B={json.dumps(results[1])}", flush=True)
+    if results[0] != results[1]:
+        failures.append(scenario.__name__)
+
+if len(hosts) == 2:
+    if failures:
+        raise SystemExit(f"exchanges differential mismatches: {', '.join(failures)}")
+    print(f"exchanges-diff: ok ({len(SCENARIOS)} scenarios)")

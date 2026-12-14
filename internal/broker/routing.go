@@ -151,7 +151,10 @@ func (e *Exchange) index(b *Binding) {
 			e.topic = &topicNode{}
 		}
 		e.topic.insert(b)
+	case ConsistentHashType:
+		e.ringAdd(b)
 	}
+	e.sorted.Store(nil)
 }
 
 // unindex removes b from the exchange's indexes. The caller holds e.mu.
@@ -171,7 +174,10 @@ func (e *Exchange) unindex(b *Binding) {
 		if e.topic != nil {
 			e.topic.remove(b)
 		}
+	case ConsistentHashType:
+		e.ringRemove(b)
 	}
+	e.sorted.Store(nil)
 }
 
 // without removes b from list in place: index slices are owned by the

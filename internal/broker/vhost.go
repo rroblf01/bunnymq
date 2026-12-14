@@ -1,6 +1,8 @@
 package broker
 
 import (
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 
@@ -135,7 +137,11 @@ func (v *VHost) DeclareExchange(name, typ string, passive, durable, autoDelete, 
 		typ = "direct"
 	}
 	switch typ {
-	case "direct", "fanout", "topic", "headers", DelayedExchangeType:
+	case "direct", "fanout", "topic", "headers", DelayedExchangeType, ModulusHashType, LocalRandomType:
+	case ConsistentHashType:
+		if !v.broker.cfg.ConsistentHashExchange {
+			return nil, errf(CodeCommandInvalid, "unknown exchange type %q", typ)
+		}
 	default:
 		return nil, errf(CodeCommandInvalid, "unknown exchange type %q", typ)
 	}
@@ -169,6 +175,11 @@ func (v *VHost) DeclareExchange(name, typ string, passive, durable, autoDelete, 
 	}
 	if passive {
 		return nil, errf(CodeNotFound, "no exchange '%s' in vhost '%s'", name, v.Name)
+	}
+	if typ == ConsistentHashType {
+		if err := validateHashArgs(args); err != nil {
+			return nil, err
+		}
 	}
 	if typ == DelayedExchangeType {
 		// Like the plugin, only a new exchange is validated.
@@ -405,6 +416,9 @@ func (v *VHost) BindQueue(queueName, exchangeName, routingKey string, args model
 	if !ok {
 		return errf(CodeNotFound, "exchange %q not found", exchangeName)
 	}
+	if err := ex.validateBinding(q, routingKey); err != nil {
+		return err
+	}
 	ex.BindQueue(q, routingKey, args)
 	v.broker.save()
 	return nil
@@ -443,6 +457,9 @@ func (v *VHost) BindExchange(destination, source, routingKey string, args model.
 	src, ok := v.Exchange(source)
 	if !ok {
 		return errf(CodeNotFound, "exchange %q not found", source)
+	}
+	if err := src.validateBinding(nil, routingKey); err != nil {
+		return err
 	}
 	src.BindExchange(dst, routingKey, args)
 	v.broker.save()
@@ -554,6 +571,11 @@ func (v *VHost) publish(exchangeName, routingKey string, msg *model.Message, d *
 	var res PublishResult
 	var queues []*Queue
 	var source *Exchange
+	if accept == nil {
+		if err := validateCCHeaders(msg); err != nil {
+			return res, err
+		}
+	}
 	if exchangeName == "" && strings.HasPrefix(routingKey, replyToPrefix) {
 		// Direct reply-to: the reply goes straight to the consumer and is
 		// neither queued nor persisted.
@@ -569,8 +591,10 @@ func (v *VHost) publish(exchangeName, routingKey string, msg *model.Message, d *
 		return res, nil
 	}
 	if exchangeName == "" {
-		if q, ok := v.Queue(routingKey); ok {
-			queues = append(queues, q)
+		for _, k := range routingKeys(routingKey, msg) {
+			if q, ok := v.Queue(k); ok && !slices.Contains(queues, q) {
+				queues = append(queues, q)
+			}
 		}
 	} else {
 		ex, ok := v.Exchange(exchangeName)
@@ -588,7 +612,7 @@ func (v *VHost) publish(exchangeName, routingKey string, msg *model.Message, d *
 				return res, err
 			}
 		} else {
-			queues = v.route(ex, routingKey, msg.Properties.Headers)
+			queues = v.route(ex, routingKey, msg)
 		}
 		// Follow the alternate-exchange chain while the message is unroutable.
 		for cur := ex; len(queues) == 0 && cur != nil; {
@@ -601,7 +625,7 @@ func (v *VHost) publish(exchangeName, routingKey string, msg *model.Message, d *
 			if !ok || seen[next] {
 				break
 			}
-			queues = v.route(next, routingKey, msg.Properties.Headers)
+			queues = v.route(next, routingKey, msg)
 			cur = next
 		}
 	}
@@ -617,6 +641,9 @@ func (v *VHost) publish(exchangeName, routingKey string, msg *model.Message, d *
 			source.publishIn.Add(1)
 			source.publishOut.Add(uint64(len(queues)))
 		}
+	}
+	if len(queues) > 0 {
+		msg = withoutBCC(msg)
 	}
 	for _, q := range queues {
 		if accept != nil && !accept(q) {
@@ -647,18 +674,65 @@ func (v *VHost) Route(exchange, routingKey string) ([]*Queue, *Error) {
 	return v.route(ex, routingKey, nil), nil
 }
 
-func (v *VHost) route(ex *Exchange, routingKey string, headers model.Table) []*Queue {
-	r := router{key: routingKey, headers: headers}
+func (v *VHost) route(ex *Exchange, routingKey string, msg *model.Message) []*Queue {
+	r := router{keys: routingKeys(routingKey, msg), msg: msg}
+	if msg != nil {
+		r.headers = msg.Properties.Headers
+	}
 	r.visit(ex, 0)
 	return r.queues
+}
+
+// withoutBCC returns msg without its BCC header, which RabbitMQ removes
+// before delivery so that recipients do not see it.
+func withoutBCC(msg *model.Message) *model.Message {
+	if _, ok := msg.Properties.Headers["BCC"]; !ok {
+		return msg
+	}
+	out := *msg
+	out.Properties.Headers = maps.Clone(msg.Properties.Headers)
+	delete(out.Properties.Headers, "BCC")
+	return &out
+}
+
+// validateCCHeaders rejects CC and BCC headers that are not arrays, as
+// RabbitMQ does when it parses the message.
+func validateCCHeaders(msg *model.Message) *Error {
+	for _, h := range []string{"CC", "BCC"} {
+		if v, ok := msg.Properties.Headers[h]; ok {
+			if _, isArray := v.([]any); !isArray {
+				return errf(CodePreconditionFail, "invalid message: {unacceptable_type_in_header,%q,%s}", h, fieldType(v))
+			}
+		}
+	}
+	return nil
+}
+
+// routingKeys returns the routing key followed by those of the CC and BCC
+// headers (sender-selected distribution), as RabbitMQ routes them.
+func routingKeys(routingKey string, msg *model.Message) []string {
+	keys := []string{routingKey}
+	if msg == nil {
+		return keys
+	}
+	for _, h := range []string{"CC", "BCC"} {
+		list, _ := msg.Properties.Headers[h].([]any)
+		for _, k := range list {
+			if s, ok := stringValue(k); ok {
+				keys = append(keys, s)
+			}
+		}
+	}
+	return keys
 }
 
 // router collects the queues a message reaches, following exchange-to-exchange
 // bindings. Most publishes reach a few queues through one exchange, so
 // destinations are deduplicated by a linear scan until there are many.
 type router struct {
-	key       string
+	keys      []string
 	headers   model.Table
+	msg       *model.Message
 	queues    []*Queue
 	queueSet  map[*Queue]struct{}
 	exchanges []*Exchange
@@ -674,7 +748,7 @@ func (r *router) visit(ex *Exchange, depth int) {
 		}
 	}
 	r.exchanges = append(r.exchanges, ex)
-	for _, b := range ex.match(r.key, r.headers) {
+	for _, b := range ex.match(r) {
 		if b.Queue != nil {
 			r.addQueue(b.Queue)
 		} else if b.Exchange != nil {

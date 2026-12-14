@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- The `x-consistent-hash` exchange type, enabled with the
+  `rabbitmq_consistent_hash_exchange` plugin as in RabbitMQ. It hashes the
+  routing key, a header or a property exactly as the plugin does, so messages
+  land in the same queue as on RabbitMQ.
+- The `x-modulus-hash` and `x-local-random` exchange types, built into
+  RabbitMQ 4.
+- Sender-selected distribution: the `CC` and `BCC` headers add routing keys,
+  and `BCC` is removed before delivery.
+
+### Fixed
+
+- With publisher confirms turned on after some publishes on the same
+  channel, the first confirm carried the wrong delivery tag and clients
+  waited for it forever.
+- An `INTERNAL_ERROR` now closes the connection, as in RabbitMQ, instead of
+  only the channel.
+
 ## v1.2.0
 
 ### Fixed

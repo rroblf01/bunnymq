@@ -161,6 +161,19 @@ services:
       BROKER_A: bunnymq
       BROKER_B: rabbitmq
 
+  exchanges-diff:
+    build:
+      context: .
+      dockerfile: exchanges.Dockerfile
+    depends_on:
+      bunnymq:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    environment:
+      BROKER_A: bunnymq
+      BROKER_B: rabbitmq
+
   stream-proto-diff:
     build:
       context: .

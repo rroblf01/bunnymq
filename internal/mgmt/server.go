@@ -357,7 +357,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 			"global": []int{600, 60, 5}, "basic": []int{600, 60}, "detailed": []int{600},
 		},
 		"is_op_policy_updating_enabled": false,
-		"exchange_types":                exchangeTypes(),
+		"exchange_types":                s.exchangeTypes(),
 		"object_totals": map[string]any{
 			"connections": len(conns), "channels": totalChannels(conns),
 			"exchanges": exchanges, "queues": queues, "consumers": consumers,

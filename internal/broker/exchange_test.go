@@ -50,7 +50,7 @@ func TestRoutingIndexesFollowBindings(t *testing.T) {
 			t.Fatalf("%s: %d bindings", typ, n)
 		}
 		headers := model.Table{"k": "v"}
-		got := len(e.match("a.b", headers))
+		got := len(e.match(&router{keys: []string{"a.b"}, headers: headers}))
 		want := map[string]int{"direct": 2, "topic": 3, "fanout": 3, "headers": 3}[typ]
 		if got != want {
 			t.Fatalf("%s: %d matches, want %d", typ, got, want)
@@ -59,7 +59,7 @@ func TestRoutingIndexesFollowBindings(t *testing.T) {
 			t.Fatalf("%s: unbind", typ)
 		}
 		e.removeDestination(q2, nil)
-		if n := len(e.match("a.b", headers)); n != 0 || len(e.Bindings()) != 0 {
+		if n := len(e.match(&router{keys: []string{"a.b"}, headers: headers})); n != 0 || len(e.Bindings()) != 0 {
 			t.Fatalf("%s: %d matches after removing every binding", typ, n)
 		}
 		if e.topic != nil && !e.topic.empty() {
@@ -80,7 +80,7 @@ func BenchmarkTopicRouting(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if len(e.match("sensors.42.temperature", nil)) != 2 {
+		if len(e.match(&router{keys: []string{"sensors.42.temperature"}})) != 2 {
 			b.Fatal("wrong match")
 		}
 	}

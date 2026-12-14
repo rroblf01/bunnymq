@@ -145,6 +145,23 @@ Implemented:
   management API reports `messages_delayed`. Unlike the plugin on RabbitMQ
   4.2, topic delayed exchanges route, and a non-numeric `x-delay` string routes
   the message right away instead of closing the connection.
+- The `x-consistent-hash` exchange of the consistent hash exchange plugin,
+  built in and available when `rabbitmq_consistent_hash_exchange` is in
+  `enabled_plugins`. A binding key is the destination's weight (1 to 10000).
+  The routing key, the `hash-header` header or the `hash-property` property
+  (`message_id`, `correlation_id` or `timestamp`) is hashed with the plugin's
+  algorithm (Erlang's `phash2` and jump consistent hashing), so a message
+  reaches the same queue as on RabbitMQ, and adding a queue only moves
+  messages to the new one. Declaration and binding errors are the plugin's.
+  A header that holds a float, table or array is hashed differently from
+  RabbitMQ, though still to a stable queue.
+- The built-in `x-modulus-hash` exchange (one destination picked by the hash
+  of the routing keys, as RabbitMQ picks it) and `x-local-random` exchange
+  (one random bound queue, with RabbitMQ's binding rules: empty binding key,
+  classic queues only).
+- Sender-selected distribution: the `CC` and `BCC` header arrays add routing
+  keys, and `BCC` is removed before delivery. A `CC` or `BCC` header that is
+  not an array is refused, as in RabbitMQ.
 
 Known limitations:
 

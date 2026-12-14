@@ -375,7 +375,7 @@ func (s *Server) nodeJSON() map[string]any {
 		"applications":     []map[string]any{{"name": "rabbit", "description": "BunnyMQ", "version": s.Version}},
 		"enabled_plugins":  nonNilStrings(s.Config.EnabledPlugins),
 		"partitions":       []any{},
-		"exchange_types":   exchangeTypes(),
+		"exchange_types":   s.exchangeTypes(),
 		"versions":         map[string]any{"rabbitmq": s.Version, "erlang": "none", "go": runtime.Version()},
 		"os":               map[string]any{"name": runtime.GOOS, "arch": runtime.GOARCH},
 		"rabbitmq_version": s.Version, "erlang_version": "none", "erlang_full_version": "none (BunnyMQ is written in Go)",

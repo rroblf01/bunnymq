@@ -7,12 +7,14 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/rroblf01/bunnymq/internal/auth"
 	"github.com/rroblf01/bunnymq/internal/broker"
+	"github.com/rroblf01/bunnymq/internal/config"
 	"github.com/rroblf01/bunnymq/internal/model"
 )
 
@@ -154,15 +156,23 @@ func (s *Server) exchangeJSON(v *broker.VHost, e *broker.Exchange) map[string]an
 	return out
 }
 
-// exchangeTypes lists the exchange types for the overview and nodes.
-func exchangeTypes() []map[string]any {
-	return []map[string]any{
+// exchangeTypes lists the exchange types for the overview and nodes, sorted
+// by name as RabbitMQ lists them.
+func (s *Server) exchangeTypes() []map[string]any {
+	types := []map[string]any{
 		{"name": "direct", "description": "AMQP direct exchange, as per the AMQP specification", "enabled": true},
 		{"name": "fanout", "description": "AMQP fanout exchange, as per the AMQP specification", "enabled": true},
 		{"name": "headers", "description": "AMQP headers exchange, as per the AMQP specification", "enabled": true},
 		{"name": "topic", "description": "AMQP topic exchange, as per the AMQP specification", "enabled": true},
-		{"name": broker.DelayedExchangeType, "description": "Delayed Message Exchange.", "enabled": true},
 	}
+	if s.Config != nil && slices.Contains(s.Config.EnabledPlugins, config.PluginConsistentHash) {
+		types = append(types, map[string]any{"name": broker.ConsistentHashType, "description": "Consistent Hashing Exchange", "enabled": true})
+	}
+	return append(types,
+		map[string]any{"name": broker.DelayedExchangeType, "description": "Delayed Message Exchange.", "enabled": true},
+		map[string]any{"name": broker.LocalRandomType, "description": "Picks one random local binding (queue) to route via (to).", "enabled": true},
+		map[string]any{"name": broker.ModulusHashType, "description": "Modulus Hashing Exchange", "enabled": true},
+	)
 }
 
 // exchangeName maps the management API's name for the default exchange.

@@ -30,8 +30,11 @@ type Exchange struct {
 	mu       sync.RWMutex
 	bindings []*Binding // in creation order, for listings and fanout/headers routing
 	byKey    map[bindingKey][]*Binding
-	direct   map[string][]*Binding // direct exchanges: bindings by routing key
-	topic    *topicNode            // topic exchanges: trie of binding patterns
+	direct   map[string][]*Binding      // direct exchanges: bindings by routing key
+	topic    *topicNode                 // topic exchanges: trie of binding patterns
+	ring     []ringEntry                // consistent hash exchanges: destinations and weights
+	ringSize int                        // their total weight, the number of buckets
+	sorted   atomic.Pointer[[]*Binding] // modulus hash exchanges: bindings sorted by destination, built on demand
 	vhost    *VHost
 	// policyArgs holds arguments contributed by the matching policy. They are
 	// kept apart from Args so redeclaration equivalence uses declared values.
@@ -168,23 +171,36 @@ func (e *Exchange) removeDestination(q *Queue, dst *Exchange) bool {
 	return changed
 }
 
-func (e *Exchange) match(routingKey string, headers model.Table) []*Binding {
+func (e *Exchange) match(r *router) []*Binding {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	switch e.kind {
 	case "direct":
-		return append([]*Binding(nil), e.direct[routingKey]...)
+		if len(r.keys) == 1 {
+			return append([]*Binding(nil), e.direct[r.keys[0]]...)
+		}
+		var out []*Binding
+		for _, k := range r.keys {
+			out = append(out, e.direct[k]...)
+		}
+		return out
 	case "topic":
 		if e.topic == nil {
 			return nil
 		}
-		return e.topic.match(topicWords(routingKey), 0, nil)
+		var out []*Binding
+		for _, k := range r.keys {
+			out = e.topic.match(topicWords(k), 0, out)
+		}
+		return out
 	case "fanout":
 		return append([]*Binding(nil), e.bindings...)
+	case ConsistentHashType, ModulusHashType, LocalRandomType:
+		return e.matchOne(r)
 	}
 	var out []*Binding
 	for _, b := range e.bindings {
-		if headersMatch(b.Args, headers) {
+		if headersMatch(b.Args, r.headers) {
 			out = append(out, b)
 		}
 	}
