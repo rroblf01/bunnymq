@@ -16,7 +16,8 @@
 - AMQP 1.0 dynamic sources and targets: `temporary-queue` termini get an
   exclusive queue deleted with the link, and `rabbitmq:volatile-queue`
   sources a direct reply-to address, as in RabbitMQ 4.3.
-- AMQP 1.0 property filter expressions on streams, as in RabbitMQ 4.3.
+- AMQP 1.0 property and SQL filter expressions on streams, as in RabbitMQ
+  4.3.
 - `mqtt.mailbox_soft_limit`: the QoS 0 session queue drops its oldest
   messages while more than the limit (200) wait for a slow client, as in
   RabbitMQ.

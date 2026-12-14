@@ -696,6 +696,85 @@ def scenario_property_filters(host):
     return out
 
 
+def scenario_sql_filters(host):
+    """SQL filter expressions on a stream: operators, three-valued logic,
+    LIKE, IN, IS NULL, arithmetic, identifiers of each section, invalid
+    expressions (left out of the filter set) and the exclusion of property
+    filters."""
+    from rabbitmq_amqp_python_client.qpid.proton import Described
+    from rabbitmq_amqp_python_client.qpid.proton._data import ulong
+    from rabbitmq_amqp_python_client.qpid.proton.reactor import Filter
+    import pika
+
+    def sql(expr, code=False):
+        return Described(ulong(0x120) if code else symbol("amqp:sql-filter"), expr)
+
+    first = Described(symbol("rabbitmq:stream-offset-spec"), "first")
+
+    def take(q, filters, n=8):
+        c = blocking(host)
+        r = c.create_receiver("/queues/" + q, credit=20, options=Filter(filters))
+        src = r.link.remote_source
+        src.filter.rewind()
+        echo = sorted(str(k) for k in src.filter.get_object()) if src.filter.next() else None
+        got = []
+        try:
+            for _ in range(n):
+                msg = r.receive(timeout=1.5)
+                got.append(norm(msg.body))
+                r.accept()
+        except Exception as e:
+            got.append(type(e).__name__)
+        r.close()
+        c.close()
+        return [echo, got]
+
+    m = Mgmt(host)
+    q = name("sql")
+    m.req("PUT", "/queues/" + q, {"arguments": {"x-queue-type": "stream"}})
+    m.close()
+    c = blocking(host)
+    s = c.create_sender("/queues/" + q)
+    send(s, Message(body="a", subject="order.created", id="m-1", priority=7, durable=True,
+                    application_properties={"k": 1, "f": 2.5, "s": "red-apple", "b": True, "weird key": "w"}))
+    send(s, Message(body="b", subject="order.deleted", id=ulong(2), creation_time=1700000000.0,
+                    application_properties={"k": 2, "s": "green_apple", "b": False}))
+    send(s, Message(body="c", subject="invoice.created", application_properties={"k": -3, "s": "100%"}))
+    s.close()
+    c.close()
+    pc = pika.BlockingConnection(pika.ConnectionParameters(host))
+    ch = pc.channel()
+    ch.basic_publish("", q, b"d", pika.BasicProperties(message_id="m-4", priority=2, timestamp=1700000000,
+                                                       headers={"k": 4, "s": "red-cherry"}))
+    pc.close()
+    time.sleep(0.5)
+    exprs = [
+        "k = 1", "k <> 1", "k > 1", "k >= 2 AND k < 4", "k = 1 OR s LIKE 'green%'", "NOT k = 1",
+        "missing = 1", "NOT missing = 1", "missing = 1 OR k = 2", "missing IS NULL", "k IS NOT NULL",
+        "s LIKE 'red%'", "s LIKE '%apple'", "s LIKE 'r_d%'", "s LIKE '%e%'", "s NOT LIKE 'red%'",
+        "s LIKE 'green\\_%' ESCAPE '\\'", "s LIKE '100!%' ESCAPE '!'", "k IN (1, 4)", "k NOT IN (1, 4)",
+        "f = 2.5", "f > 2", "k + 1 = 2", "k * 2 = 4", "k / 2 = 0.5", "k % 2 = 0", "-k = 3", "k / 0 = 1",
+        "b = TRUE", "b", "NOT b", "p.subject = 'order.created'", "properties.subject LIKE 'order.%'",
+        "p.message_id = 'm-4'", "p.message_id = 2", "h.priority > 4", "header.priority = 4",
+        "p.creation_time = 1700000000000", "[weird key] = 'w'", "a.k = 1", "application_properties.s = 'red-apple'",
+        "UTC() > 0", "k = '1'", "s > 'h'", "(k = 1) = TRUE", "0x6D2D31 = p.message_id",
+        "k = 1 AND", "lower(s) = 'x'", "true = b", "p.nope = 1", "x.y = 1", "k LIKE 'a' ESCAPE 'ab'",
+        "s LIKE 'a\\' ESCAPE '\\'", "k = 1 = 1",
+    ]
+    out = {e: take(q, {symbol("o"): first, symbol("sql-filter"): sql(e)}) for e in exprs}
+    out["by_code"] = take(q, {symbol("o"): first, symbol("sql-filter"): sql("k = 2", code=True)})
+    out["other_key"] = take(q, {symbol("o"): first, symbol("q"): sql("k = 2")})
+    out["sql_then_property"] = take(q, {symbol("o"): first, symbol("sql-filter"): sql("k = 2"),
+                                        symbol("p"): Described(symbol("amqp:properties-filter"), {symbol("subject"): "order.created"})})
+    out["property_then_sql"] = take(q, {symbol("o"): first,
+                                        symbol("p"): Described(symbol("amqp:properties-filter"), {symbol("subject"): "order.created"}),
+                                        symbol("sql-filter"): sql("k = 2")})
+    m = Mgmt(host)
+    m.req("DELETE", "/queues/" + q)
+    m.close()
+    return out
+
+
 def scenario_stream(host):
     """Consuming a stream: rabbitmq:stream-* filters, settlement and the
     x-stream-offset annotation."""

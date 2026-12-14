@@ -5,6 +5,7 @@ import (
 	"math"
 	"strings"
 
+	"github.com/rroblf01/bunnymq/internal/broker"
 	"github.com/rroblf01/bunnymq/internal/model"
 )
 
@@ -18,6 +19,7 @@ import (
 const (
 	descPropertiesFilter    = 0x173
 	descAppPropertiesFilter = 0x174
+	descSQLFilter           = 0x120
 	maxFilterFields         = 16
 )
 
@@ -60,7 +62,11 @@ type propFilter struct {
 type filterSet struct {
 	effective orderedMap
 	props     []propFilter
+	sql       *sqlNode
 }
+
+// filtering reports whether the set filters messages.
+func (fs filterSet) filtering() bool { return len(fs.props) > 0 || fs.sql != nil }
 
 // parseFilterSet reads a source's filter set (decoded in order).
 func parseFilterSet(set orderedMap) filterSet {
@@ -74,6 +80,24 @@ func parseFilterSet(set orderedMap) filterSet {
 		d, isDescribed := e.Value.(described)
 		name := descriptorName(d.Desc)
 		switch {
+		case string(e.Key.(symbol)) == "sql-filter":
+			// SQL and property filter expressions are mutually exclusive.
+			if len(fs.props) > 0 || fs.sql != nil || !isDescribed {
+				continue
+			}
+			if name != "amqp:sql-filter" && descriptorCode(d.Desc) != descSQLFilter {
+				continue
+			}
+			src, isStr := d.Value.(string)
+			if !isStr {
+				continue
+			}
+			n, err := parseSQL(src)
+			if err != nil {
+				continue
+			}
+			fs.sql = n
+			kept = append(kept, e)
 		case isDescribed && strings.HasPrefix(name, "rabbitmq:stream-"):
 			if validStreamFilter(name, d.Value) {
 				kept = append(kept, e)
@@ -85,7 +109,7 @@ func parseFilterSet(set orderedMap) filterSet {
 			}
 		case isDescribed:
 			f, ok := parsePropFilter(d)
-			if !ok || len(fs.props) > 0 && hasSection(fs.props, f.app) {
+			if !ok || fs.sql != nil || len(fs.props) > 0 && hasSection(fs.props, f.app) {
 				continue
 			}
 			fs.props = append(fs.props, f)
@@ -346,24 +370,29 @@ func (r refValue) match(v any) bool {
 	return nv == r.v
 }
 
-// matches evaluates the property filters on a message, read as an AMQP 1.0
-// consumer would receive it.
-func matchesPropFilters(filters []propFilter, msg *model.Message) bool {
+// match evaluates the set's filter expressions on a message, read as an
+// AMQP 1.0 consumer would receive it.
+func (fs filterSet) match(msg *model.Message) bool {
 	sections, err := splitSections(encodeDelivery(model.Entry{Message: msg}))
 	if err != nil {
 		return false
 	}
-	var props []any
+	var header, props []any
 	var app map[string]any
 	for _, s := range sections {
 		switch s.code {
+		case secHeader:
+			header = asList(s.value)
 		case secProperties:
 			props = asList(s.value)
 		case secAppProps:
 			app = asMap(s.value)
 		}
 	}
-	for _, f := range filters {
+	if fs.sql != nil {
+		return fs.sql.eval(&sqlMessage{priority: field(header, 1), props: props, app: app}) == true
+	}
+	for _, f := range fs.props {
 		for _, pm := range f.fields {
 			if f.app {
 				v, ok := app[pm.key]
@@ -423,4 +452,13 @@ func replyTerminus(source any, stream bool, effective orderedMap, hasFilter bool
 	}
 	fields[10] = nil
 	return described{Desc: d.Desc, Value: fields}
+}
+
+// offeredCapabilities are the link capabilities RabbitMQ offers for a
+// queue: streams support the filter expressions.
+func offeredCapabilities(q *broker.Queue) any {
+	if !q.IsStream() {
+		return nil
+	}
+	return array{Code: 0xa3, Items: []any{symbol("AMQP_FILTEX_PROP_V1_0"), symbol("AMQP_FILTEX_SQL_V1_0")}}
 }

@@ -257,8 +257,8 @@ Implemented:
 
 Known limitations:
 
-- No link resumption, no AMQP 1.0 transactions and no SQL filter
-  expressions. AMQP 1.0 transactions are an explicit
+- No link resumption and no AMQP 1.0 transactions. AMQP 1.0 transactions are
+  an explicit
   non-goal; see [`v1-scope.md`](v1-scope.md).
 - Binding locations returned by `GET /bindings` identify arguments with a
   32-bit hash of the same shape as RabbitMQ's, but not RabbitMQ's
@@ -525,6 +525,16 @@ segment files (`streams/` in the data directory). As in RabbitMQ 4.3:
   attach is answered with the filters in place: filters that do not parse
   are left out, and other queue types echo property filters without
   applying them, like RabbitMQ.
+- AMQP 1.0 SQL filter expressions (`sql-filter`, `amqp:sql-filter` by name
+  or code) on streams, with RabbitMQ 4.3's grammar and limits (4096
+  characters, 200 tokens): comparison, arithmetic, `AND`/`OR`/`NOT` with
+  unknown values, `LIKE` with `ESCAPE`, `IN`, `IS [NOT] NULL`, `UTC()`,
+  string, binary, number and boolean literals, and identifiers for
+  application properties (plain or `[delimited]`), `header.priority` and
+  the properties fields (`properties.`/`p.`, `application_properties.`/
+  `a.`). An SQL filter and property filters exclude each other, the last
+  one in the filter set winning. Stream attaches offer the
+  `AMQP_FILTEX_PROP_V1_0` and `AMQP_FILTEX_SQL_V1_0` capabilities.
 - `basic.get`, `queue.purge` and automatic acknowledgement close the
   connection with `NOT_IMPLEMENTED`; `x-priority` is refused.
 - AMQP 1.0 receivers use the `rabbitmq:stream-offset-spec`,

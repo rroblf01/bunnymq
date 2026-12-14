@@ -438,9 +438,8 @@ func (s *session) attachConsumer(f *frame, l *link) *amqpError {
 			s.refuseAttach(f, brokerError(err))
 			return nil
 		}
-		if len(fs.props) > 0 {
-			props := fs.props
-			spec.Match = func(m *model.Message) bool { return matchesPropFilters(props, m) }
+		if fs.filtering() {
+			spec.Match = fs.match
 		}
 		l.consumer.Stream = spec
 	}
@@ -456,7 +455,7 @@ func (s *session) attachConsumer(f *frame, l *link) *amqpError {
 	}
 	_ = s.send(perfAttach, []any{
 		l.name, l.handle, false, sndSettle, uint8(0), replySource, field(f.Fields, 6),
-		nil, false, uint32(0), field(f.Fields, 10),
+		nil, false, uint32(0), field(f.Fields, 10), offeredCapabilities(q),
 	}, nil)
 	reg := c.srv.Broker.RegisterSubscription(broker.SubscriptionInfo{
 		Protocol: "AMQP 1.0", ConnectionID: c.connID, User: c.user, VHost: c.vhost,
