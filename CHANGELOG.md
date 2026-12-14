@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v1.1.0
 
 Correctness and drop-in release. Every change below was checked against
 RabbitMQ 4.3.8: AMQP 0-9-1 behaviour with the differential suite (28
