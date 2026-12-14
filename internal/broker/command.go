@@ -101,6 +101,7 @@ const (
 	opLimits          = "vhost.limits"
 	opTracing         = "vhost.tracing"
 	opClusterName     = "cluster.name"
+	opNodeQueuesDrop  = "node.queues.drop"
 	opAuth            = "auth"
 )
 
@@ -261,6 +262,7 @@ func init() {
 		opLimits:          applyLimits,
 		opTracing:         applyTracing,
 		opClusterName:     applyClusterName,
+		opNodeQueuesDrop:  applyNodeQueuesDrop,
 	}
 }
 

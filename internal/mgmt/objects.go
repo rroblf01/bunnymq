@@ -427,7 +427,22 @@ func (s *Server) queueJSON(v *broker.VHost, q *broker.Queue) map[string]any {
 	if info.IdleSince.IsZero() {
 		delete(out, "idle_since")
 	}
+	if state == "down" {
+		// Statistics come from the queue's node: RabbitMQ lists a queue
+		// whose node is down with its definition only.
+		for k := range out {
+			if !downQueueKeys[k] {
+				delete(out, k)
+			}
+		}
+		out["internal_owner"] = false
+	}
 	return out
+}
+
+var downQueueKeys = map[string]bool{
+	"name": true, "vhost": true, "node": true, "state": true, "type": true, "arguments": true,
+	"durable": true, "auto_delete": true, "exclusive": true, "internal": true, "internal_owner": true,
 }
 
 func (s *Server) handleQueues(w http.ResponseWriter, r *http.Request) {
@@ -464,6 +479,9 @@ func (s *Server) handleQueueGetInfo(w http.ResponseWriter, r *http.Request) {
 	if out["state"] == "down" {
 		// The queue's own page says so differently, as in RabbitMQ.
 		out["state"] = "stopped"
+		out["consumer_details"], out["deliveries"], out["incoming"] = []any{}, []any{}, []any{}
+		out["garbage_collection"] = map[string]any{"fullsweep_after": -1, "max_heap_size": -1,
+			"min_bin_vheap_size": -1, "min_heap_size": -1, "minor_gcs": -1}
 	}
 	writeJSON(w, http.StatusOK, out)
 }

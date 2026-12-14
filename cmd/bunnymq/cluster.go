@@ -144,7 +144,7 @@ func startCluster(ctx context.Context, cfg *config.Config, b *broker.Broker, log
 	}
 	// The exclusive and transient queues this node held before it stopped
 	// died with it.
-	b.DropQueuesOf(cfg.NodeName)
+	b.DropQueuesOf(cfg.NodeName, true)
 	logger.Info("cluster member", "members", node.Members(), "leader", node.Leader())
 	return node, tr, nil
 }
@@ -209,7 +209,11 @@ func (c *clusterControl) Forget(node string) error {
 	}
 	ctx, cancel := context.WithTimeout(c.ctx, 30*time.Second)
 	defer cancel()
-	return n.Forget(ctx, node)
+	if err := n.Forget(ctx, node); err != nil {
+		return err
+	}
+	c.b.DropQueuesOf(node, true)
+	return nil
 }
 
 // stop leaves the cluster machinery on shutdown.

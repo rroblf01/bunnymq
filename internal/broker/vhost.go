@@ -501,7 +501,8 @@ func (v *VHost) deleteQueue(actor, name string, ifUnused, ifEmpty bool) *Error {
 		return errf(CodeNotFound, "no queue '%s' in vhost '%s'", name, v.Name)
 	}
 	if q.remote != nil && !q.remote.available() {
-		return errf(CodeInternalError, "queue '%s' in vhost '%s' process is stopped by supervisor", name, v.Name)
+		// RabbitMQ closes the connection with the bare reply name.
+		return &Error{Code: CodeInternalError}
 	}
 	// Consumers and messages are the state of the queue's own node.
 	if ifUnused && q.HasConsumers() {

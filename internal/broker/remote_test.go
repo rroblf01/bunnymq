@@ -307,3 +307,36 @@ func TestRemoteQueue(t *testing.T) {
 		return !ok
 	})
 }
+
+func TestDropQueuesOf(t *testing.T) {
+	_, brokers := newFakeCluster(t, 2)
+	v0, _ := brokers[0].VHost("/")
+	for _, q := range []struct {
+		name               string
+		durable, exclusive bool
+	}{{"durable", true, false}, {"transient", false, false}, {"exclusive", false, true}} {
+		owner := ""
+		if q.exclusive {
+			owner = "conn-1"
+		}
+		if _, err := v0.DeclareQueue(q.name, false, q.durable, q.exclusive, false, nil, owner); err != nil {
+			t.Fatal(err)
+		}
+	}
+	v1, _ := brokers[1].VHost("/")
+	if len(v1.Queues()) != 3 {
+		t.Fatalf("queues not replicated: %d", len(v1.Queues()))
+	}
+	names := func() []string {
+		var out []string
+		for _, q := range v1.Queues() {
+			out = append(out, q.Name)
+		}
+		slices.Sort(out)
+		return out
+	}
+	brokers[1].DropQueuesOf("rabbit@n0", false)
+	eventually(t, "exclusive queue dropped", func() bool { return slices.Equal(names(), []string{"durable", "transient"}) })
+	brokers[1].DropQueuesOf("rabbit@n0", true)
+	eventually(t, "transient queue dropped", func() bool { return slices.Equal(names(), []string{"durable"}) })
+}

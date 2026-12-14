@@ -996,30 +996,44 @@ func (p *proxy) forgetIfDone() {
 // ---- nodes going down -------------------------------------------------------
 
 // LostNodeGrace is how long a node stays unreachable before its exclusive
-// and transient queues are deleted.
+// queues are deleted.
 var LostNodeGrace = 5 * time.Second
 
-// DropQueuesOf deletes the exclusive and transient queues node held, as
-// RabbitMQ does when a node is lost (they died with it) or restarts.
-// The queues are those node holds when it is called; they are deleted in
-// the background.
-func (b *Broker) DropQueuesOf(node string) {
-	var cmds []*command
+// DropQueuesOf deletes the exclusive queues node held, as RabbitMQ does
+// when a node is lost (they died with its connections), and with transient
+// its transient queues too, as when the node restarts or is forgotten:
+// until then they are listed as down. The queues are chosen when the
+// command is applied, so a restarting node that has not caught up with the
+// log yet still finds the queues it declared before it stopped. It runs in
+// the background, waiting for a majority if need be.
+func (b *Broker) DropQueuesOf(node string, transient bool) {
+	c := &command{Op: opNodeQueuesDrop, Actor: InternalActor, Home: node}
+	if transient {
+		c.Kind = "transient"
+	}
+	go func() {
+		for range 20 {
+			b.mu.RLock()
+			closed := b.closed
+			b.mu.RUnlock()
+			if closed || b.exec(c) == nil {
+				return
+			}
+		}
+	}()
+}
+
+// applyNodeQueuesDrop deletes the exclusive queues of node c.Home, and its
+// transient ones when c.Kind is "transient".
+func applyNodeQueuesDrop(b *Broker, c *command) error {
 	for _, v := range b.VHosts() {
 		for _, q := range v.Queues() {
-			if q.Home == node && (q.Exclusive || !q.Durable) {
-				cmds = append(cmds, &command{Op: opQueueDelete, Actor: InternalActor, VHost: v.Name, Name: q.Name, Inc: q.Inc})
+			if q.Home == c.Home && (q.Exclusive || c.Kind == "transient" && !q.Durable) {
+				v.removeQueue(c.Actor, q.Name)
 			}
 		}
 	}
-	if len(cmds) == 0 {
-		return
-	}
-	go func() {
-		for _, c := range cmds {
-			_ = b.exec(c)
-		}
-	}()
+	return nil
 }
 
 // RunsSingletons reports whether this node runs what a cluster runs once
@@ -1063,7 +1077,7 @@ func (r *remote) peerChanged(node string, up bool) {
 	go func() {
 		time.Sleep(LostNodeGrace)
 		if !r.p.Connected(node) {
-			r.b.DropQueuesOf(node)
+			r.b.DropQueuesOf(node, false)
 		}
 	}()
 	// As the queue's node: the consumers and basic.get messages of the
