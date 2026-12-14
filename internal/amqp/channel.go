@@ -217,6 +217,14 @@ func (ch *channel) CanDeliver(c *broker.Consumer) bool {
 	return ch.conn.writable()
 }
 
+// traceSource identifies the channel in firehose trace messages.
+func (ch *channel) traceSource() broker.TraceSource {
+	return broker.TraceSource{
+		Connection: ch.conn.nc.RemoteAddr().String() + " -> " + ch.conn.nc.LocalAddr().String(),
+		User:       ch.conn.user, Channel: int(ch.id),
+	}
+}
+
 func (ch *channel) Deliver(c *broker.Consumer, e model.Entry) error {
 	ch.mu.Lock()
 	if ch.closed {
@@ -242,6 +250,9 @@ func (ch *channel) Deliver(c *broker.Consumer, e model.Entry) error {
 	w.ShortStr(e.Message.Exchange)
 	w.ShortStr(e.Message.RoutingKey)
 	prefix := EncodeFrame(FrameMethod, ch.id, EncodeMethod(ClassBasic, BasicDeliver, w.Bytes()))
+	if ch.conn.vhost.Tracing() {
+		ch.conn.vhost.TraceDeliver(ch.traceSource(), c.Queue.Name, e.Message, e.Redelivered)
+	}
 	if err := ch.sendContent(prefix, e.Message); err != nil {
 		ch.mu.Lock()
 		if _, ok := ch.unacked[tag]; ok {
@@ -921,6 +932,9 @@ func (ch *channel) handleBasic(methodID uint16, r *Reader) bool {
 		w.U32(uint32(remaining))
 		prefix := EncodeFrame(FrameMethod, ch.id, EncodeMethod(ClassBasic, BasicGetOk, w.Bytes()))
 		_ = ch.sendContent(prefix, e.Message)
+		if ch.conn.vhost.Tracing() {
+			ch.conn.vhost.TraceDeliver(ch.traceSource(), q.Name, e.Message, e.Redelivered)
+		}
 		st := ch.conn.srv.Broker.Stats()
 		st.Delivered.Add(1)
 		st.Gets.Add(1)
@@ -1203,6 +1217,9 @@ func (ch *channel) routePublish(p *pendingPublish, durable *sync.WaitGroup) bool
 	if err != nil {
 		ch.fail(err.Code, err.Text)
 		return false
+	}
+	if ch.conn.vhost.Tracing() {
+		ch.conn.vhost.TracePublish(ch.traceSource(), p.exchange, p.routingKey, msg, res.Queues)
 	}
 	if res.Routed == 0 && p.mandatory {
 		w := NewWriter()

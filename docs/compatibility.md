@@ -162,6 +162,13 @@ Implemented:
 - Sender-selected distribution: the `CC` and `BCC` header arrays add routing
   keys, and `BCC` is removed before delivery. A `CC` or `BCC` header that is
   not an array is refused, as in RabbitMQ.
+- The firehose tracer: every vhost has the internal `amq.rabbitmq.trace`
+  topic exchange, and `rabbitmqctl trace_on`/`trace_off` (or the management
+  API's vhost `tracing` field) turn tracing on and off; the setting survives a
+  restart. While it is on, AMQP 0-9-1 publishes and deliveries are copied to
+  the exchange as `publish.<exchange>` and `deliver.<queue>` messages with
+  RabbitMQ's headers. Publishes and deliveries over MQTT, STOMP, AMQP 1.0 and
+  the stream protocol are not traced.
 
 Known limitations:
 

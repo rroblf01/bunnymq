@@ -574,6 +574,7 @@ type VHostSnapshot struct {
 	// exported in definitions.
 	OperatorPolicies []Policy           `json:"operator_policies,omitempty"`
 	Limits           map[string]int64   `json:"limits,omitempty"`
+	Tracing          bool               `json:"tracing,omitempty"`
 	Exchanges        []ExchangeSnapshot `json:"exchanges"`
 	Queues           []QueueSnapshot    `json:"queues"`
 }
@@ -611,7 +612,7 @@ func (b *Broker) snapshot() Snapshot {
 	b.mu.RUnlock()
 	for _, v := range b.VHosts() {
 		vs := VHostSnapshot{Name: v.Name, Metadata: v.Metadata(), Policies: v.Policies(),
-			OperatorPolicies: v.OperatorPolicies(), Limits: v.Limits()}
+			OperatorPolicies: v.OperatorPolicies(), Limits: v.Limits(), Tracing: v.Tracing()}
 		for _, q := range v.Queues() {
 			// Like RabbitMQ, only durable, non-exclusive queues survive a
 			// restart.
@@ -659,6 +660,7 @@ func (b *Broker) restore(snap Snapshot) error {
 		v := newVHost(b, vs.Name)
 		v.meta = vs.Metadata
 		v.limits = vs.Limits
+		v.tracing.Store(vs.Tracing)
 		for _, p := range vs.Policies {
 			p := p
 			p.Definition = model.TableFromJSON(p.Definition)

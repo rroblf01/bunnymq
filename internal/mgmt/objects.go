@@ -44,7 +44,7 @@ func (s *Server) vhostJSON(v *broker.VHost) map[string]any {
 	}
 	return map[string]any{
 		"name": v.Name, "description": meta.Description, "tags": tags,
-		"default_queue_type": dqt, "tracing": false, "protected_from_deletion": false,
+		"default_queue_type": dqt, "tracing": v.Tracing(), "protected_from_deletion": false,
 		"metadata":      map[string]any{"description": meta.Description, "tags": tags, "default_queue_type": dqt},
 		"cluster_state": map[string]any{s.node(): "running"},
 		"messages":      ready + unacked, "messages_ready": ready, "messages_unacknowledged": unacked,
@@ -84,6 +84,7 @@ func (s *Server) handleVHostPut(w http.ResponseWriter, r *http.Request) {
 		Description      string  `json:"description"`
 		Tags             tagList `json:"tags"`
 		DefaultQueueType string  `json:"default_queue_type"`
+		Tracing          *bool   `json:"tracing"`
 	}
 	if err := readBody(r, &req); err != nil {
 		badRequest(w, err.Error())
@@ -96,6 +97,9 @@ func (s *Server) handleVHostPut(w http.ResponseWriter, r *http.Request) {
 	}
 	v, _ := s.Broker.VHost(name)
 	v.SetMetadata(broker.VHostMetadata{Description: req.Description, Tags: req.Tags, DefaultQueueType: req.DefaultQueueType})
+	if req.Tracing != nil {
+		v.SetTracing(*req.Tracing)
+	}
 	if existed {
 		w.WriteHeader(http.StatusNoContent)
 		return

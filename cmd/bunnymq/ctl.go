@@ -424,6 +424,19 @@ func runRabbitmqctl(argv []string) {
 			break
 		}
 		writeJSONOut(rows[0]["value"])
+	case "trace_on", "trace_off":
+		on := cmd == "trace_on"
+		if on {
+			x.o.info("Starting tracing for vhost \"%s\" ...", vh)
+		} else {
+			x.o.info("Stopping tracing for vhost \"%s\" ...", vh)
+		}
+		var cur map[string]any
+		x.do(http.MethodGet, "/api/vhosts/"+esc(vh), nil, &cur)
+		x.do(http.MethodPut, "/api/vhosts/"+esc(vh), map[string]any{
+			"description": cur["description"], "tags": cur["tags"],
+			"default_queue_type": cur["default_queue_type"], "tracing": on,
+		}, nil)
 	case "set_vhost_limits":
 		x.need(1, "set_vhost_limits [-p <vhost>] <definition>")
 		x.o.info("Setting vhost limits to \"%s\" for vhost \"%s\" ...", x.arg(1), vh)
@@ -685,7 +698,7 @@ func runRabbitmqctl(argv []string) {
 func (x *cli) unsupported(cmd string) {
 	switch cmd {
 	case "join_cluster", "forget_cluster_node", "update_cluster_nodes", "change_cluster_node_type",
-		"reset", "force_reset", "stop_app", "start_app", "rename_cluster_node", "eval", "trace_on", "trace_off":
+		"reset", "force_reset", "stop_app", "start_app", "rename_cluster_node", "eval":
 		fail(exitUsage, "'%s' is not supported by BunnyMQ, which runs as a single node", cmd)
 	}
 	usageError(x.o, fmt.Sprintf("command '%s' not found", cmd))

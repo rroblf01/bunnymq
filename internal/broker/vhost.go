@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/rroblf01/bunnymq/internal/model"
 )
@@ -16,6 +17,9 @@ type VHost struct {
 
 	// Metadata shown by the management API and kept in definitions.
 	meta VHostMetadata
+	// tracing is on while the firehose tracer copies messages to
+	// amq.rabbitmq.trace.
+	tracing atomic.Bool
 
 	mu        sync.RWMutex
 	exchanges map[string]*Exchange
@@ -54,19 +58,21 @@ func newVHost(b *Broker, name string) *VHost {
 
 func (v *VHost) ensureBuiltins() {
 	builtins := []struct {
-		name string
-		typ  string
+		name     string
+		typ      string
+		internal bool
 	}{
-		{"", "direct"},
-		{"amq.direct", "direct"},
-		{"amq.fanout", "fanout"},
-		{"amq.topic", "topic"},
-		{"amq.headers", "headers"},
-		{"amq.match", "headers"},
+		{"", "direct", false},
+		{"amq.direct", "direct", false},
+		{"amq.fanout", "fanout", false},
+		{"amq.topic", "topic", false},
+		{"amq.headers", "headers", false},
+		{"amq.match", "headers", false},
+		{TraceExchange, "topic", true},
 	}
 	for _, b := range builtins {
 		if _, ok := v.exchanges[b.name]; !ok {
-			v.exchanges[b.name] = newExchange(v, b.name, b.typ, true, false, false, model.Table{})
+			v.exchanges[b.name] = newExchange(v, b.name, b.typ, true, false, b.internal, model.Table{})
 		}
 	}
 }
@@ -517,6 +523,8 @@ type PublishResult struct {
 	Rejected int
 	// RejectedQueue names the first queue that refused the message.
 	RejectedQueue string
+	// Queues are the queues the message was routed to.
+	Queues []*Queue
 }
 
 // Publish routes a message and returns the number of queues it was routed to.
@@ -642,6 +650,7 @@ func (v *VHost) publish(exchangeName, routingKey string, msg *model.Message, d *
 			source.publishOut.Add(uint64(len(queues)))
 		}
 	}
+	res.Queues = queues
 	if len(queues) > 0 {
 		msg = withoutBCC(msg)
 	}

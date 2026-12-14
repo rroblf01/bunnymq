@@ -10,6 +10,10 @@
   land in the same queue as on RabbitMQ.
 - The `x-modulus-hash` and `x-local-random` exchange types, built into
   RabbitMQ 4.
+- The firehose tracer: the `amq.rabbitmq.trace` exchange in every vhost,
+  `rabbitmqctl trace_on` and `trace_off`, and the vhost `tracing` field of the
+  management API. AMQP 0-9-1 publishes and deliveries are traced with
+  RabbitMQ's routing keys and headers.
 - Sender-selected distribution: the `CC` and `BCC` headers add routing keys,
   and `BCC` is removed before delivery.
 
