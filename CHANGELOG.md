@@ -1,5 +1,38 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Authentication backends: `auth_backends` chains `internal`, `http`,
+  `cache`, `oauth2` and `ldap` as RabbitMQ does, including separate
+  `authn`/`authz` backends. They apply to AMQP 0-9-1, AMQP 1.0, MQTT, STOMP,
+  the stream protocol and the management API, with RabbitMQ's refusal
+  messages.
+- The HTTP backend (`rabbitmq_auth_backend_http`): the same user, vhost,
+  resource and topic requests as RabbitMQ, with GET or POST.
+- The cache backend (`rabbitmq_auth_backend_cache`), with `cache_ttl` and
+  `cache_refusals`.
+- The OAuth 2 backend (`rabbitmq_auth_backend_oauth2`): JWT access tokens
+  signed with configured keys or a JWKS, several resource servers, scope
+  prefixes, aliases, extra scope claims and rich authorization requests.
+  Expired tokens close AMQP 0-9-1 connections, and `update-secret` renews
+  them. The management API accepts tokens as `Bearer` credentials.
+- The LDAP backend (`rabbitmq_auth_backend_ldap`): user binds, DN lookups,
+  StartTLS and LDAPS, and RabbitMQ's query language for tags and vhost,
+  resource and topic access. The LDAP client is built in, with no new
+  dependencies.
+- A per-channel permission cache for users of external backends, as in
+  RabbitMQ.
+
+### Fixed
+
+- A passive declare is allowed with any permission on the resource, as in
+  RabbitMQ, instead of needing configure.
+- Refusals for a missing vhost or a vhost the user cannot access close the
+  connection with RabbitMQ's `NOT_ALLOWED` messages, and the management API
+  answers failed logins with RabbitMQ's `401` bodies.
+
 ## v1.3.0
 
 ### Added

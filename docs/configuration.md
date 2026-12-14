@@ -59,7 +59,10 @@ enabled: `rabbitmq_management`, `rabbitmq_prometheus`, `rabbitmq_mqtt`,
 `rabbitmq_management_agent`, `rabbitmq_amqp1_0` and `rabbitmq_web_dispatch` are
 built in. `rabbitmq_consistent_hash_exchange` (the `x-consistent-hash` exchange
 type) and `rabbitmq_event_exchange` (the `amq.rabbitmq.event` exchange) are
-built in too but, as in RabbitMQ, only active when listed. Other plugins are
+built in too but, as in RabbitMQ, only active when listed. So are
+`rabbitmq_auth_backend_http`, `rabbitmq_auth_backend_cache`,
+`rabbitmq_auth_backend_oauth2` and `rabbitmq_auth_backend_ldap` (see
+[Authentication backends](#authentication-backends)). Other plugins are
 reported as unsupported and ignored.
 
 ### RabbitMQ environment variables
@@ -166,6 +169,35 @@ be listed in the `users` array or managed through the management API.
 Passwords are stored as PBKDF2-HMAC-SHA256 hashes in `users.json` inside the
 data directory. Set `loopback_users` to restrict named accounts to loopback
 connections.
+
+## Authentication backends
+
+`auth_backends.N` lists the backends tried at login, in order, as in
+RabbitMQ: `internal` (the default), `http`, `cache`, `oauth2` and `ldap`, or
+their module names (`rabbit_auth_backend_http`, ...). `auth_backends.N.authn`
+and `auth_backends.N.authz` split authentication and authorization between
+two backends. A refusal or an error moves on to the next backend. Except for
+`internal`, the backend's plugin must be enabled.
+
+| Backend | Settings |
+| --- | --- |
+| `http` | `auth_http.http_method`, `user_path`, `vhost_path`, `resource_path`, `topic_path`, `request_timeout`, `connection_timeout` |
+| `cache` | `auth_cache.cached_backend` (or `.authn`/`.authz`), `cache_ttl`, `cache_refusals` |
+| `oauth2` | `auth_oauth2.resource_server_id`, `default_key`, `signing_keys.*`, `jwks_uri`, `issuer`, `algorithms.*`, `scope_prefix`, `additional_scopes_key`, `scope_aliases.*`, `preferred_username_claims.*`, `verify_aud`, `resource_servers.*`, `https.*` |
+| `ldap` | `auth_ldap.servers.N`, `port`, `use_ssl`, `use_starttls`, `ssl_options.*`, `timeout`, `idle_timeout`, `user_bind_pattern`, `user_dn_pattern`, `dn_lookup_attribute`, `dn_lookup_base`, `dn_lookup_bind` (`as_user`, `anon` or `.user_dn`/`.password`), `other_bind`, `group_lookup_base`, `queries.tags`, `queries.vhost_access`, `queries.resource_access`, `queries.topic_access` |
+
+The HTTP backend sends RabbitMQ's requests (`username`, `password`, `vhost`,
+`resource`, `name`, `permission`, `routing_key`, `client_id`, ...) and reads
+`allow`, `deny` and `allow [tags]` answers. With OAuth 2 the access token is the
+password; its scopes give the permissions and tags, and an expired token
+closes the connection. AMQP 0-9-1 clients renew it with `update-secret`, and the
+management API accepts it as a `Bearer` token. LDAP queries use RabbitMQ's
+query language, written as Erlang terms (`{in_group, "cn=admins,ou=groups,..."}`,
+`{for, [...]}`, `{'or', [...]}`, ...). Like RabbitMQ, a query that is not
+allowed at the top level stops the broker from starting.
+
+Users from an external backend get a per-channel permission cache, as in
+RabbitMQ, so a busy channel does not ask the backend for every publish.
 
 ## Data directory
 

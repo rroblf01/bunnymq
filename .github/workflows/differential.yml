@@ -25,6 +25,12 @@ jobs:
         run: docker compose -f test/compat/differential/compose.yaml run --rm rhea-diff
       - name: Exchange types, firehose and event exchange differential (pika)
         run: docker compose -f test/compat/differential/compose.yaml run --rm exchanges-diff
+      - name: Auth backends differential (HTTP and cache)
+        run: docker compose -f test/compat/differential/compose.yaml run --rm auth-diff
+      - name: OAuth 2 differential
+        run: docker compose -f test/compat/differential/compose.yaml run --rm oauth-diff
+      - name: LDAP differential (OpenLDAP)
+        run: docker compose -f test/compat/differential/compose.yaml run --rm ldap-diff
       - name: Logs
         if: always()
         run: docker compose -f test/compat/differential/compose.yaml logs

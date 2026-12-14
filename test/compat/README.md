@@ -49,6 +49,9 @@ docker compose -f test/compat/differential/compose.yaml run --rm rhea-diff
 docker compose -f test/compat/differential/compose.yaml run --rm amqp10-diff
 docker compose -f test/compat/differential/compose.yaml run --rm http-diff
 docker compose -f test/compat/differential/compose.yaml run --rm exchanges-diff
+docker compose -f test/compat/differential/compose.yaml run --rm auth-diff
+docker compose -f test/compat/differential/compose.yaml run --rm oauth-diff
+docker compose -f test/compat/differential/compose.yaml run --rm ldap-diff
 docker compose -f test/compat/differential/compose.yaml up -d --build rabbitmq-delayed
 docker compose -f test/compat/differential/compose.yaml run --rm delayed-diff
 docker compose -f test/compat/differential/compose.yaml down -v
@@ -81,6 +84,13 @@ and the stream management API (connections, publishers and consumers).
 key, header and property, weights, rebinding and errors), `x-modulus-hash` and
 `x-local-random` exchanges, `CC`/`BCC` routing, the firehose tracer's trace
 messages and the event exchange's events and headers.
+`auth-diff` configures both brokers with `auth_backends` (HTTP backend served by
+a small Python server, cache, internal) and compares logins, vhost, resource
+and topic checks, the per-channel permission cache and the management API over
+AMQP 0-9-1, MQTT and STOMP. `oauth-diff` signs JWTs with generated keys and
+compares logins, scope permissions, token expiry and `update-secret`.
+`ldap-diff` runs OpenLDAP with users, nested groups, vhost and topic entries and
+compares tags, LDAP queries, refusals and evaluation errors.
 `stomp-diff` sends raw frames and compares MESSAGE headers, SEND conversion
 to AMQP 0-9-1 properties, refused SENDs and destinations. `delayed-diff` compares
 the delayed message exchange against `rabbitmq-delayed`: RabbitMQ 4.2 with the

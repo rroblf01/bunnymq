@@ -548,11 +548,32 @@ RabbitMQ's stream manager accepts. Annotations from AMQP 0-9-1 `x-` headers are
 written in key order, not in header order. Stream protocol connections are
 listed with the other connections in the management API.
 
+## Authentication backends
+
+`auth_backends` chains the `internal`, `http`, `cache`, `oauth2` and `ldap`
+backends as RabbitMQ 4.3 does, with the same requests, refusals and error
+messages on AMQP 0-9-1, AMQP 1.0, MQTT, STOMP, the stream protocol and the
+management API. Checks follow RabbitMQ: a passive declare needs any
+permission on the resource, the default exchange is checked as
+`amq.default`, refusals from an erroring backend carry `backend X returned
+an error: ...`, and each channel caches up to 12 successful resource checks
+and 12 topic checks. OAuth 2 tokens are checked against the configured keys
+or JWKS, scopes are expanded as RabbitMQ does (`{vhost}` and claim
+variables, aliases, rich authorization requests), expiry closes AMQP 0-9-1
+connections with `CONNECTION_FORCED - credential expired`, and
+`update-secret` renews the token. The LDAP backend implements RabbitMQ's
+query language and its evaluation, including how `and`/`or` return their
+last result and evaluation errors (`ldap_evaluate_error`).
+
+Differences: the cache backend keeps one cache, without RabbitMQ's choice of
+cache modules. LDAP referrals are not followed (as with RabbitMQ's default)
+and only presence and equality filters are sent, which is all the query
+language uses.
+
 ## Not implemented
 
 - Clustering, mirrors and quorum queues with Raft.
 - Federation and shovel.
-- OAuth, LDAP and external identity providers.
 - Arbitrary RabbitMQ plugins (the delayed message, consistent hash and event
   exchanges are built in).
 - AMQP 0-10 and MQTT 3.1.
@@ -574,7 +595,9 @@ raw frames (handshake, streams, publishing and deduplication, subscriptions,
 offsets, filtering, conversion, single active consumer and super streams).
 `exchanges-diff` compares the consistent hash, modulus hash and local random
 exchanges, sender-selected distribution, the firehose tracer and the event
-exchange. `delayed-diff` compares the delayed message
+exchange. `auth-diff`, `oauth-diff` and `ldap-diff` run the same logins and
+checks against both brokers configured with the HTTP and cache backends,
+OAuth 2 tokens and an OpenLDAP server. `delayed-diff` compares the delayed message
 exchange with RabbitMQ 4.2 running the plugin's 4.2.0 release, which does not
 load on 4.3.
 
