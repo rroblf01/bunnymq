@@ -168,16 +168,26 @@ func (v *VHost) setPolicy(p Policy, operator bool) *Error {
 	if _, err := regexp.Compile(p.Pattern); err != nil {
 		return errf(CodePreconditionFail, "invalid policy pattern: %v", err)
 	}
+	return amqpErr(v.broker.exec(&command{Op: opPolicySet, VHost: v.Name, Operator: operator,
+		Policy: &wirePolicy{Name: p.Name, Pattern: p.Pattern, ApplyTo: p.ApplyTo, Priority: p.Priority, Definition: wireTable{p.Definition}}}))
+}
+
+func applyPolicySet(b *Broker, c *command) error {
+	v, err := commandVHost(b, c)
+	if err != nil {
+		return err
+	}
+	w := c.Policy
+	p := &Policy{Name: w.Name, Pattern: w.Pattern, ApplyTo: w.ApplyTo, Priority: w.Priority, Definition: w.Definition.T}
 	v.mu.Lock()
-	if operator {
-		v.opPolicies[p.Name] = &p
+	if c.Operator {
+		v.opPolicies[p.Name] = p
 	} else {
-		v.policies[p.Name] = &p
+		v.policies[p.Name] = p
 	}
 	v.mu.Unlock()
 	v.reapplyPolicies()
-	v.broker.save()
-	return nil
+	return b.save()
 }
 
 // DeletePolicy removes a policy and re-applies the remaining policies.
@@ -187,8 +197,17 @@ func (v *VHost) DeletePolicy(name string) *Error { return v.deletePolicy(name, f
 func (v *VHost) DeleteOperatorPolicy(name string) *Error { return v.deletePolicy(name, true) }
 
 func (v *VHost) deletePolicy(name string, operator bool) *Error {
+	return amqpErr(v.broker.exec(&command{Op: opPolicyDelete, VHost: v.Name, Name: name, Operator: operator}))
+}
+
+func applyPolicyDelete(b *Broker, c *command) error {
+	v, err := commandVHost(b, c)
+	if err != nil {
+		return err
+	}
+	name := c.Name
 	m := v.policies
-	if operator {
+	if c.Operator {
 		m = v.opPolicies
 	}
 	v.mu.Lock()
@@ -199,8 +218,7 @@ func (v *VHost) deletePolicy(name string, operator bool) *Error {
 	delete(m, name)
 	v.mu.Unlock()
 	v.reapplyPolicies()
-	v.broker.save()
-	return nil
+	return b.save()
 }
 
 // Policies returns all policies in the vhost.

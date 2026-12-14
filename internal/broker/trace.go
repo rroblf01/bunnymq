@@ -23,10 +23,22 @@ type TraceSource struct {
 func (v *VHost) Tracing() bool { return v.tracing.Load() }
 
 // SetTracing turns the firehose tracer on or off and persists the setting.
-func (v *VHost) SetTracing(on bool) {
-	if v.tracing.Swap(on) != on {
-		v.broker.save()
+func (v *VHost) SetTracing(on bool) error {
+	if v.Tracing() == on {
+		return nil
 	}
+	return v.broker.exec(&command{Op: opTracing, VHost: v.Name, On: on})
+}
+
+func applyTracing(b *Broker, c *command) error {
+	v, err := commandVHost(b, c)
+	if err != nil {
+		return err
+	}
+	if v.tracing.Swap(c.On) != c.On {
+		return b.save()
+	}
+	return nil
 }
 
 // TracePublish copies a message published to an exchange to the trace

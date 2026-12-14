@@ -88,6 +88,18 @@ func (v *VHost) SetParameter(user, component, name string, value json.RawMessage
 		return &ValidationError{Problems: problems}
 	}
 	value = canonicalJSON(value)
+	if old, ok := v.Parameter(component, name); ok && bytes.Equal(old, value) {
+		return nil
+	}
+	return v.broker.exec(&command{Op: opParamSet, Actor: user, VHost: v.Name, Component: component, Name: name, Value: value})
+}
+
+func applyParamSet(b *Broker, c *command) error {
+	v, err := commandVHost(b, c)
+	if err != nil {
+		return err
+	}
+	user, component, name, value := c.Actor, c.Component, c.Name, c.Value
 	v.mu.Lock()
 	if v.params == nil {
 		v.params = map[string]map[string]json.RawMessage{}
@@ -105,13 +117,34 @@ func (v *VHost) SetParameter(user, component, name string, value json.RawMessage
 	v.mu.Unlock()
 	v.broker.save()
 	v.broker.Emit("parameter.set", user, model.Table{"component": component, "name": name, "vhost": v.Name})
-	h.Notify(v, name, value, user)
+	if h := b.parameterHandler(component); h != nil {
+		h.Notify(v, name, value, user)
+	}
 	return nil
 }
 
 // ClearParameter removes a parameter and tells its handler. It reports
 // whether the parameter existed.
 func (v *VHost) ClearParameter(user, component, name string) bool {
+	if _, ok := v.Parameter(component, name); !ok {
+		return false
+	}
+	return v.broker.exec(&command{Op: opParamClear, Actor: user, VHost: v.Name, Component: component, Name: name}) == nil
+}
+
+func applyParamClear(b *Broker, c *command) error {
+	v, err := commandVHost(b, c)
+	if err != nil {
+		return err
+	}
+	if !v.clearParameter(c.Actor, c.Component, c.Name) {
+		return errf(CodeNotFound, "parameter %q of component %q not found", c.Name, c.Component)
+	}
+	return nil
+}
+
+// clearParameter removes a parameter and tells its handler.
+func (v *VHost) clearParameter(user, component, name string) bool {
 	v.mu.Lock()
 	_, ok := v.params[component][name]
 	if ok {
@@ -163,7 +196,7 @@ func (v *VHost) Parameters(component string) []Parameter {
 // clearParameters drops the parameters of a deleted vhost.
 func (v *VHost) clearParameters(actor string) {
 	for _, p := range v.Parameters("") {
-		v.ClearParameter(actor, p.Component, p.Name)
+		v.clearParameter(actor, p.Component, p.Name)
 	}
 }
 

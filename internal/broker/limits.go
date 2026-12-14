@@ -45,35 +45,46 @@ func (v *VHost) Limits() map[string]int64 {
 }
 
 // SetLimits replaces the vhost limits and persists them.
-func (v *VHost) SetLimits(limits map[string]int64) {
-	m := make(map[string]int64, len(limits))
-	for k, n := range limits {
+func (v *VHost) SetLimits(limits map[string]int64) error {
+	if limits == nil {
+		limits = map[string]int64{}
+	}
+	return v.broker.exec(&command{Op: opLimits, VHost: v.Name, Limits: limits})
+}
+
+func applyLimits(b *Broker, c *command) error {
+	v, err := commandVHost(b, c)
+	if err != nil {
+		return err
+	}
+	m := make(map[string]int64, len(c.Limits))
+	for k, n := range c.Limits {
 		m[k] = n
 	}
 	v.mu.Lock()
 	v.limits = m
 	v.mu.Unlock()
-	_ = v.broker.save()
+	return b.save()
 }
 
 // SetLimit sets one vhost limit.
-func (v *VHost) SetLimit(name string, value int64) {
+func (v *VHost) SetLimit(name string, value int64) error {
 	l := v.Limits()
 	if l == nil {
 		l = map[string]int64{}
 	}
 	l[name] = value
-	v.SetLimits(l)
+	return v.SetLimits(l)
 }
 
 // ClearLimit removes one vhost limit.
-func (v *VHost) ClearLimit(name string) {
+func (v *VHost) ClearLimit(name string) error {
 	l := v.Limits()
 	if _, ok := l[name]; !ok {
-		return
+		return nil
 	}
 	delete(l, name)
-	v.SetLimits(l)
+	return v.SetLimits(l)
 }
 
 // limitLocked returns a vhost limit when it is set and not negative.

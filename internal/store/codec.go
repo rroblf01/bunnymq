@@ -169,9 +169,10 @@ func appendValue(b []byte, v any) []byte {
 		return appendTable(append(b, 'F'), x)
 	case map[string]any:
 		return appendTable(append(b, 'M'), x)
+	case json.Number:
+		return appendStr(append(b, 'n'), string(x))
 	}
-	// Anything else (json.Number from the HTTP API, for instance) keeps the
-	// JSON representation earlier releases stored.
+	// Anything else keeps the JSON representation earlier releases stored.
 	raw, err := json.Marshal(v)
 	if err != nil {
 		raw = []byte("null")
@@ -379,6 +380,8 @@ func (d *decoder) value(depth int) any {
 		return model.Table(d.table(depth))
 	case 'M':
 		return d.table(depth)
+	case 'n':
+		return json.Number(d.str())
 	case 'j':
 		var v any
 		if err := json.Unmarshal(d.take(d.length()), &v); err != nil {
@@ -389,4 +392,18 @@ func (d *decoder) value(depth int) any {
 		d.fail()
 		return nil
 	}
+}
+
+// AppendTable appends a field table in the store's typed encoding, which
+// keeps every value's AMQP type.
+func AppendTable(b []byte, t map[string]any) []byte { return appendTable(b, t) }
+
+// DecodeTable parses AppendTable's output.
+func DecodeTable(b []byte) (map[string]any, error) {
+	d := decoder{b: b}
+	t := d.table(0)
+	if d.err != nil {
+		return nil, d.err
+	}
+	return t, nil
 }

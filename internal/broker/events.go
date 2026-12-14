@@ -82,7 +82,7 @@ func (b *Broker) EventsEnabled() bool { return b.events != nil && b.eventsReady.
 // the user_who_performed_action header. It is safe to call with any lock
 // held: the event is published later, in order, by another goroutine.
 func (b *Broker) Emit(name, actor string, headers model.Table) {
-	if !b.EventsEnabled() {
+	if !b.EventsEnabled() || isQuiet(actor) {
 		return
 	}
 	if actor != "" {

@@ -230,6 +230,9 @@ type Broker struct {
 	alarmStop chan struct{}
 
 	clusterName string
+
+	// repl replicates the metadata commands of a cluster member.
+	repl Replicator
 }
 
 // ClusterName returns the cluster name reported by the management API.
@@ -244,8 +247,12 @@ func (b *Broker) ClusterName() string {
 
 // SetClusterName changes and persists the cluster name.
 func (b *Broker) SetClusterName(name string) error {
+	return b.exec(&command{Op: opClusterName, Name: name})
+}
+
+func applyClusterName(b *Broker, c *command) error {
 	b.mu.Lock()
-	b.clusterName = name
+	b.clusterName = c.Name
 	b.mu.Unlock()
 	return b.save()
 }
@@ -346,6 +353,14 @@ func (b *Broker) DeclareVHostAs(actor, name string) error {
 	if name == "" {
 		return errors.New("broker: empty vhost name")
 	}
+	if _, ok := b.VHost(name); ok {
+		return nil
+	}
+	return b.exec(&command{Op: opVHostDeclare, Actor: actor, VHost: name})
+}
+
+func applyVHostDeclare(b *Broker, c *command) error {
+	actor, name := c.Actor, c.VHost
 	b.mu.Lock()
 	if _, ok := b.vhosts[name]; ok {
 		b.mu.Unlock()
@@ -400,6 +415,14 @@ func (b *Broker) DeleteVHost(name string) error { return b.DeleteVHostAs(Interna
 // DeleteVHostAs deletes a virtual host on behalf of a user, who is named in
 // the events.
 func (b *Broker) DeleteVHostAs(actor, name string) error {
+	if _, ok := b.VHost(name); !ok {
+		return ErrVHostNotFound
+	}
+	return b.exec(&command{Op: opVHostDelete, Actor: actor, VHost: name})
+}
+
+func applyVHostDelete(b *Broker, c *command) error {
+	actor, name := c.Actor, c.VHost
 	b.mu.Lock()
 	v, ok := b.vhosts[name]
 	if !ok {
@@ -416,7 +439,7 @@ func (b *Broker) DeleteVHostAs(actor, name string) error {
 	b.mu.Unlock()
 	v.clearParameters(actor)
 	for _, q := range v.Queues() {
-		_ = v.deleteQueue(actor, q.Name, false, false)
+		v.removeQueue(actor, q.Name)
 	}
 	v.delayed.close(true)
 	v.retained.close(true)
@@ -441,7 +464,7 @@ func (b *Broker) DeleteVHostAs(actor, name string) error {
 			v.emitExchangeDeleted(actor, e.Name)
 		}
 		b.Emit("vhost.deleted", actor, model.Table{"name": name})
-		b.Emit("vhost.down", InternalActor, model.Table{"name": name, "node": b.cfg.NodeName})
+		b.Emit("vhost.down", internalAs(actor), model.Table{"name": name, "node": b.cfg.NodeName})
 	}
 	return b.save()
 }
@@ -659,6 +682,10 @@ func (b *Broker) Import(snap Snapshot) error {
 func (b *Broker) Save() error { return b.save() }
 
 func (b *Broker) save() error {
+	if b.Clustered() {
+		// The replicated log keeps the metadata of a cluster.
+		return nil
+	}
 	b.saveMu.Lock()
 	defer b.saveMu.Unlock()
 	if b.saved {
