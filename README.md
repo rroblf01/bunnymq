@@ -26,6 +26,9 @@ matrix, address mappings and known limitations. Clustering, quorum replication,
 federation/shovel and arbitrary RabbitMQ plugins are intentionally outside the
 single-node contract.
 
+Moving an existing RabbitMQ node, with its definitions and queued messages,
+is described in [`docs/migration.md`](docs/migration.md).
+
 ## Quick start
 
 ### Docker

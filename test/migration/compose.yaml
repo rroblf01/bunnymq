@@ -1,0 +1,42 @@
+# Migration rehearsal: an existing RabbitMQ with data, and a new BunnyMQ.
+# migrate.py follows docs/migration.md and checks the result.
+name: bunnymq-migration
+
+x-limits: &limits
+  cpus: 2
+  mem_limit: 1g
+  pids_limit: 1024
+
+services:
+  rabbitmq:
+    <<: *limits
+    image: rabbitmq:4.3.8-management
+    hostname: rabbitmq
+    volumes:
+      - ./rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+      - ./enabled_plugins.rabbitmq:/etc/rabbitmq/enabled_plugins:ro
+    healthcheck: &health
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+
+  bunnymq:
+    <<: *limits
+    image: ${BUNNYMQ_IMAGE:-bunnymq:migration}
+    hostname: bunnymq
+    volumes:
+      - ./rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+      - ./enabled_plugins.bunnymq:/etc/rabbitmq/enabled_plugins:ro
+    healthcheck: *health
+
+  migrate:
+    build: .
+    profiles: ["migrate"]
+    cpus: 1
+    mem_limit: 256m
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      bunnymq:
+        condition: service_healthy

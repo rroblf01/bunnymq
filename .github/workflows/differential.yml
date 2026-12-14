@@ -29,3 +29,10 @@ jobs:
       - name: Stop
         if: always()
         run: docker compose -f test/compat/differential/compose.yaml down -v
+
+  migration:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Migration from RabbitMQ 4.x (definitions and shovel)
+        run: test/migration/run.sh

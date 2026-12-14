@@ -1,0 +1,41 @@
+name: soak
+
+# Long soak test on a disposable GitHub runner: mixed load while the broker is
+# killed and restarted, then the disk alarm and a full disk. Started by hand
+# from the Actions tab.
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: "Duration of the crash phase, in minutes (max 300)"
+        default: "120"
+      kill_every:
+        description: "Seconds between broker kills or restarts"
+        default: "300"
+      rate:
+        description: "Messages per second"
+        default: "600"
+
+permissions:
+  contents: read
+
+jobs:
+  soak:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - name: Soak test
+        env:
+          SOAK_DURATION_MINUTES: ${{ inputs.minutes }}
+          SOAK_KILL_EVERY: ${{ inputs.kill_every }}
+          SOAK_RATE: ${{ inputs.rate }}
+        run: |
+          minutes=$(( SOAK_DURATION_MINUTES > 300 ? 300 : SOAK_DURATION_MINUTES ))
+          SOAK_DURATION=$(( minutes * 60 )) test/soak/run.sh
+      - name: Results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: soak-results
+          path: test/soak/results/

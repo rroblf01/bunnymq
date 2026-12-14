@@ -1,0 +1,59 @@
+# Soak test. Every container has CPU, memory and process limits; the disk
+# phases use a size-limited tmpfs, so the host's disk is never filled, and
+# `docker compose down -v` removes all data. See README.md.
+name: bunnymq-soak
+
+x-broker: &broker
+  image: ${BROKER_IMAGE:-bunnymq:soak}
+  hostname: broker
+  cpus: 2
+  mem_limit: 1g
+  pids_limit: 1024
+  healthcheck:
+    test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+    interval: 2s
+    timeout: 5s
+    retries: 60
+
+services:
+  broker:
+    <<: *broker
+    volumes:
+      - data:/var/lib/rabbitmq
+      - ./conf/run.conf:/etc/rabbitmq/rabbitmq.conf:ro
+
+  disk-broker:
+    <<: *broker
+    profiles: ["disk"]
+    tmpfs:
+      - /var/lib/rabbitmq:size=256m,mode=1777
+    volumes:
+      - ./conf/disk.conf:/etc/rabbitmq/rabbitmq.conf:ro
+
+  enospc-broker:
+    <<: *broker
+    profiles: ["enospc"]
+    tmpfs:
+      - /var/lib/rabbitmq:size=128m,mode=1777
+    volumes:
+      - ./conf/enospc.conf:/etc/rabbitmq/rabbitmq.conf:ro
+
+  driver:
+    build: ./driver
+    profiles: ["driver"]
+    cpus: 1
+    mem_limit: 256m
+    pids_limit: 256
+    environment:
+      BROKER_HOST: ${BROKER_HOST:-broker}
+      SOAK_DURATION: ${SOAK_DURATION:-600}
+      SOAK_RATE: ${SOAK_RATE:-600}
+      SOAK_PUBLISHERS: ${SOAK_PUBLISHERS:-4}
+      SOAK_MAX_BACKLOG: ${SOAK_MAX_BACKLOG:-50000}
+      SOAK_PAUSE_EVERY: ${SOAK_PAUSE_EVERY:-150}
+      SOAK_PAUSE_FOR: ${SOAK_PAUSE_FOR:-30}
+    volumes:
+      - ./results:/results
+
+volumes:
+  data:
