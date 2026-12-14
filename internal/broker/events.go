@@ -108,6 +108,9 @@ func (b *Broker) publishEvent(e event) {
 // ---- object events ----------------------------------------------------------
 
 func (v *VHost) emitExchangeCreated(actor string, e *Exchange) {
+	if !v.broker.EventsEnabled() {
+		return
+	}
 	policy := e.Policy()
 	v.broker.Emit("exchange.created", actor, model.Table{
 		"name": e.Name, "vhost": v.Name, "type": e.Type, "durable": e.Durable,
@@ -117,10 +120,16 @@ func (v *VHost) emitExchangeCreated(actor string, e *Exchange) {
 }
 
 func (v *VHost) emitExchangeDeleted(actor, name string) {
+	if !v.broker.EventsEnabled() {
+		return
+	}
 	v.broker.Emit("exchange.deleted", actor, model.Table{"name": name, "vhost": v.Name})
 }
 
 func (v *VHost) emitQueueCreated(actor string, q *Queue) {
+	if !v.broker.EventsEnabled() {
+		return
+	}
 	node := v.broker.cfg.NodeName
 	v.broker.Emit("queue.created", actor, model.Table{
 		"name": q.Name, "vhost": v.Name, "durable": q.Durable, "auto_delete": q.AutoDelete,
@@ -130,10 +139,16 @@ func (v *VHost) emitQueueCreated(actor string, q *Queue) {
 }
 
 func (v *VHost) emitQueueDeleted(actor string, q *Queue) {
+	if !v.broker.EventsEnabled() {
+		return
+	}
 	v.broker.Emit("queue.deleted", actor, model.Table{"name": q.Name, "vhost": v.Name, "type": queueTypeModule(q)})
 }
 
 func (v *VHost) emitBinding(event, actor string, source *Exchange, b *Binding) {
+	if !v.broker.EventsEnabled() {
+		return
+	}
 	kind, name := destination(b)
 	v.broker.Emit(event, actor, model.Table{
 		"source_name": source.Name, "source_kind": "exchange",

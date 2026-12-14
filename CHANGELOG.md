@@ -26,6 +26,9 @@
 - With publisher confirms turned on after some publishes on the same
   channel, the first confirm carried the wrong delivery tag and clients
   waited for it forever.
+- AMQP 0-9-1 header tables are written with their keys in a fixed order, so
+  the headers of a message converted from MQTT come out the same every time
+  and in the order RabbitMQ uses.
 - An `INTERNAL_ERROR` now closes the connection, as in RabbitMQ, instead of
   only the channel.
 

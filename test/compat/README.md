@@ -33,7 +33,7 @@ set `SHOTS` to a mounted directory to keep screenshots).
 ## Differential suite against RabbitMQ 4.x
 
 `differential/compose.yaml` starts BunnyMQ and RabbitMQ 4.3.8 with the MQTT,
-STOMP and stream plugins enabled. The clients execute the same scenario against both
+STOMP, stream, consistent hash exchange and event exchange plugins enabled. The clients execute the same scenario against both
 brokers and compare normalized results.
 
 ```sh
@@ -48,6 +48,7 @@ docker compose -f test/compat/differential/compose.yaml run --rm stream-proto-di
 docker compose -f test/compat/differential/compose.yaml run --rm rhea-diff
 docker compose -f test/compat/differential/compose.yaml run --rm amqp10-diff
 docker compose -f test/compat/differential/compose.yaml run --rm http-diff
+docker compose -f test/compat/differential/compose.yaml run --rm exchanges-diff
 docker compose -f test/compat/differential/compose.yaml up -d --build rabbitmq-delayed
 docker compose -f test/compat/differential/compose.yaml run --rm delayed-diff
 docker compose -f test/compat/differential/compose.yaml down -v
@@ -76,6 +77,10 @@ confirms and deduplication, subscriptions (offset specifications, credit,
 `Deliver` v2, metadata updates), stored offsets and statistics, filtering,
 conversion to and from AMQP 0-9-1, single active consumers, super streams
 and the stream management API (connections, publishers and consumers).
+`exchanges-diff` covers the `x-consistent-hash` (same queue for every routing
+key, header and property, weights, rebinding and errors), `x-modulus-hash` and
+`x-local-random` exchanges, `CC`/`BCC` routing, the firehose tracer's trace
+messages and the event exchange's events and headers.
 `stomp-diff` sends raw frames and compares MESSAGE headers, SEND conversion
 to AMQP 0-9-1 properties, refused SENDs and destinations. `delayed-diff` compares
 the delayed message exchange against `rabbitmq-delayed`: RabbitMQ 4.2 with the

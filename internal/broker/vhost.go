@@ -250,14 +250,21 @@ func (v *VHost) deleteExchange(actor, name string, ifUnused bool) *Error {
 		}
 	}
 	v.broker.save()
-	// RabbitMQ 4.3 marks the deletion in progress with a runtime parameter.
+	if v.broker.EventsEnabled() {
+		v.emitExchangeDeletion(actor, name)
+	}
+	return nil
+}
+
+// emitExchangeDeletion publishes the events of a deleted exchange. RabbitMQ
+// 4.3 marks the deletion in progress with a runtime parameter.
+func (v *VHost) emitExchangeDeletion(actor, name string) {
 	mark := func() model.Table {
 		return model.Table{"component": "exchange-delete-in-progress", "name": name, "vhost": v.Name}
 	}
 	v.broker.Emit("parameter.set", actor, mark())
 	v.emitExchangeDeleted(actor, name)
 	v.broker.Emit("parameter.cleared", actor, mark())
-	return nil
 }
 
 // maybeAutoDeleteExchange deletes an auto-delete exchange once its last

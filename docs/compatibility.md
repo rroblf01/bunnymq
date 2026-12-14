@@ -572,7 +572,9 @@ Python client (management node, addresses, outcomes, conversion to and from
 AMQP 0-9-1) against both. `stream-proto-diff` drives the stream protocol with
 raw frames (handshake, streams, publishing and deduplication, subscriptions,
 offsets, filtering, conversion, single active consumer and super streams).
-`delayed-diff` compares the delayed message
+`exchanges-diff` compares the consistent hash, modulus hash and local random
+exchanges, sender-selected distribution, the firehose tracer and the event
+exchange. `delayed-diff` compares the delayed message
 exchange with RabbitMQ 4.2 running the plugin's 4.2.0 release, which does not
 load on 4.3.
 

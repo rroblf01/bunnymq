@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"time"
 
 	"github.com/rroblf01/bunnymq/internal/model"
@@ -246,12 +247,20 @@ func (w *Writer) LongStr(b []byte) {
 	w.buf = append(w.buf, b...)
 }
 
+// Table writes a field table with its keys sorted, so that the same table
+// always encodes the same way (Go maps have no order).
 func (w *Writer) Table(t model.Table) {
 	start := len(w.buf)
 	w.U32(0)
-	for k, v := range t {
+	var small [16]string
+	keys := small[:0]
+	for k := range t {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
 		w.ShortStr(k)
-		w.FieldValue(v)
+		w.FieldValue(t[k])
 	}
 	binary.BigEndian.PutUint32(w.buf[start:], uint32(len(w.buf)-start-4))
 }
