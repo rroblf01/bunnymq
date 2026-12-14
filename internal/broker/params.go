@@ -1,6 +1,7 @@
 package broker
 
 import (
+	"bytes"
 	"encoding/json"
 	"slices"
 	"strings"
@@ -86,12 +87,19 @@ func (v *VHost) SetParameter(user, component, name string, value json.RawMessage
 	if problems := h.Validate(v, name, value, user); len(problems) > 0 {
 		return &ValidationError{Problems: problems}
 	}
+	value = canonicalJSON(value)
 	v.mu.Lock()
 	if v.params == nil {
 		v.params = map[string]map[string]json.RawMessage{}
 	}
 	if v.params[component] == nil {
 		v.params[component] = map[string]json.RawMessage{}
+	}
+	// As in RabbitMQ, setting the value a parameter already has changes
+	// nothing: no event, and the component is not told.
+	if old, ok := v.params[component][name]; ok && bytes.Equal(old, value) {
+		v.mu.Unlock()
+		return nil
 	}
 	v.params[component][name] = value
 	v.mu.Unlock()
@@ -157,4 +165,20 @@ func (v *VHost) clearParameters(actor string) {
 	for _, p := range v.Parameters("") {
 		v.ClearParameter(actor, p.Component, p.Name)
 	}
+}
+
+// canonicalJSON re-encodes a value with its object keys sorted, as RabbitMQ
+// stores parameter values as Erlang maps and gives them back in key order.
+func canonicalJSON(value json.RawMessage) json.RawMessage {
+	d := json.NewDecoder(bytes.NewReader(value))
+	d.UseNumber()
+	var x any
+	if d.Decode(&x) != nil {
+		return value
+	}
+	b, err := json.Marshal(x)
+	if err != nil {
+		return value
+	}
+	return b
 }

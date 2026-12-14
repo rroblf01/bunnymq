@@ -20,6 +20,7 @@ import (
 	"github.com/rroblf01/bunnymq/internal/broker"
 	"github.com/rroblf01/bunnymq/internal/config"
 	"github.com/rroblf01/bunnymq/internal/model"
+	"github.com/rroblf01/bunnymq/internal/shovel"
 )
 
 //go:embed ui/*
@@ -31,6 +32,9 @@ type Server struct {
 	Config  *config.Config
 	Log     *slog.Logger
 	Version string
+
+	// Shovels runs the dynamic shovels, when rabbitmq_shovel is enabled.
+	Shovels *shovel.Manager
 
 	rates   rates
 	history history
@@ -162,11 +166,7 @@ func (s *Server) routes(rt *router) {
 	rt.handle(get, "operator-policies/{vhost}/{name}", mgmt, s.handleOperatorPolicyGet)
 	rt.handle(put, "operator-policies/{vhost}/{name}", admin, s.handleOperatorPolicyPut)
 	rt.handle(del, "operator-policies/{vhost}/{name}", admin, s.handleOperatorPolicyDelete)
-	rt.handle(get, "parameters", mgmt, emptyList)
-	rt.handle(get, "parameters/{component}", mgmt, emptyList)
-	rt.handle(get, "parameters/{component}/{vhost}", mgmt, emptyList)
-	rt.handle(get, "parameters/{component}/{vhost}/{name}", mgmt, notFoundHandler)
-	rt.handle(put, "parameters/{component}/{vhost}/{name}", policy, unsupported("runtime parameters (federation, shovel)"))
+	s.parameterRoutes(rt)
 	rt.handle(get, "global-parameters", admin, s.handleGlobalParameters)
 	rt.handle(get, "global-parameters/{name}", admin, s.handleGlobalParameterGet)
 	rt.handle(put, "global-parameters/{name}", admin, s.handleGlobalParameterPut)

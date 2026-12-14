@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Runtime parameters: `/api/parameters` lists, sets and clears the
+  parameters of enabled components, `rabbitmqctl set_parameter`,
+  `clear_parameter` and `list_parameters` work, definitions export and import
+  them, and the event exchange publishes `parameter.set` and
+  `parameter.cleared`.
+- The `rabbitmq_shovel` and `rabbitmq_shovel_management` plugins: dynamic
+  AMQP 0-9-1 shovels between queues and exchanges, on this node (direct
+  connections) or remote brokers (with TLS), with RabbitMQ's acknowledgement
+  modes, `src-delete-after`, reconnection, forwarding headers and publish
+  properties. `/api/shovels`, `rabbitmqctl shovel_status`, `restart_shovel`
+  and `delete_shovel`, and the Shovel Status and Shovel Management pages of
+  the UI report and manage them.
+- Direct connections, as RabbitMQ's internal clients use: listed with type
+  `direct` and protocol `Direct 0-9-1`.
+
 ## v1.5.0
 
 ### Added

@@ -31,6 +31,7 @@ import (
 	"github.com/rroblf01/bunnymq/internal/config"
 	"github.com/rroblf01/bunnymq/internal/mgmt"
 	"github.com/rroblf01/bunnymq/internal/mqtt"
+	"github.com/rroblf01/bunnymq/internal/shovel"
 	"github.com/rroblf01/bunnymq/internal/stomp"
 	"github.com/rroblf01/bunnymq/internal/store"
 	"github.com/rroblf01/bunnymq/internal/stream"
@@ -469,6 +470,22 @@ func runServe(cfgPath string) {
 			_ = b.DeclareVHost(v)
 		}
 	}
+	amqpSrv := &amqp.Server{
+		Broker: b,
+		Config: amqp.ServerConfig{
+			FrameMax: cfg.FrameMax, ChannelMax: cfg.ChannelMax,
+			Heartbeat: cfg.Heartbeat, MaxMessageSize: cfg.MaxMessageSize,
+			Version: version, NodeName: cfg.NodeName, ClusterName: b.ClusterName(),
+		},
+	}
+	// Dynamic shovels are a runtime parameter component: register it before
+	// the definitions are loaded, so their shovel parameters are imported.
+	var shovels *shovel.Manager
+	// rabbitmq_shovel_management depends on rabbitmq_shovel, as in RabbitMQ.
+	if slices.Contains(cfg.EnabledPlugins, config.PluginShovel) || slices.Contains(cfg.EnabledPlugins, config.PluginShovelManagement) {
+		shovels = &shovel.Manager{Broker: b, AMQP: amqpSrv, Log: logger}
+		shovels.Register()
+	}
 	if cfg.LoadDefinitions != "" {
 		warnings, err := mgmt.LoadDefinitionsPath(b, cfg.LoadDefinitions)
 		for _, w := range warnings {
@@ -491,14 +508,6 @@ func runServe(cfgPath string) {
 		os.Exit(1)
 	}
 
-	amqpSrv := &amqp.Server{
-		Broker: b,
-		Config: amqp.ServerConfig{
-			FrameMax: cfg.FrameMax, ChannelMax: cfg.ChannelMax,
-			Heartbeat: cfg.Heartbeat, MaxMessageSize: cfg.MaxMessageSize,
-			Version: version, NodeName: cfg.NodeName, ClusterName: b.ClusterName(),
-		},
-	}
 	amqp10Srv := &amqp10.Server{
 		Broker: b, VHost: cfg.DefaultVHost, Version: version, Log: logger, MaxFrame: cfg.FrameMax,
 		PermitV1Addresses: cfg.PermitAMQPAddressV1, Heartbeat: cfg.Heartbeat,
@@ -586,7 +595,7 @@ func runServe(cfgPath string) {
 	serveHTTP("http/web-mqtt", cfg.WebMQTTListen, tlsCfg, wsHandler([]string{"mqtt", "mqttv3.1", "mqttv3.1.1"}, func(ws *websocket.Conn) {
 		mqttSrv.Serve(ws, bufio.NewReader(ws))
 	}))
-	m := &mgmt.Server{Broker: b, Config: cfg, Log: logger, Version: version}
+	m := &mgmt.Server{Broker: b, Config: cfg, Log: logger, Version: version, Shovels: shovels}
 	serveHTTP("http", cfg.MGMTListen, nil, m.Handler())
 	serveHTTP("http/prometheus", cfg.PrometheusListen, nil, m.PrometheusHandler())
 
@@ -606,6 +615,8 @@ func runServe(cfgPath string) {
 		b.Close()
 		os.Exit(1)
 	}
+	// Start the components of the parameters restored from the data directory.
+	b.StartParameters()
 	// Tools such as Testcontainers wait for this line, as printed by RabbitMQ.
 	logger.Info(fmt.Sprintf("Server startup complete; %d plugins started.", len(cfg.EnabledPlugins)),
 		"plugins", strings.Join(cfg.EnabledPlugins, ","))

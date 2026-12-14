@@ -398,7 +398,72 @@ func runRabbitmqctl(argv []string) {
 			x.do(http.MethodPut, "/api/feature-flags/"+esc(x.arg(1))+"/enable", map[string]any{}, nil)
 		}
 	case "list_parameters":
-		x.table([]string{"name"}, nil)
+		x.o.info("Listing runtime parameters for vhost \"%s\" ...", vh)
+		if err := x.c.call(http.MethodGet, "/api/vhosts/"+esc(vh), nil, nil); err != nil {
+			var ae *apiError
+			if errors.As(err, &ae) && ae.status == http.StatusNotFound {
+				fmt.Fprintf(os.Stderr, "Virtual host '%s' does not exist\n", vh)
+				os.Exit(exitDataErr)
+			}
+			x.exitErr(err)
+		}
+		var rows []map[string]any
+		for _, r := range x.list("/api/parameters") {
+			if r["vhost"] == vh {
+				rows = append(rows, r)
+			}
+		}
+		sort.SliceStable(rows, func(i, j int) bool {
+			return formatValue(rows[i]["component"])+"\x00"+formatValue(rows[i]["name"]) < formatValue(rows[j]["component"])+"\x00"+formatValue(rows[j]["name"])
+		})
+		if x.o.json() {
+			for _, r := range rows {
+				data, _ := json.Marshal(r["value"])
+				r["value"] = string(data)
+			}
+		}
+		x.table([]string{"component", "name", "value"}, rows)
+	case "set_parameter":
+		x.need(3, "set_parameter [-p <vhost>] <component_name> <name> <value>")
+		x.o.info("Setting runtime parameter \"%s\" for component \"%s\" to \"%s\" in vhost \"%s\" ...", x.arg(2), x.arg(1), x.arg(3), vh)
+		dec := json.NewDecoder(strings.NewReader(x.arg(3)))
+		dec.UseNumber()
+		var value any
+		if dec.Decode(&value) != nil || dec.More() {
+			fail(exitUnavailable, "Could not parse JSON document: {error,{failed_to_decode_json,<<%q>>}}", x.arg(3))
+		}
+		x.doPolicy(http.MethodPut, "/api/parameters/"+esc(x.arg(1))+"/"+esc(vh)+"/"+esc(x.arg(2)), map[string]any{"value": value})
+	case "clear_parameter":
+		x.need(2, "clear_parameter [-p <vhost>] <component_name> <name>")
+		x.o.info("Clearing runtime parameter \"%s\" for component \"%s\" on vhost \"%s\" ...", x.arg(2), x.arg(1), vh)
+		x.doPolicy(http.MethodDelete, "/api/parameters/"+esc(x.arg(1))+"/"+esc(vh)+"/"+esc(x.arg(2)), nil)
+	case "shovel_status":
+		x.o.info("Shovel status on node %s", x.node)
+		x.shovelStatus(x.list("/api/shovels"))
+	case "restart_shovel":
+		x.need(1, "restart_shovel [-p <vhost>] <name>")
+		x.o.info("Restarting dynamic Shovel %s in virtual host %s on node %s", x.arg(1), vh, x.node)
+		if err := x.c.call(http.MethodDelete, "/api/shovels/vhost/"+esc(vh)+"/"+esc(x.arg(1))+"/restart", nil, nil); err != nil {
+			var ae *apiError
+			if errors.As(err, &ae) && ae.status == http.StatusNotFound {
+				fail(exitUnavailable, "Shovel with the given name was not found on the target node '%s' and / or virtual host '%s'", x.node, vh)
+			}
+			x.exitErr(err)
+		}
+	case "delete_shovel":
+		x.need(1, "delete_shovel [-p <vhost>] <name>")
+		x.o.info("Deleting shovel %s in vhost %s", x.arg(1), vh)
+		found := false
+		for _, r := range x.list("/api/shovels/" + esc(vh)) {
+			if r["name"] == x.arg(1) {
+				found = true
+			}
+		}
+		x.do(http.MethodDelete, "/api/shovels/vhost/"+esc(vh)+"/"+esc(x.arg(1)), nil, nil)
+		if !found {
+			fail(exitUnavailable, "Shovel with the given name was not found on the target node '%s' and/or virtual host '%s'. "+
+				"It may be failing to connect and report its state, will delete its runtime parameter...", x.node, vh)
+		}
 	case "list_operator_policies":
 		x.o.info("Listing operator policy overrides for vhost \"%s\" ...", vh)
 		x.table([]string{"vhost", "name", "pattern", "apply-to", "definition", "priority"}, x.list("/api/operator-policies/"+esc(vh)))
@@ -1247,4 +1312,97 @@ func (x *cli) setDiskFreeLimit() {
 		x.badArgument("", usage)
 	}
 	x.do(http.MethodPut, "/api/cli/alarm-limits", body, nil)
+}
+
+// shovelStatus prints shovel_status as rabbitmqctl does: the header comes
+// from the first shovel, and every row lists its own fields.
+func (x *cli) shovelStatus(rows []map[string]any) {
+	lines := make([][][2]string, 0, len(rows))
+	for _, r := range rows {
+		var f [][2]string
+		add := func(k string, v any) { f = append(f, [2]string{k, formatValue(v)}) }
+		if r["state"] == "terminated" {
+			add("name", r["name"])
+			add("type", r["type"])
+			add("state", r["state"])
+			add("source", r["src_uri"])
+			add("destination", r["dest_uri"])
+			add("vhost", r["vhost"])
+			add("termination_reason", fmt.Sprintf("%q", formatValue(r["reason"])))
+			add("last_changed", r["timestamp"])
+		} else {
+			for _, k := range []string{"name", "pending", "type", "state"} {
+				add(k, r[k])
+			}
+			add("source", r["src_uri"])
+			add("destination", r["dest_uri"])
+			add("vhost", r["vhost"])
+			add("termination_reason", "")
+			add("destination_protocol", r["dest_protocol"])
+			add("source_protocol", r["src_protocol"])
+			add("last_changed", r["timestamp"])
+			for _, k := range []string{"src_queue", "src_exchange", "src_exchange_key", "dest_queue", "dest_exchange", "dest_exchange_key"} {
+				if v, ok := r[k]; ok {
+					k = strings.Replace(strings.Replace(k, "src_", "source_", 1), "dest_", "destination_", 1)
+					add(k, v)
+				}
+			}
+			for _, k := range []string{"remaining", "remaining_unacked", "forwarded"} {
+				add(k, r[k])
+			}
+		}
+		lines = append(lines, f)
+	}
+	if x.o.json() {
+		out := make([]json.RawMessage, 0, len(lines))
+		for i, f := range lines {
+			var b strings.Builder
+			b.WriteByte('{')
+			for j, kv := range f {
+				if j > 0 {
+					b.WriteByte(',')
+				}
+				k, _ := json.Marshal(kv[0])
+				v, _ := json.Marshal(rows[i][statusKey(kv[0])])
+				if kv[0] == "termination_reason" {
+					v, _ = json.Marshal(formatValue(rows[i]["reason"]))
+				}
+				b.Write(k)
+				b.WriteByte(':')
+				b.Write(v)
+			}
+			b.WriteByte('}')
+			out = append(out, json.RawMessage(b.String()))
+		}
+		writeJSONOut(out)
+		return
+	}
+	for i, f := range lines {
+		if i == 0 && !x.o.silent && !x.o.noHeaders {
+			names := make([]string, len(f))
+			for j, kv := range f {
+				names[j] = kv[0]
+			}
+			fmt.Println(strings.Join(names, "\t"))
+		}
+		vals := make([]string, len(f))
+		for j, kv := range f {
+			vals[j] = kv[1]
+		}
+		fmt.Println(strings.Join(vals, "\t"))
+	}
+}
+
+// statusKey maps a shovel_status column to its /api/shovels field.
+func statusKey(col string) string {
+	switch col {
+	case "source":
+		return "src_uri"
+	case "destination":
+		return "dest_uri"
+	case "last_changed":
+		return "timestamp"
+	}
+	col = strings.Replace(col, "source_", "src_", 1)
+	return strings.Replace(col, "destination_", "dest_", 1)
 }

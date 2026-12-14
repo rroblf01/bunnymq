@@ -1,6 +1,6 @@
-"""Exchange type and tracing differential scenarios: BunnyMQ versus RabbitMQ
-4.3 (consistent hash and local random exchanges, the event exchange and the
-firehose tracer)."""
+"""Exchange type, tracing and shovel differential scenarios: BunnyMQ versus
+RabbitMQ 4.3 (consistent hash and local random exchanges, the event exchange,
+the firehose tracer, the tracing plugin and dynamic shovels)."""
 
 import base64
 import datetime
@@ -493,6 +493,91 @@ def scenario_tracing_plugin(host):
     out["unsafe file"] = raw_api(host, "GET", "/api/trace-files/..%2Fx")[0]
     out["delete files"] = [raw_api(host, "DELETE", f"/api/trace-files/{n}")[0] for n in ("tj.log", "tt.log", "tt.log")]
     return out
+
+
+def wait_for(fn, timeout=15):
+    """Polls fn until it returns a true value."""
+    deadline = time.time() + timeout
+    while True:
+        value = fn()
+        if value or time.time() > deadline:
+            return value
+        time.sleep(0.2)
+
+
+def scenario_shovel_plugin(host):
+    """Dynamic shovels: parameter validation, status, moved messages,
+    direct connections, delete-after, restart and delete."""
+    setup(host)
+    out = {}
+    path = f"/api/parameters/shovel/{VH}/"
+    put = lambda name, value: api(host, "PUT", path + name, {"value": value})[0:2]
+    direct, remote = f"amqp:///{VH}", f"amqp://guest:guest@{host}/{VH}"
+    base = {"src-uri": direct, "src-queue": "a", "dest-uri": direct, "dest-queue": "b"}
+    out["empty"] = put("s0", {})
+    out["both sources"] = put("s0", dict(base, **{"src-exchange": "x"}))
+    out["bad uri"] = put("s0", dict(base, **{"src-uri": "http://x"}))
+    out["bad ack"] = put("s0", dict(base, **{"ack-mode": "foo"}))
+    out["bad type"] = put("s0", dict(base, **{"src-queue": 5}))
+    out["bad delete"] = put("s0", dict(base, **{"src-delete-after": "x"}))
+    out["unknown key"] = put("s0", dict(base, zzz=1))
+    # RabbitMQ lists the protocols of a bad src-protocol in no fixed order.
+    out["uri lists"] = put("s0", dict(base, **{"src-uri": [], "dest-uri": [direct, 5]}))
+    out["no vhost"] = api(host, "PUT", "/api/parameters/shovel/no-such-vhost/s0", {"value": base})[0]
+    out["unknown component"] = api(host, "PUT", f"/api/parameters/foo/{VH}/x", {"value": {}})[0:2]
+    out["no value"] = api(host, "PUT", path + "s0", {})[0:2]
+
+    c = connect(host)
+    ch = c.channel()
+    for q in ("sq1", "sq4", "dqx"):
+        ch.queue_declare(q, durable=True)
+    ch.queue_bind("dqx", "amq.direct", "dk")
+    for i in range(2):
+        ch.basic_publish("", "sq4", b"x")
+    for i in range(3):
+        ch.basic_publish("", "sq1", b"m%d" % i, pika.BasicProperties(headers={"h": i}, message_id=f"id{i}"))
+
+    status = lambda: {s["name"]: s for s in api(host, "GET", f"/api/shovels/{VH}")[1]}
+    out["s1"] = put("s1", {"src-uri": direct, "src-queue": "sq1", "dest-uri": remote, "dest-queue": "dq1",
+                           "dest-add-forward-headers": True, "dest-publish-properties": {"delivery_mode": 2, "app_id": "shov"}})
+    out["s1 again"] = put("s1", {"src-uri": direct, "src-queue": "sq1", "dest-uri": remote, "dest-queue": "dq1",
+                                 "dest-add-forward-headers": True, "dest-publish-properties": {"delivery_mode": 2, "app_id": "shov"}})
+    out["s2"] = put("s2", {"src-uri": direct, "src-exchange": "amq.topic", "src-exchange-key": "k.#",
+                           "dest-uri": direct, "dest-exchange": "amq.direct", "dest-exchange-key": "dk"})
+    out["s3"] = put("s3", {"src-uri": "amqp://guest:guest@nowhere.invalid", "src-queue": "q", "dest-uri": direct,
+                           "dest-queue": "q2", "reconnect-delay": 0})
+    out["s4"] = put("s4", {"src-uri": direct, "src-queue": "sq4", "dest-uri": direct, "dest-queue": "dq4",
+                           "src-delete-after": "queue-length"})
+    wait_for(lambda: status().get("s1", {}).get("forwarded") == 3)
+    wait_for(lambda: status().get("s2", {}).get("state") == "running")
+    ch.basic_publish("amq.topic", "k.a", b"topic msg")
+    wait_for(lambda: status().get("s2", {}).get("forwarded") == 1)
+    wait_for(lambda: status().get("s3", {}).get("state") == "terminated")
+    wait_for(lambda: "s4" not in status())
+    out["parameters"] = sorted(p["name"] for p in api(host, "GET", f"/api/parameters/shovel/{VH}")[1])
+    out["parameter"] = api(host, "GET", path + "s1")
+    stat = []
+    for s in sorted(status().values(), key=lambda s: s["name"]):
+        stat.append(dict(s, timestamp=re.sub(r"\d", "0", s["timestamp"])))
+    out["status"] = stat
+    out["definition"] = api(host, "GET", f"/api/shovels/vhost/{VH}/s1")
+    out["moved"] = [[body, props.app_id, props.delivery_mode, props.message_id, props.headers]
+                    for _, props, body in drain(ch, "dq1")]
+    out["exchange moved"] = [[body, props.headers] for _, props, body in drain(ch, "dqx")]
+    out["delete-after moved"] = len(drain(ch, "dq4"))
+    # RabbitMQ lists connections once their first stats are emitted.
+    shovel_conns = lambda: sorted([c["type"], c["protocol"], c["user"], c["client_properties"].get("connection_name")]
+                                  for c in api(host, "GET", f"/api/vhosts/{VH}/connections")[1]
+                                  if c["client_properties"].get("connection_name", "").startswith("Shovel"))
+    out["connections"] = wait_for(lambda: len(shovel_conns()) >= 4 and shovel_conns())
+    out["restart"] = [api(host, "DELETE", f"/api/shovels/vhost/{VH}/{n}/restart")[0] for n in ("s1", "zz")]
+    out["delete"] = [api(host, "DELETE", f"/api/shovels/vhost/{VH}/{n}")[0] for n in ("s1", "zz")]
+    out["after delete"] = sorted(p["name"] for p in api(host, "GET", f"/api/parameters/shovel/{VH}")[1])
+    out["clear"] = [api(host, "DELETE", path + n)[0] for n in ("s2", "s3", "s3")]
+    wait_for(lambda: not status())
+    out["status after"] = status()
+    c.close()
+    return json.loads(json.dumps(out, default=str).replace(f"@{host}/", "@<host>/").replace(f"//{host}/", "//<host>/"))
 
 
 def stomp_frames(sock):

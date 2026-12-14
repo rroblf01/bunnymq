@@ -57,9 +57,15 @@ async function start() {
   session.user = state.whoami;
   // The stream pages exist while rabbitmq_stream_management is enabled.
   state.streamMgmt = await api("stream/connections?page=1&page_size=1").then(() => true, () => false);
-  // The tracing page exists while rabbitmq_tracing is enabled.
-  state.tracing = (state.whoami.tags || []).includes("administrator") &&
-    (await api("nodes").then((nodes) => nodes.some((n) => (n.enabled_plugins || []).includes("rabbitmq_tracing")), () => false));
+  // The tracing page exists while rabbitmq_tracing is enabled, and the shovel
+  // pages while rabbitmq_shovel_management is.
+  // /api/nodes needs the monitoring tag; asking otherwise would log a 403.
+  const tags = state.whoami.tags || [];
+  const plugins = tags.includes("administrator") || tags.includes("monitoring")
+    ? await api("nodes").then((nodes) => nodes.flatMap((n) => n.enabled_plugins || []), () => [])
+    : [];
+  state.tracing = tags.includes("administrator") && plugins.includes("rabbitmq_tracing");
+  state.shovels = plugins.includes("rabbitmq_shovel_management");
   renderShell();
   await navigate();
 }

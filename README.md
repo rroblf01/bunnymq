@@ -23,7 +23,7 @@ Real-client checks have been run with `amqp091-go`, Python `pika`, Python
 MQTT. See
 [`docs/compatibility.md`](docs/compatibility.md) for the supported feature
 matrix, address mappings and known limitations. Clustering, quorum replication,
-federation/shovel and arbitrary RabbitMQ plugins are intentionally outside the
+federation and arbitrary RabbitMQ plugins are intentionally outside the
 single-node contract.
 
 Moving an existing RabbitMQ node, with its definitions and queued messages,

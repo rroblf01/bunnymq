@@ -12,11 +12,13 @@ moved. This guide covers both cases. Every step below is rehearsed by
 BunnyMQ is a single node. Look elsewhere if you need:
 
 - a cluster: quorum queue replication, or surviving the loss of a node;
-- federation or shovels running on the broker itself;
-- OAuth 2, LDAP or HTTP authentication backends;
+- federation, or static or AMQP 1.0 shovels running on the broker itself
+  (dynamic AMQP 0-9-1 shovels are supported);
 - plugins other than the ones in [compatibility.md](compatibility.md):
-  management, MQTT, STOMP, Web MQTT/STOMP, stream, stream management and the
-  delayed message exchange, which is built in.
+  management, Prometheus, MQTT, STOMP, Web MQTT/STOMP, stream, stream
+  management, tracing, shovel, the HTTP, cache, OAuth 2 and LDAP
+  authentication backends, and the delayed message, consistent hash and event
+  exchanges, which are built in.
 
 [compatibility.md](compatibility.md) lists the protocol and API details.
 `benchmark/run.sh` runs a FastAPI + Celery application on both brokers and

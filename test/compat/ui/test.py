@@ -1,6 +1,6 @@
 """Drives the management UI in headless Chromium: login, every page, and the
 forms that declare, bind, publish, get, purge and delete, plus user, vhost,
-policy and limit administration. Fails on any JavaScript error or unexpected
+policy and limit administration, tracing and shovels. Fails on any JavaScript error or unexpected
 HTTP error. Set SHOTS to a directory to keep full-page screenshots."""
 import os, sys, time
 from playwright.sync_api import sync_playwright
@@ -117,6 +117,20 @@ with sync_playwright() as p:
     page.click("button[data-action=stop]"); page.wait_for_selector("text=No traces running")
     page.click("button[data-action=download]"); time.sleep(0.5)
     page.click("button[data-action=remove]"); page.click("dialog button[value=ok]"); page.wait_for_selector("text=No trace log files")
+    # Shovels (rabbitmq_shovel_management): add, watch it run, restart, delete.
+    go("admin/dynamic-shovels", "23d-shovels")
+    sf = "form[data-form=add]"
+    page.fill(f"{sf} input[name=name]", "ui-shovel")
+    page.fill(f"{sf} input[name=src-name]", "ui.shovel.src"); page.fill(f"{sf} input[name=dest-name]", "ui.shovel.dst")
+    page.check(f"{sf} input[name=fwd]")
+    page.click(f"{sf} button:has-text('Add shovel')"); page.wait_for_selector("text=ui-shovel"); shot("23e-shovel-added")
+    go("admin/shovels", "23f-shovel-status")
+    page.wait_for_selector("text=running")
+    page.click("button[data-action=restart]"); page.wait_for_selector("text=Shovel restarted")
+    go("admin/dynamic-shovels", "x")
+    page.click("button[data-action=remove]"); page.click("dialog button[value=ok]"); page.wait_for_selector("text=No dynamic shovels")
+    for q in ("ui.shovel.src", "ui.shovel.dst"):
+        page.evaluate(f"fetch('/api/queues/%2F/{q}', {{method: 'DELETE', headers: {{Authorization: 'Basic ' + btoa('guest:guest')}}}})")
     # live refresh works without losing a form value
     page.select_option("#interval", "5000")
     go("queues", "24-queues-again")

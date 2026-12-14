@@ -195,6 +195,31 @@ Implemented:
   RabbitMQ 4.3. As in RabbitMQ, traces end with the broker and their logs
   stay. Unlike RabbitMQ, a refused trace (bad credentials, or a name already
   tracing) leaves nothing behind. The UI has a Tracing page under Admin.
+- Runtime parameters: `/api/parameters` (with `vhost-limits` listed as in
+  RabbitMQ), `rabbitmqctl set_parameter`, `clear_parameter` and
+  `list_parameters`, the `parameter.set` and `parameter.cleared` events, and
+  definitions export and import. Parameters are kept in the data directory.
+  Components of plugins that are not enabled are refused (`component X not
+  found`) and skipped, with a warning, when importing definitions.
+- Dynamic shovels (`rabbitmq_shovel`, with `rabbitmq_shovel_management` for
+  `/api/shovels` and the UI's Shovel Status and Shovel Management pages under
+  Admin), over AMQP 0-9-1: `src-queue` or `src-exchange` (with
+  `src-exchange-key`) to `dest-queue` or `dest-exchange` (with
+  `dest-exchange-key`), `src-queue-args`/`dest-queue-args`,
+  `src-prefetch-count`, the three `ack-mode`s, `src-delete-after` (`never`,
+  `queue-length` or a count, the shovel deleting itself when done),
+  `reconnect-delay`, URI lists (one picked at random), `dest-publish-properties`,
+  `dest-add-forward-headers` (`x-shovelled`) and
+  `dest-add-timestamp-header`. A URI without a host (`amqp://`,
+  `amqp:///vhost`) connects to the node directly, as RabbitMQ's direct
+  connections do: they are listed with type `direct` and protocol
+  `Direct 0-9-1`. Others connect over the network, with TLS for `amqps://`
+  and RabbitMQ's `cacertfile`, `certfile`, `keyfile`, `verify` and
+  `server_name_indication` query parameters. Validation messages, the status
+  objects, `rabbitmqctl shovel_status`, `restart_shovel` and `delete_shovel`
+  were checked against RabbitMQ 4.3. Static shovels (from `advanced.config`)
+  and AMQP 1.0 and `local` shovels are not supported: `src-protocol` and
+  `dest-protocol` accept only `amqp091`.
 
 Known limitations:
 
@@ -442,9 +467,8 @@ List endpoints accept `page`, `page_size`, `name`, `use_regex`, `sort`,
 queues, exchanges and connections also carry `samples`, `avg` and
 `avg_rate`, from a history sampled every 5 seconds and kept as RabbitMQ's
 default retention policies keep it (a day for the overview and vhosts, an
-hour for the rest). Parameters
-other than `vhost-limits` answer empty lists; endpoints for features BunnyMQ
-lacks (federation, shovels) answer like a RabbitMQ node without the plugin.
+hour for the rest). Endpoints for features
+BunnyMQ lacks (federation) answer like a RabbitMQ node without the plugin.
 
 Deprecated features list RabbitMQ 4.3's eight with their phase. BunnyMQ
 still allows `queue_master_locator`, `global_qos` and
@@ -502,7 +526,7 @@ resetting forms being filled in, filters by virtual host, and follows the
 browser's light or dark preference. Charts show the last ten minutes of the
 broker's sample history. The UI is
 not a copy of RabbitMQ's: pages and labels differ, and features BunnyMQ lacks
-(federation, shovels) are absent.
+(federation) are absent.
 
 ## Stream queues
 
@@ -639,9 +663,9 @@ language uses.
 ## Not implemented
 
 - Clustering, mirrors and quorum queues with Raft.
-- Federation and shovel.
+- Federation, static shovels and AMQP 1.0 shovels.
 - Arbitrary RabbitMQ plugins (the delayed message, consistent hash and event
-  exchanges and the tracing plugin are built in).
+  exchanges, the tracing plugin and dynamic shovels are built in).
 - AMQP 0-10.
 - Erlang distribution: `rabbitmqctl` reaches only the local node, through a
   unix socket, and cluster commands report a standalone node.

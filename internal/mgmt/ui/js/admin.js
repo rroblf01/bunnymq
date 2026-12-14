@@ -1,6 +1,6 @@
 // Admin views: users, virtual hosts, permissions, policies and operator
-// policies, limits, feature flags, deprecated features, the cluster name and
-// tracing (with rabbitmq_tracing).
+// policies, limits, feature flags, deprecated features, the cluster name,
+// tracing (with rabbitmq_tracing) and shovels (with rabbitmq_shovel_management).
 
 import { api, enc, html, fmtNum, fmtBytes, tag, yes, props, kvTable, toast, confirmDialog, formData, argEditor, readArgs } from "./core.js";
 import { table, withLists, fetchList, listControls } from "./lists.js";
@@ -14,14 +14,18 @@ const sections = [
   ["deprecated-features", "Deprecated Features"],
   ["cluster", "Cluster"],
   ["tracing", "Tracing"],
+  ["shovels", "Shovel Status"],
+  ["dynamic-shovels", "Shovel Management"],
 ];
+const shovelPages = ["shovels", "dynamic-shovels"];
 
 function isAdmin(ctx) {
   return (ctx.state.whoami.tags || []).includes("administrator");
 }
 
 function adminNav(ctx, active) {
-  const visible = isAdmin(ctx) ? sections.filter(([k]) => k !== "tracing" || ctx.state.tracing) : sections.filter(([k]) => k === "policies");
+  const shown = ([k]) => (k !== "tracing" || ctx.state.tracing) && (!shovelPages.includes(k) || ctx.state.shovels);
+  const visible = sections.filter((s) => shown(s) && (isAdmin(ctx) || s[0] === "policies" || shovelPages.includes(s[0])));
   return html`<nav class="subnav">${visible.map(([k, l]) => html`<a href="#/admin/${k}" class="${k === active ? "active" : ""}">${l}</a>`)}</nav>`;
 }
 
@@ -638,6 +642,100 @@ const tracing = {
   },
 };
 
+// ---- shovels --------------------------------------------------------------
+
+const shovelState = (s) => tag(s.state, s.state === "running" ? "ok" : s.state === "terminated" ? "err" : "muted");
+const shovelEnd = (s, side) => {
+  const p = side === "src" ? "src_" : "dest_";
+  if (s[p + "queue"] !== undefined) return html`queue <code>${s[p + "queue"]}</code>`;
+  if (s[p + "exchange"] !== undefined) {
+    const key = s[p + "exchange_key"];
+    return html`exchange <code>${s[p + "exchange"]}</code>${key !== undefined ? html` key <code>${key}</code>` : ""}`;
+  }
+  return "";
+};
+
+const shovelStatus = {
+  title: "Shovel Status",
+  async render(ctx) {
+    const all = await api(ctx.state.vhost ? `shovels/${enc(ctx.state.vhost)}` : "shovels");
+    return html`${adminNav(ctx, "shovels")}
+      <section class="panel" data-live><h2>Shovels</h2>${table(ctx, null, [
+        ["Name", null, (s) => s.name],
+        ["Virtual host", null, (s) => s.vhost],
+        ["State", null, shovelState],
+        ["Source", null, (s) => (s.state === "terminated" ? "" : html`${s.src_uri} ${shovelEnd(s, "src")}`)],
+        ["Destination", null, (s) => (s.state === "terminated" ? "" : html`${s.dest_uri} ${shovelEnd(s, "dest")}`)],
+        ["Forwarded", null, (s) => (s.forwarded === undefined ? "" : fmtNum(s.forwarded)), "num"],
+        ["Pending", null, (s) => (s.pending === undefined ? "" : fmtNum(s.pending)), "num"],
+        ["Reason", null, (s) => s.reason || ""],
+        ["Last changed", null, (s) => s.timestamp],
+        ["", null, (s) => html`<button class="button small ghost" data-action="restart" data-vhost="${s.vhost}" data-name="${s.name}">Restart</button>`],
+      ], all, "No shovels running")}</section>`;
+  },
+  actions: {
+    async restart(el, ctx) {
+      await api(`shovels/vhost/${enc(el.dataset.vhost)}/${enc(el.dataset.name)}/restart`, { method: "DELETE" })
+        .then(() => { toast("Shovel restarted"); ctx.refresh(true); }, (e) => toast(e.message, "err"));
+    },
+  },
+};
+
+const endpointFields = (side, label) => html`<fieldset><legend>${label}</legend>
+  <label>URI <input name="${side}-uri" value="amqp://" required></label>
+  <label>Type <select name="${side}-type"><option value="queue">Queue</option><option value="exchange">Exchange</option></select></label>
+  <label>Queue or exchange <input name="${side}-name"></label>
+  <label>Routing key <input name="${side}-key" placeholder="exchanges only"></label></fieldset>`;
+
+const dynamicShovels = {
+  title: "Shovel Management",
+  async render(ctx) {
+    const params = await api(ctx.state.vhost ? `parameters/shovel/${enc(ctx.state.vhost)}` : "parameters/shovel");
+    return html`${adminNav(ctx, "dynamic-shovels")}
+      <section class="panel" data-live><h2>Dynamic shovels</h2>${table(ctx, null, [
+        ["Virtual host", null, (p) => vhostLink(p.vhost)],
+        ["Name", null, (p) => p.name],
+        ["Definition", null, (p) => html`<code>${JSON.stringify(p.value)}</code>`],
+        ["", null, (p) => html`<button class="button small ghost" data-action="remove" data-vhost="${p.vhost}" data-name="${p.name}">Delete</button>`],
+      ], params, "No dynamic shovels")}</section>
+      <section class="panel"><h2>Add a shovel</h2>
+        <form data-form="add" class="form">
+          <label>Virtual host <select name="vhost">${vhostOptions(ctx, ctx.state.vhost || "/")}</select></label>
+          <label>Name <input name="name" required></label>
+          ${endpointFields("src", "Source")}
+          ${endpointFields("dest", "Destination")}
+          <label>Prefetch count <input name="prefetch" type="number" min="0" placeholder="1000"></label>
+          <label>Reconnect delay (s) <input name="delay" type="number" min="0" placeholder="5"></label>
+          <label>Acknowledgement mode <select name="ack"><option>on-confirm</option><option>on-publish</option><option>no-ack</option></select></label>
+          <label>Delete after <select name="after"><option value="never">Never</option><option value="queue-length">Queue length</option></select></label>
+          <label><input type="checkbox" name="fwd"> Add forwarding headers</label>
+          <p class="muted">A URI without a host (<code>amqp://</code> or <code>amqp:///vhost</code>) connects to this node directly.</p>
+          <div><button class="button">Add shovel</button></div></form></section>`;
+  },
+  actions: {
+    async remove(el, ctx) {
+      if (!(await confirmDialog(`Delete the shovel ${el.dataset.name}?`, "Delete"))) return;
+      await api(`shovels/vhost/${enc(el.dataset.vhost)}/${enc(el.dataset.name)}`, { method: "DELETE" }).then(() => ctx.refresh(true), (e) => toast(e.message, "err"));
+    },
+  },
+  forms: {
+    async add(form, ctx) {
+      const d = formData(form);
+      const value = { "src-uri": d["src-uri"], "dest-uri": d["dest-uri"], "ack-mode": d.ack, "src-delete-after": d.after };
+      for (const side of ["src", "dest"]) {
+        if (d[`${side}-name`] !== "" || side === "src") value[`${side}-${d[`${side}-type`]}`] = d[`${side}-name`];
+        if (d[`${side}-type`] === "exchange" && d[`${side}-key`]) value[`${side}-exchange-key`] = d[`${side}-key`];
+      }
+      if (d.prefetch !== undefined) value["src-prefetch-count"] = d.prefetch;
+      if (d.delay !== undefined) value["reconnect-delay"] = d.delay;
+      if (d.fwd) value["dest-add-forward-headers"] = true;
+      await api(`parameters/shovel/${enc(d.vhost)}/${enc(d.name)}`, { method: "PUT", body: { value } });
+      toast("Shovel added");
+      ctx.refresh(true);
+    },
+  },
+};
+
 const adminIndex = {
   title: "Admin",
   async render(ctx) {
@@ -658,6 +756,8 @@ export const adminRoutes = [
   { path: ["admin", "deprecated-features"], view: deprecatedFeatures, tab: "admin" },
   { path: ["admin", "cluster"], view: cluster, tab: "admin" },
   { path: ["admin", "tracing"], view: tracing, tab: "admin" },
+  { path: ["admin", "shovels"], view: shovelStatus, tab: "admin" },
+  { path: ["admin", "dynamic-shovels"], view: dynamicShovels, tab: "admin" },
 ];
 
 export { readArgs };

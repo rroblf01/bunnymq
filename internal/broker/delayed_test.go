@@ -161,7 +161,8 @@ func TestDelayedMessagesKeptByExchangeName(t *testing.T) {
 	_, v := newSemanticsBroker(t)
 	declareDelayed(t, v, "dx", "direct", true)
 	q := mustDeclareQueue(t, v, "q", nil)
-	if _, err := v.Publish("dx", "k", delayedMsg("x", int32(200), false)); err != nil {
+	// The delay leaves room to redeclare and bind under a loaded -race run.
+	if _, err := v.Publish("dx", "k", delayedMsg("x", int32(1000), false)); err != nil {
 		t.Fatal(err)
 	}
 	if err := v.DeleteExchange("dx", false); err != nil {

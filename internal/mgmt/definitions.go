@@ -49,10 +49,10 @@ type DefTopicPermission struct {
 // DefParameter is a runtime parameter entry; BunnyMQ supports the
 // vhost-limits component.
 type DefParameter struct {
+	Value     json.RawMessage `json:"value"`
 	VHost     string          `json:"vhost"`
 	Component string          `json:"component"`
 	Name      string          `json:"name"`
-	Value     json.RawMessage `json:"value"`
 }
 
 // DefUser is a user entry.
@@ -164,6 +164,10 @@ func ExportDefinitions(b *broker.Broker, version, vhost string) Definitions {
 			param, _ := json.Marshal(DefParameter{VHost: v.Name, Component: "vhost-limits", Name: "limits", Value: limits})
 			d.Parameters = append(d.Parameters, param)
 		}
+		for _, p := range v.Parameters("") {
+			param, _ := json.Marshal(DefParameter{VHost: v.Name, Component: p.Component, Name: p.Name, Value: p.Value})
+			d.Parameters = append(d.Parameters, param)
+		}
 		for _, p := range v.Policies() {
 			d.Policies = append(d.Policies, DefPolicy{VHost: v.Name, Name: p.Name, Pattern: p.Pattern,
 				ApplyTo: p.ApplyTo, Definition: nonNilTable(p.Definition), Priority: p.Priority})
@@ -261,18 +265,23 @@ func ImportDefinitions(b *broker.Broker, data []byte, vhost string) ([]string, e
 		return nil, fmt.Errorf("invalid definitions: %w", err)
 	}
 	var warnings []string
-	var params []DefParameter
+	var params, others []DefParameter
 	skipped := 0
 	for _, raw := range d.Parameters {
 		var p DefParameter
-		if json.Unmarshal(raw, &p) == nil && p.Component == "vhost-limits" {
+		switch {
+		case json.Unmarshal(raw, &p) != nil:
+			skipped++
+		case p.Component == "vhost-limits":
 			params = append(params, p)
-		} else {
+		case b.HasParameterComponent(p.Component):
+			others = append(others, p)
+		default:
 			skipped++
 		}
 	}
 	if skipped > 0 {
-		warnings = append(warnings, fmt.Sprintf("%d runtime parameters (shovel, federation, ...) are not supported and were skipped", skipped))
+		warnings = append(warnings, fmt.Sprintf("%d runtime parameters of components that are not enabled (shovel, federation, ...) were skipped", skipped))
 	}
 	vh := func(name string) string {
 		if name == "" {
@@ -324,6 +333,15 @@ func ImportDefinitions(b *broker.Broker, data []byte, vhost string) ([]string, e
 		}
 		if l, ok := decodeLimits(p.Value); ok {
 			v.SetLimits(l)
+		}
+	}
+	for _, p := range others {
+		v, err := ensureVHost(vh(p.VHost))
+		if err != nil {
+			return warnings, err
+		}
+		if err := v.SetParameter(broker.InternalActor, p.Component, p.Name, p.Value); err != nil {
+			return warnings, fmt.Errorf("parameter %s %q: %w", p.Component, p.Name, err)
 		}
 	}
 	for _, du := range d.Users {
