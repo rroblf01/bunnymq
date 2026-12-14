@@ -135,6 +135,17 @@ type Config struct {
 	AuthLDAP         AuthLDAP             `json:"auth_ldap"`
 	authBackendIndex map[int]*AuthBackend `json:"-"`
 
+	// Clustering, as rabbitmq.conf's cluster_formation settings: the peer
+	// discovery backend (classic_config or dns), the nodes of classic_config
+	// and the host name of dns. DistListen is the inter-node listener
+	// (port 25672, RABBITMQ_DIST_PORT), and ErlangCookie the shared secret
+	// (RABBITMQ_ERLANG_COOKIE, else the .erlang.cookie file).
+	PeerDiscovery  string   `json:"peer_discovery_backend,omitempty"`
+	ClusterNodes   []string `json:"cluster_nodes,omitempty"`
+	ClusterDNSHost string   `json:"cluster_dns_hostname,omitempty"`
+	DistListen     string   `json:"dist_listen"`
+	ErlangCookie   string   `json:"-"`
+
 	// EnabledPlugins is the effective plugin list (rabbitmq_* names).
 	EnabledPlugins []string `json:"-"`
 	// Warnings collects configuration that was accepted but ignored.
@@ -196,6 +207,7 @@ func Default() *Config {
 		DefaultPermissions:   Permissions{Configure: ".*", Write: ".*", Read: ".*"},
 		VHosts:               []string{"/"},
 		NodeName:             defaultNodeName(),
+		DistListen:           ":25672",
 		Heartbeat:            60,
 		FrameMax:             131072,
 		ChannelMax:           2047,
@@ -304,6 +316,16 @@ func applyRabbitEnv(cfg *Config) error {
 	}
 	if !strings.Contains(cfg.NodeName, "@") {
 		cfg.NodeName += "@" + strings.TrimPrefix(defaultNodeName(), "rabbit@")
+	}
+	if v := os.Getenv("RABBITMQ_DIST_PORT"); v != "" {
+		if _, err := strconv.Atoi(v); err != nil {
+			return fmt.Errorf("config: invalid RABBITMQ_DIST_PORT %q", v)
+		}
+		h, _, _ := net.SplitHostPort(cfg.DistListen)
+		cfg.DistListen = net.JoinHostPort(h, v)
+	}
+	if err := read("RABBITMQ_ERLANG_COOKIE", &cfg.ErlangCookie); err != nil {
+		return err
 	}
 	host, port, _ := net.SplitHostPort(cfg.AMQPListen)
 	if v := os.Getenv("RABBITMQ_NODE_IP_ADDRESS"); v != "" {

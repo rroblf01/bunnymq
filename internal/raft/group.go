@@ -151,7 +151,18 @@ func (g *Group) Step(m Message) {
 }
 
 // Status returns the member's last published state.
-func (g *Group) Status() Status { return *g.status.Load() }
+func (g *Group) Status() Status {
+	s := *g.status.Load()
+	s.Membership = s.Membership.clone()
+	if s.Match != nil {
+		m := make(map[string]uint64, len(s.Match))
+		for k, v := range s.Match {
+			m[k] = v
+		}
+		s.Match = m
+	}
+	return s
+}
 
 // Leader returns the current leader's id, or "".
 func (g *Group) Leader() string { return g.Status().Leader }

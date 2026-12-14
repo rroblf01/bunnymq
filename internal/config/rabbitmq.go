@@ -427,9 +427,26 @@ func applyRabbitKey(cfg *Config, key, value string, seen map[string]bool) error 
 		}
 	case key == "anonymous_login_pass":
 		cfg.AnonymousLoginPass = value
+	case key == "cluster_formation.peer_discovery_backend":
+		switch strings.TrimPrefix(value, "rabbit_peer_discovery_") {
+		case "classic_config":
+			cfg.PeerDiscovery = "classic_config"
+		case "dns":
+			cfg.PeerDiscovery = "dns"
+		default:
+			cfg.warn("unsupported peer discovery backend %s ignored", value)
+		}
+	case strings.HasPrefix(key, "cluster_formation.classic_config.nodes."):
+		if !strings.Contains(value, "@") {
+			return fmt.Errorf("invalid cluster node name %q", value)
+		}
+		cfg.ClusterNodes = append(cfg.ClusterNodes, value)
+	case key == "cluster_formation.dns.hostname":
+		cfg.ClusterDNSHost = value
 	case strings.HasPrefix(key, "deprecated_features."), strings.HasPrefix(key, "cluster_formation."),
 		strings.HasPrefix(key, "cluster_partition_handling"), strings.HasPrefix(key, "collect_statistics"):
-		// Cluster and deprecation settings have no single-node meaning.
+		// Other cluster formation settings (target size, discovery retries,
+		// node cleanup) and deprecation settings need no handling.
 	default:
 		cfg.warn("unsupported setting %s ignored", key)
 	}
