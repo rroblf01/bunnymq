@@ -121,6 +121,7 @@ type Config struct {
 	AuthHTTP         AuthHTTP             `json:"auth_http"`
 	AuthCache        AuthCache            `json:"auth_cache"`
 	AuthOAuth2       AuthOAuth2           `json:"auth_oauth2"`
+	AuthLDAP         AuthLDAP             `json:"auth_ldap"`
 	authBackendIndex map[int]*AuthBackend `json:"-"`
 
 	// EnabledPlugins is the effective plugin list (rabbitmq_* names).

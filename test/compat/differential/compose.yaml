@@ -154,6 +154,70 @@ services:
       BROKER_A: bunnymq-oauth
       BROKER_B: rabbitmq-oauth
 
+  # LDAP (ldap-diff): both brokers use the same OpenLDAP directory.
+  openldap:
+    image: osixia/openldap:1.5.0
+    command: ["--copy-service"]
+    environment:
+      LDAP_ORGANISATION: Example
+      LDAP_DOMAIN: example.org
+      LDAP_ADMIN_PASSWORD: admin
+    volumes:
+      - ./ldap/acl.ldif:/container/service/slapd/assets/config/bootstrap/ldif/custom/40-acl.ldif:ro
+      - ./ldap/bootstrap.ldif:/container/service/slapd/assets/config/bootstrap/ldif/custom/50-data.ldif:ro
+    healthcheck:
+      test: ["CMD", "ldapsearch", "-x", "-H", "ldap://localhost", "-b", "uid=bob,ou=people,dc=example,dc=org", "-D", "cn=admin,dc=example,dc=org", "-w", "admin"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  bunnymq-ldap:
+    image: bunnymq:compat
+    hostname: bunnymq-ldap
+    depends_on:
+      openldap:
+        condition: service_healthy
+    volumes:
+      - ./ldap/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+      - ./ldap/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
+    healthcheck:
+      test: rabbitmq-diagnostics -q ping
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  rabbitmq-ldap:
+    image: rabbitmq:4.3.8-management
+    hostname: rabbitmq-ldap
+    depends_on:
+      openldap:
+        condition: service_healthy
+    volumes:
+      - ./ldap/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+      - ./ldap/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 10s
+      retries: 20
+      start_period: 20s
+
+  ldap-diff:
+    build:
+      context: .
+      dockerfile: exchanges.Dockerfile
+    command: ["python", "-u", "/ldap_diff.py"]
+    volumes:
+      - ./ldap_diff.py:/ldap_diff.py:ro
+    depends_on:
+      bunnymq-ldap:
+        condition: service_healthy
+      rabbitmq-ldap:
+        condition: service_healthy
+    environment:
+      BROKER_A: bunnymq-ldap
+      BROKER_B: rabbitmq-ldap
+
   pika-diff:
     build:
       context: .

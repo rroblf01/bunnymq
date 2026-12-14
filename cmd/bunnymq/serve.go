@@ -82,11 +82,12 @@ func seedUsers(cfg *config.Config) []auth.SeedUser {
 
 // authChain builds the auth_backends chain; nil means the internal backend
 // alone.
-func authChain(cfg *config.Config, au *auth.Store) []auth.ChainEntry {
+func authChain(cfg *config.Config, au *auth.Store) ([]auth.ChainEntry, error) {
 	if len(cfg.AuthBackends) == 0 {
-		return nil
+		return nil, nil
 	}
-	var httpBackend, oauthBackend auth.Backend
+	var setupErr error
+	var httpBackend, oauthBackend, ldapBackend auth.Backend
 	backend := func(name string) auth.Backend {
 		switch name {
 		case "http":
@@ -98,11 +99,21 @@ func authChain(cfg *config.Config, au *auth.Store) []auth.ChainEntry {
 			return httpBackend
 		case "internal":
 			return au.Internal()
+		case "ldap":
+			if ldapBackend == nil {
+				b, err := ldapAuthBackend(&cfg.AuthLDAP)
+				if err != nil {
+					setupErr = fmt.Errorf("auth_ldap: %w", err)
+					return nil
+				}
+				ldapBackend = b
+			}
+			return ldapBackend
 		case "oauth2":
 			if oauthBackend == nil {
 				b, err := oauth2Backend(&cfg.AuthOAuth2)
 				if err != nil {
-					slog.Error("cannot configure the OAuth 2 backend", "error", err)
+					setupErr = fmt.Errorf("auth_oauth2: %w", err)
 					return nil
 				}
 				oauthBackend = b
@@ -147,7 +158,81 @@ func authChain(cfg *config.Config, au *auth.Store) []auth.ChainEntry {
 		}
 		chain = append(chain, auth.ChainEntry{Authn: authn, Authz: []auth.Backend{authz}})
 	}
-	return chain
+	if setupErr != nil {
+		return nil, setupErr
+	}
+	return chain, nil
+}
+
+// ldapAuthBackend builds the LDAP backend from auth_ldap.*.
+func ldapAuthBackend(c *config.AuthLDAP) (*auth.LDAPBackend, error) {
+	l := auth.NewLDAPBackend()
+	l.Servers, l.UseSSL, l.UseStartTLS = c.Servers, c.UseSSL, c.UseStartTLS
+	if c.Port > 0 {
+		l.Port = c.Port
+	}
+	l.Timeout = time.Duration(c.Timeout) * time.Millisecond
+	if c.IdleTimeout != nil {
+		l.IdleTimeout = time.Duration(*c.IdleTimeout) * time.Millisecond
+	}
+	l.UserBindPattern, l.DNLookupAttribute, l.DNLookupBase, l.GroupLookupBase =
+		c.UserBindPattern, c.DNLookupAttribute, c.DNLookupBase, c.GroupLookupBase
+	if c.UserDNPattern != "" {
+		l.UserDNPattern = c.UserDNPattern
+	}
+	bind := func(m map[string]string) auth.LDAPBind {
+		if m[""] == "anon" {
+			return auth.LDAPBind{Anon: true}
+		}
+		if m["user_dn"] != "" && m["password"] != "" && m[""] == "" {
+			return auth.LDAPBind{DN: m["user_dn"], Password: m["password"]}
+		}
+		return auth.LDAPBind{AsUser: true}
+	}
+	l.DNLookupBind, l.OtherBind = bind(c.DNLookupBind), bind(c.OtherBind)
+	for name, q := range c.Queries {
+		if name == "tags" {
+			tq, err := auth.ParseLDAPTagQueries(q)
+			if err != nil {
+				return nil, fmt.Errorf("auth_ldap.queries.tags: %w", err)
+			}
+			l.TagQueries = tq
+			continue
+		}
+		t, err := auth.ParseLDAPQuery(q)
+		if err != nil {
+			return nil, fmt.Errorf("auth_ldap.queries.%s: %w", name, err)
+		}
+		switch name {
+		case "vhost_access":
+			l.VHostQuery = t
+		case "resource_access":
+			l.ResourceQuery = t
+		case "topic_access":
+			l.TopicQuery = t
+		}
+	}
+	if c.UseSSL || c.UseStartTLS {
+		tc := &tls.Config{ServerName: c.SSL["sni"]}
+		if ca := c.SSL["cacertfile"]; ca != "" {
+			pem, err := os.ReadFile(ca)
+			if err != nil {
+				return nil, fmt.Errorf("auth_ldap.ssl_options.cacertfile: %w", err)
+			}
+			tc.RootCAs = x509.NewCertPool()
+			tc.RootCAs.AppendCertsFromPEM(pem)
+		}
+		if c.SSL["certfile"] != "" {
+			cert, err := tls.LoadX509KeyPair(c.SSL["certfile"], c.SSL["keyfile"])
+			if err != nil {
+				return nil, fmt.Errorf("auth_ldap.ssl_options: %w", err)
+			}
+			tc.Certificates = []tls.Certificate{cert}
+		}
+		tc.InsecureSkipVerify = c.SSL["verify"] == "verify_none"
+		l.TLS = tc
+	}
+	return l, nil
 }
 
 // oauth2Backend builds the OAuth 2 backend from auth_oauth2.*.
@@ -266,7 +351,11 @@ func openBroker(cfg *config.Config) (*broker.Broker, error) {
 	if err != nil {
 		return nil, fmt.Errorf("cannot initialize users: %w", err)
 	}
-	au.SetChain(authChain(cfg, au))
+	chain, err := authChain(cfg, au)
+	if err != nil {
+		return nil, err
+	}
+	au.SetChain(chain)
 	st, err := store.New(cfg.DataDir)
 	if err != nil {
 		return nil, fmt.Errorf("cannot initialize store: %w", err)

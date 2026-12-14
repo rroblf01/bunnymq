@@ -38,6 +38,10 @@ type Identity struct {
 	State any
 }
 
+// ErrBackendCrash is a backend failure that crashes the check in RabbitMQ
+// (an AMQP connection is then closed with INTERNAL_ERROR).
+var ErrBackendCrash = errors.New("crash")
+
 // ErrRefused is returned by a backend that refuses a login.
 var ErrRefused = errors.New("refused")
 

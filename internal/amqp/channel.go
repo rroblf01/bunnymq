@@ -159,6 +159,10 @@ func (ch *channel) allowed(kind, name, action string) bool {
 }
 
 func (ch *channel) refuse(kind, name, action string, berr *auth.BackendError) {
+	if berr != nil && berr.Err == auth.ErrBackendCrash {
+		ch.fail(ReplyInternalError, "INTERNAL_ERROR")
+		return
+	}
 	c := ch.conn
 	msg := fmt.Sprintf("%s access to %s '%s' in vhost '%s' refused for user '%s'", action, kind, name, c.vhostName, c.user)
 	if berr != nil {
@@ -216,6 +220,10 @@ func (ch *channel) topicAllowed(exchange, key, action string) bool {
 	if ok {
 		ch.addCache(&ch.topicCache, ckey)
 		return true
+	}
+	if berr != nil && berr.Err == auth.ErrBackendCrash {
+		ch.fail(ReplyInternalError, "INTERNAL_ERROR")
+		return false
 	}
 	msg := fmt.Sprintf("%s access to topic '%s' in exchange '%s' in vhost '%s' refused for user '%s'", action, key, exchange, c.vhostName, c.user)
 	if berr != nil {

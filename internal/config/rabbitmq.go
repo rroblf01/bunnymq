@@ -47,7 +47,7 @@ var DefaultPlugins = []string{PluginManagement, PluginPrometheus, PluginMQTT, Pl
 var supportedPlugins = map[string]bool{
 	PluginManagement: true, PluginPrometheus: true, PluginMQTT: true, PluginSTOMP: true,
 	PluginWebMQTT: true, PluginWebSTOMP: true, PluginStream: true, PluginStreamManagement: true,
-	PluginConsistentHash: true, PluginEventExchange: true, PluginAuthHTTP: true, PluginAuthCache: true, PluginAuthOAuth2: true,
+	PluginConsistentHash: true, PluginEventExchange: true, PluginAuthHTTP: true, PluginAuthCache: true, PluginAuthOAuth2: true, PluginAuthLDAP: true,
 	"rabbitmq_management_agent": true, "rabbitmq_amqp1_0": true, "rabbitmq_web_dispatch": true,
 }
 

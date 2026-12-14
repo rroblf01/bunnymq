@@ -137,6 +137,8 @@ func applyAuthKey(cfg *Config, key, value string) (bool, error) {
 		default:
 			cfg.warn("unsupported setting %s ignored", key)
 		}
+	case strings.HasPrefix(key, "auth_ldap."):
+		return true, applyLDAPKey(cfg, key, value)
 	case strings.HasPrefix(key, "auth_oauth2."):
 		return true, applyOAuth2Key(cfg, key, value)
 	case strings.HasPrefix(key, "auth_cache."):
@@ -406,6 +408,142 @@ func applyOAuth2Key(cfg *Config, key, value string) error {
 			}
 			return err
 		}
+	}
+	return nil
+}
+
+// AuthLDAP is the auth_ldap section of the LDAP backend plugin; unset
+// values are empty and take RabbitMQ's defaults.
+type AuthLDAP struct {
+	Servers           []string          `json:"servers"`
+	Port              int               `json:"port"`
+	UseSSL            bool              `json:"use_ssl"`
+	UseStartTLS       bool              `json:"use_starttls"`
+	Timeout           int               `json:"timeout"`      // ms; 0: infinity
+	IdleTimeout       *int              `json:"idle_timeout"` // ms; -1: infinity
+	UserBindPattern   string            `json:"user_bind_pattern"`
+	UserDNPattern     string            `json:"user_dn_pattern"`
+	DNLookupAttribute string            `json:"dn_lookup_attribute"`
+	DNLookupBase      string            `json:"dn_lookup_base"`
+	GroupLookupBase   string            `json:"group_lookup_base"`
+	DNLookupBind      map[string]string `json:"dn_lookup_bind"` // "", user_dn, password
+	OtherBind         map[string]string `json:"other_bind"`
+	// Queries are Erlang terms: vhost_access, resource_access,
+	// topic_access and tags.
+	Queries map[string]string `json:"queries"`
+	// SSL options: cacertfile, certfile, keyfile, verify, sni,
+	// hostname_verification.
+	SSL       map[string]string `json:"ssl_options"`
+	serverIdx map[string]string
+}
+
+func applyLDAPKey(cfg *Config, key, value string) error {
+	l := &cfg.AuthLDAP
+	rest := strings.TrimPrefix(key, "auth_ldap.")
+	set := func(m *map[string]string, k string) {
+		if *m == nil {
+			*m = map[string]string{}
+		}
+		(*m)[k] = value
+	}
+	switch {
+	case rest == "servers":
+		if value == "none" {
+			l.Servers, l.serverIdx = []string{}, nil
+		}
+	case strings.HasPrefix(rest, "servers."):
+		if l.serverIdx == nil {
+			l.serverIdx = map[string]string{}
+		}
+		l.serverIdx[strings.TrimPrefix(rest, "servers.")] = value
+		keys := make([]string, 0, len(l.serverIdx))
+		for k := range l.serverIdx {
+			keys = append(keys, k)
+		}
+		sort.Slice(keys, func(i, j int) bool {
+			a, ea := strconv.Atoi(keys[i])
+			b, eb := strconv.Atoi(keys[j])
+			if ea == nil && eb == nil {
+				return a < b
+			}
+			return keys[i] < keys[j]
+		})
+		l.Servers = nil
+		for _, k := range keys {
+			l.Servers = append(l.Servers, l.serverIdx[k])
+		}
+	case rest == "port", rest == "timeout", rest == "idle_timeout":
+		n := -1
+		if value != "infinity" {
+			v, err := strconv.Atoi(value)
+			if err != nil || v < 0 {
+				return fmt.Errorf("invalid %s %q", rest, value)
+			}
+			n = v
+		}
+		switch rest {
+		case "port":
+			if n <= 0 {
+				return fmt.Errorf("invalid port %q", value)
+			}
+			l.Port = n
+		case "timeout":
+			l.Timeout = max(n, 0)
+		default:
+			l.IdleTimeout = &n
+		}
+	case rest == "use_ssl", rest == "use_starttls":
+		b, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("invalid boolean %q", value)
+		}
+		if rest == "use_ssl" {
+			l.UseSSL = b
+		} else {
+			l.UseStartTLS = b
+		}
+	case rest == "user_bind_pattern":
+		l.UserBindPattern = value
+	case rest == "user_dn_pattern":
+		l.UserDNPattern = value
+	case rest == "dn_lookup_attribute", rest == "dn_lookup_base", rest == "group_lookup_base":
+		if value == "none" {
+			value = ""
+		}
+		switch rest {
+		case "dn_lookup_attribute":
+			l.DNLookupAttribute = value
+		case "dn_lookup_base":
+			l.DNLookupBase = value
+		default:
+			l.GroupLookupBase = value
+		}
+	case rest == "dn_lookup_bind", rest == "other_bind":
+		if value != "as_user" && value != "anon" {
+			return fmt.Errorf("invalid %s %q", rest, value)
+		}
+		if rest == "dn_lookup_bind" {
+			set(&l.DNLookupBind, "")
+		} else {
+			set(&l.OtherBind, "")
+		}
+	case strings.HasPrefix(rest, "dn_lookup_bind."):
+		set(&l.DNLookupBind, strings.TrimPrefix(rest, "dn_lookup_bind."))
+	case strings.HasPrefix(rest, "other_bind."):
+		set(&l.OtherBind, strings.TrimPrefix(rest, "other_bind."))
+	case strings.HasPrefix(rest, "queries."):
+		q := strings.TrimPrefix(rest, "queries.")
+		if q != "vhost_access" && q != "resource_access" && q != "topic_access" && q != "tags" {
+			cfg.warn("unsupported setting %s ignored", key)
+			return nil
+		}
+		set(&l.Queries, q)
+	case strings.HasPrefix(rest, "ssl_options."):
+		set(&l.SSL, strings.TrimPrefix(rest, "ssl_options."))
+	case rest == "log", rest == "connection_pool_size":
+		// Logging goes through the broker's log; connections are pooled.
+	default:
+		cfg.warn("unsupported setting %s ignored", key)
 	}
 	return nil
 }
