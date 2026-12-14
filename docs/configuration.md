@@ -45,8 +45,10 @@ RabbitMQ's. Supported keys:
 | `consumer_timeout` (ms, default 1800000), `consumer_timeout_response` (`notify_consumer` or `close_channel`) | Quorum queue consumer timeouts |
 | `vm_memory_high_watermark.relative`/`.absolute`, `disk_free_limit.absolute`/`.relative` | Resource alarm thresholds (default 0.6 of the memory and 50 MB, as RabbitMQ; sizes accept `MB`, `GiB`, ... units) |
 
-Keys that only make sense for a RabbitMQ cluster or the Erlang VM
-(`cluster_formation.*`, `vm_memory_high_watermark_paging_ratio`,
+| `cluster_formation.peer_discovery_backend` (`classic_config` or `dns`), `cluster_formation.classic_config.nodes.N`, `cluster_formation.dns.hostname` | Cluster formation, see [Clustering](#clustering) |
+
+Keys that only make sense for the Erlang VM or for other peer discovery
+backends (other `cluster_formation.*` keys, `vm_memory_high_watermark_paging_ratio`,
 `vm_memory_calculation_strategy`, other `log.*`, ...) are accepted and logged as ignored, so an existing file never
 stops the broker from starting.
 
@@ -81,6 +83,8 @@ reported as unsupported and ignored.
 | `RABBITMQ_CONFIG_FILE`, `RABBITMQ_CONFIG_FILES` | Configuration files |
 | `RABBITMQ_ENABLED_PLUGINS_FILE`, `RABBITMQ_ENABLED_PLUGINS` | Plugins |
 | `RABBITMQ_DATA_DIR` | Parent of the data directory in the image |
+| `RABBITMQ_ERLANG_COOKIE` (or `_FILE`) | Shared secret of the cluster's nodes |
+| `RABBITMQ_DIST_PORT` | Port of the inter-node listener (default 25672) |
 
 ## Example
 
@@ -220,6 +224,43 @@ publisher confirm is sent. Fsyncs are batched across publishers and queues
 (group commit), so keeping it enabled costs little throughput; disable it only
 for disposable data. Streams are never fsynced before the confirm, as in RabbitMQ:
 their data is handed to the operating system, which writes it out.
+
+When the node is in a cluster, `raft/` holds the cluster's replicated log and
+snapshots, which then replace `meta.json` and `users.json`.
+
+## Clustering
+
+BunnyMQ nodes form a cluster with each other (not with RabbitMQ nodes), set
+up as a RabbitMQ cluster is:
+
+```ini
+cluster_formation.peer_discovery_backend = classic_config
+cluster_formation.classic_config.nodes.1 = rabbit@n1
+cluster_formation.classic_config.nodes.2 = rabbit@n2
+cluster_formation.classic_config.nodes.3 = rabbit@n3
+```
+
+or with `cluster_formation.peer_discovery_backend = dns` and
+`cluster_formation.dns.hostname`, whose addresses are resolved back to host
+names. Every node needs the same Erlang cookie (`RABBITMQ_ERLANG_COOKIE`,
+else `$HOME/.erlang.cookie`, generated when missing) and reaches the others
+on port 25672 (`RABBITMQ_DIST_PORT`) of their host name. A node without
+cluster state joins a cluster formed by any of the listed nodes; when none
+is formed, the first node of the sorted list forms it and the others join.
+A node that has been in a cluster rejoins it on restart, whatever the
+configuration says. `rabbitmqctl join_cluster rabbit@n1` makes a standalone
+node join a cluster and `forget_cluster_node` removes a node.
+
+Vhosts, exchanges, bindings, queue definitions, users, permissions, policies,
+parameters and limits are replicated with Raft: a change needs a majority of
+the nodes, and waits 30 seconds for one before failing as RabbitMQ does.
+Messages are not replicated: a classic queue lives on the node that declared
+it and the other nodes forward publishes, deliveries, acknowledgements and
+`basic.get` to it. When that node is down its queues are reported `down`,
+consuming from them fails with `404 NOT_FOUND`, publishes to them are nacked,
+and its exclusive queues are deleted (its transient queues when it
+restarts). Dynamic shovels and
+federation links run on one node, and move when it goes down.
 
 ## Docker
 

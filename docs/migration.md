@@ -9,9 +9,12 @@ moved. This guide covers both cases. Every step below is rehearsed by
 
 ## 1. Check that BunnyMQ covers what you use
 
-BunnyMQ is a single node. Look elsewhere if you need:
+BunnyMQ clusters replicate metadata, and classic queues are usable from
+every node, but messages are not replicated yet. Look elsewhere if you need:
 
-- a cluster: quorum queue replication, or surviving the loss of a node;
+- quorum queue or stream replication, so messages survive the loss of a node;
+- a cluster mixing RabbitMQ and BunnyMQ nodes (move a cluster by draining
+  it, as below);
 - static or AMQP 1.0 shovels running on the broker itself (dynamic AMQP
   0-9-1 shovels and federation are supported);
 - plugins other than the ones in [compatibility.md](compatibility.md):

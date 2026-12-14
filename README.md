@@ -22,9 +22,11 @@ Real-client checks have been run with `amqp091-go`, Python `pika`, Python
 `paho-mqtt`, Python `stomp.py`, Node `rhea` and WebSocket clients for STOMP and
 MQTT. See
 [`docs/compatibility.md`](docs/compatibility.md) for the supported feature
-matrix, address mappings and known limitations. Clustering, quorum replication
-and arbitrary RabbitMQ plugins are intentionally outside the single-node
-contract; dynamic shovels and federation are built in.
+matrix, address mappings and known limitations. Nodes form a cluster with
+replicated metadata and classic queues reachable from every node (see
+[Clustering](docs/configuration.md#clustering)); quorum queue and stream
+replication come in later releases. Arbitrary RabbitMQ plugins are outside
+the contract; dynamic shovels and federation are built in.
 
 Moving an existing RabbitMQ node, with its definitions and queued messages,
 is described in [`docs/migration.md`](docs/migration.md).

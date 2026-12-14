@@ -1,5 +1,45 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Clustering of BunnyMQ nodes, configured as a RabbitMQ cluster is:
+  `cluster_formation.peer_discovery_backend` (`classic_config` or `dns`),
+  the Erlang cookie (`RABBITMQ_ERLANG_COOKIE` or `.erlang.cookie`) and port
+  25672 (`RABBITMQ_DIST_PORT`). Nodes form or join the cluster at startup
+  and rejoin it on restart.
+- Vhosts, exchanges, queues, bindings, users, permissions, policies,
+  parameters and limits are replicated with Raft (an in-house
+  implementation, still without dependencies). Without a majority, changes
+  fail after 30 seconds with RabbitMQ's `541 INTERNAL_ERROR` texts, while
+  passive declares, redeclares and publishes to local queues keep working.
+- Classic queues live on the declaring node and are used from every node:
+  publishes with confirms, consumers with prefetch and flow control,
+  acknowledgements, `basic.get`, purge and exclusive queues. When a queue's
+  node is down it is reported `down`, consuming answers RabbitMQ's
+  `process is stopped by supervisor`, publishes are nacked, consumers on
+  other nodes are cancelled and the node's exclusive queues are deleted
+  (its transient queues when it restarts or is forgotten).
+- The management API and UI show the whole cluster: every node's
+  connections, channels and consumers, queue nodes and states, `/api/nodes`
+  with `cluster_links` and down nodes, overview totals and listeners
+  (`clustering` on 25672).
+- `rabbitmqctl cluster_status` in RabbitMQ's text and JSON formats,
+  `join_cluster`, `forget_cluster_node`, and `stop_app` and `start_app` so
+  RabbitMQ's join procedure works.
+- Dynamic shovels and federation links run on one node of the cluster and
+  move when it goes down.
+- `test/cluster`: a differential suite that plays the same scenario on a
+  3-node RabbitMQ 4.3.8 cluster and a 3-node BunnyMQ cluster, with stopped
+  nodes and a lost majority.
+
+### Not yet supported in a cluster
+
+- Quorum queue replication (v2.1) and stream replication (v2.2); consuming a
+  stream held by another node answers `540 NOT_IMPLEMENTED`.
+- `reset`, `force_reset`, queue leader locators and `rebalance`.
+
 ## v1.7.0
 
 ### Added

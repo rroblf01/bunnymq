@@ -24,6 +24,7 @@ snapshot is written.
 | 15692 | Prometheus metrics |
 | 15674 | STOMP over WebSocket |
 | 15675 | MQTT over WebSocket |
+| 25672 | Inter-node traffic, when clustered |
 
 ## RabbitMQ command line tools
 
@@ -46,8 +47,12 @@ They talk to the running broker through a unix socket,
 which serves the management API as a trusted local administrator; no Erlang
 cookie or network port is involved. Output, `--formatter json`, `-q`, `-s` and
 exit codes follow RabbitMQ (64 usage, 65 data error, 69 node unavailable, 70
-internal error, 75 temporary failure). Cluster commands answer that the node is
-standalone.
+internal error, 75 temporary failure). `cluster_status`, `join_cluster` and
+`forget_cluster_node` manage a cluster (see
+[Clustering](configuration.md#clustering)); `stop_app` and `start_app` are
+accepted so RabbitMQ's join procedure works unchanged; `reset`,
+`force_reset`, `update_cluster_nodes`, `change_cluster_node_type` and
+`rename_cluster_node` are not supported.
 
 `rabbitmq-plugins` edits `enabled_plugins`; changes apply on restart.
 

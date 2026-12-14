@@ -1,8 +1,9 @@
 # Compatibility
 
 BunnyMQ speaks five protocols over one shared exchange/queue model. The goal is
-drop-in compatibility with a single RabbitMQ node for applications using these
-protocols, not compatibility with RabbitMQ's clustering or plugin ecosystem.
+drop-in compatibility with RabbitMQ for applications using these protocols,
+on one node or a cluster of BunnyMQ nodes, not with RabbitMQ's plugin
+ecosystem.
 Dynamic shovels and federation are built in.
 
 ## Protocol matrix
@@ -22,7 +23,8 @@ Dynamic shovels and federation are built in.
 | Definitions export/import | Implemented |
 | Prometheus `rabbitmq_*` metrics on port 15692 | Implemented |
 | `rabbitmq.conf`, `conf.d`, `enabled_plugins`, `RABBITMQ_*` | Implemented |
-| `rabbitmqctl`, `rabbitmq-diagnostics`, `rabbitmq-plugins`, `rabbitmq-queues`, `rabbitmq-upgrade` | Implemented (single-node commands) |
+| `rabbitmqctl`, `rabbitmq-diagnostics`, `rabbitmq-plugins`, `rabbitmq-queues`, `rabbitmq-upgrade` | Implemented |
+| Clustering (BunnyMQ nodes, replicated metadata, classic queues on every node) | Implemented; quorum queue and stream replication not yet |
 | Official image layout (`/etc/rabbitmq`, `/var/lib/rabbitmq`, uid 999) | Implemented |
 
 ## AMQP 0-9-1
@@ -399,7 +401,8 @@ Known limitations:
   are answered after RabbitMQ's 3 second delay, with the same return codes.
 - All standard MQTT 5 property identifiers are parsed and user properties are
   preserved.
-- Retained messages are not replicated (there is no clustering).
+- Retained messages are kept on the node that received them; they are not
+  shared across a cluster.
 - The QoS 0 session queue reports RabbitMQ's type and, like RabbitMQ, drops
   its oldest messages while more than `mqtt.mailbox_soft_limit` (200; 0
   never drops) wait for a client that does not keep up. RabbitMQ counts the
@@ -682,18 +685,56 @@ cache modules. LDAP referrals are not followed (as with RabbitMQ's default)
 and only presence and equality filters are sent, which is all the query
 language uses.
 
+## Clustering
+
+Nodes form a cluster as described in
+[configuration.md](configuration.md#clustering). What a client and an
+operator observe follows RabbitMQ 4.3.8:
+
+- Metadata (vhosts, exchanges, queues, bindings, users, permissions,
+  policies, parameters, limits) is the same on every node. Changes need a
+  majority; without one they fail after 30 seconds with RabbitMQ's
+  `541 INTERNAL_ERROR` texts, while passive declares, redeclaring an
+  existing queue and publishing to local queues keep working.
+- A classic queue lives on the node whose connection declared it and is
+  used from any node: publishes, confirms, consumers with prefetch,
+  acknowledgements, rejects, `basic.get`, purge, exclusive ownership and
+  statistics.
+- With the queue's node down the queue is listed with `state: down`,
+  declares, consumes and gets answer `404 NOT_FOUND - queue 'q' in vhost '/'
+  process is stopped by supervisor`, publishes with confirms are nacked,
+  deleting it closes the connection with `541`, and binding to it works.
+  Its consumers on other nodes are cancelled (`basic.cancel`), messages
+  they had not acknowledged are requeued, and the lost node's exclusive
+  queues are deleted. Its transient queues stay `down` until it restarts
+  (or is forgotten), which deletes them; durable queues and their messages
+  are back with the node.
+- The management API lists every node's connections, channels and consumers
+  (each with its `node`), queue `node` and `state`, `/api/nodes` with
+  `cluster_links` and down nodes, and the overview totals and listeners of
+  the whole cluster; requests for another node's connection or channel are
+  forwarded to it. `rabbitmqctl cluster_status` prints RabbitMQ's text and
+  JSON formats.
+- Dynamic shovels and federation links run on one node and move to another
+  when it goes down.
+
+Not supported yet in a cluster: consuming a stream that lives on another
+node (`540 NOT_IMPLEMENTED`), quorum queue and stream replication,
+`x-queue-leader-locator` (queues are always local to the declaring node),
+`rabbitmq-queues rebalance`, `reset` and `force_reset`, and aggregated
+shovel and federation status (each node reports the links it runs).
+
 ## Not implemented
 
-- Clustering, mirrors and quorum queues with Raft.
+- Quorum queue and stream replication (planned for v2.1 and v2.2), classic
+  queue mirroring, and clusters with RabbitMQ nodes.
 - Static shovels and AMQP 1.0 shovels.
 - Arbitrary RabbitMQ plugins (the delayed message, consistent hash and event
   exchanges, the tracing plugin, dynamic shovels and federation are built
   in).
 - AMQP 0-10.
 - Erlang distribution: `rabbitmqctl` reaches only the local node, through a
-  unix socket, and cluster commands report a standalone node.
-
-These are intentionally outside the single-node compatibility contract.
+  unix socket, and BunnyMQ nodes talk their own protocol on port 25672.
 
 ## Differential testing
 
@@ -713,6 +754,11 @@ checks against both brokers configured with the HTTP and cache backends,
 OAuth 2 tokens and an OpenLDAP server. `delayed-diff` compares the delayed message
 exchange with RabbitMQ 4.2 running the plugin's 4.2.0 release, which does not
 load on 4.3.
+
+`test/cluster/run.sh` starts a 3-node RabbitMQ 4.3.8 cluster and a 3-node
+BunnyMQ cluster in turn, plays the same scenario against each (queues used
+across nodes, a stopped node, its return, and a lost majority) and compares
+what clients and the management API observed.
 
 `test/compat/dropin/` starts one unmodified compose file twice, once with the
 `rabbitmq:4.3.8-management` image and once with BunnyMQ's, with the same

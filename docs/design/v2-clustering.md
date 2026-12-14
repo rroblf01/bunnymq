@@ -1,7 +1,7 @@
 # Design: clustering (BunnyMQ v2.0)
 
 Status: **approved** (2026-12-14), with the four decisions of section 7 as
-written.
+written. v2.0 (metadata and classic queues) is implemented; see section 8.
 
 ## 1. Goal
 
@@ -263,48 +263,37 @@ Each step is a release, with its own differential tests against a RabbitMQ
 
 ## 8. Implementation notes (v2.0)
 
-Done so far, each with its tests:
+v2.0 implements sections 3 to 6 for metadata and classic queues:
 
 - `internal/raft`: the deterministic core (`Tick`/`Step`/`Ready`/`Advance`),
   simulation tests (election and state machine safety under faults,
   figure 8), the shared WAL `Storage` and the `Group` driver.
 - `internal/cluster`: the cookie-authenticated `Transport` (Raft messages,
-  calls, ordered casts, peer up/down events).
+  calls, ordered casts, peer up/down events) and `Node`, which forms or
+  joins the cluster, promotes learners and removes forgotten nodes. A
+  bootstrapping node snapshots at once, so joiners start from a snapshot.
+- `internal/broker`: every metadata mutation is split into a front
+  (validation, passive declares, equivalent redeclares, generated names,
+  the queue's home) and a JSON command, applied directly on a single node
+  or proposed through Raft. Events and statistics are counted on the
+  command's origin node only. The snapshot holds every vhost, exchange,
+  queue (with its home and incarnation), binding and user; restoring it
+  diffs against the current state. Users and permissions are `auth`
+  mutations in the same log.
+- Remote queues: a queue held by another node is a stand-in that forwards
+  publishes (ordered casts confirmed by casts), consumers (proxies with a
+  credit window of 256 or the prefetch), settlements, `basic.get`, purge
+  and statistics (one bulk call per node, cached for 500 ms). A queue's
+  incarnation tells a redeclared queue's messages from the old one's.
+- Management and CLI: listings merged across nodes, forwarding to the
+  owning node, `/api/nodes` with down nodes, `cluster_status`,
+  `join_cluster`, `forget_cluster_node`.
+- Shovels and federation links run on the first running member.
+- `test/cluster`: the differential suite against RabbitMQ 4.3.8.
 
-Plan for the rest:
-
-1. **Node formation** (`internal/cluster`): `Node` owns the transport and
-   the metadata group (`meta`). With no Raft state, it asks the configured
-   nodes for a formed cluster and joins it (the leader adds it as a learner,
-   then promotes it); if none is formed, the first node of the sorted list
-   bootstraps it, the others wait. `forget_cluster_node` removes a voter.
-   Cookie from `RABBITMQ_ERLANG_COOKIE` or `<home>/.erlang.cookie`
-   (generated when missing), port from `RABBITMQ_DIST_PORT`, nodes from
-   `cluster_formation.classic_config.nodes.N` or `cluster_formation.dns.hostname`.
-2. **Metadata commands** (`internal/broker`): each mutation splits into a
-   front (read-only paths that need no majority, like passive declares and
-   redeclaring an equivalent queue, and choices like generated names and the
-   queue's home node) and an apply (today's body: validation, mutation,
-   events). `Broker.mutate(cmd)` applies directly on a single node (the
-   v1.x path, unchanged) or proposes the command and waits for its result.
-   Events are emitted only on the command's origin node; `save()` is a
-   no-op when clustered (Raft persists). Argument tables travel in the
-   store's typed binary encoding, in commands and in the metadata snapshot,
-   so equivalence checks give the same answer on every node. Users,
-   permissions, limits and parameters go through the same log.
-3. **Remote queues**: a `Queue` whose home is another node is a stub whose
-   methods forward: publishes as ordered casts with a confirm cast back,
-   consumers as proxy consumers on the home node with credit-based flow
-   control (deliveries cast back, acks/rejects cast forward), `basic.get`,
-   purge, depth and info as calls. A node going down cancels the proxy
-   consumers of its queues (RabbitMQ sends `basic.cancel`) and requeues the
-   unacknowledged messages of its consumers on the queues' homes.
-4. **Management and CLI**: list endpoints merge every running node's
-   connections, channels, consumers and queue statistics; `/api/nodes`,
-   `cluster_status`, `join_cluster`, `forget_cluster_node` and `reset`.
-5. **Tests**: a 3-node compose file for BunnyMQ next to the RabbitMQ one,
-   and a differential suite run against both, including stopped nodes and a
-   lost majority.
+Left for later: `reset`/`force_reset`, remote stream consumers, queue
+leader locators and rebalancing, then quorum queues (v2.1) and streams
+(v2.2).
 
 ## Appendix: RabbitMQ 4.3.8 cluster behaviour observed
 
