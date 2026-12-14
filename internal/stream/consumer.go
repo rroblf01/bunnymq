@@ -177,21 +177,60 @@ func (c *conn) credit(r *reader) {
 }
 
 // start begins reading from an offset specification.
-func (s *subscription) start(spec offsetSpec) {
-	var offset uint64
+// startOffset is the offset a reader of spec starts at.
+func startOffset(log *store.StreamLog, spec offsetSpec) uint64 {
 	switch spec.kind {
 	case offsetFirst:
-		offset, _, _ = s.log.Bounds()
+		first, _, _ := log.Bounds()
+		return first
 	case offsetLast:
-		offset = s.log.LastChunk()
+		return log.LastChunk()
 	case offsetAbsolute:
-		first, next, _ := s.log.Bounds()
-		offset = min(max(spec.value, first), next)
+		first, next, _ := log.Bounds()
+		return min(max(spec.value, first), next)
 	case offsetTimestamp:
-		offset = s.log.OffsetAt(time.UnixMilli(int64(spec.value)))
-	default:
-		_, offset, _ = s.log.Bounds()
+		return log.OffsetAt(time.UnixMilli(int64(spec.value)))
 	}
+	_, next, _ := log.Bounds()
+	return next
+}
+
+// resolveOffsetSpec answers ResolveOffsetSpec: the offset a reader of the
+// spec starts at, as an absolute offset; an offset inside a chunk resolves
+// to the chunk's first offset, as osiris does.
+func (c *conn) resolveOffsetSpec(corr uint32, r *reader) bool {
+	name := r.str()
+	spec, ok := readOffsetSpec(r)
+	if !ok {
+		c.close() // RabbitMQ fails to parse the frame and drops the connection
+		return false
+	}
+	_ = r.optStrMap() // reader options (chunk_selector, filters)
+	if r.bad {
+		return true
+	}
+	code, offset := uint16(codeOK), uint64(0)
+	if !c.allowed("queue", name, "read") {
+		code = codeAccessRefused
+	} else if q, exists := c.stream(name); !exists {
+		code = codeStreamDoesNotExist
+	} else {
+		log := q.StreamLog()
+		offset = startOffset(log, spec)
+		if spec.kind == offsetAbsolute {
+			offset = log.ChunkOf(offset)
+		}
+	}
+	w := reply(cmdResolveOffsetSpec, corr)
+	w.u16(code)
+	w.u16(offsetAbsolute)
+	w.u64(offset)
+	c.send(w.bytesOut())
+	return true
+}
+
+func (s *subscription) start(spec offsetSpec) {
+	offset := startOffset(s.log, spec)
 	s.mu.Lock()
 	if s.removed || s.stop != nil {
 		s.mu.Unlock()

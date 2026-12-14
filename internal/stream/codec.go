@@ -41,6 +41,7 @@ const (
 	cmdStreamStats             = 0x1c
 	cmdCreateSuperStream       = 0x1d
 	cmdDeleteSuperStream       = 0x1e
+	cmdResolveOffsetSpec       = 0x1f
 
 	response = 0x8000
 )
@@ -84,6 +85,7 @@ var commandVersions = [][3]uint16{
 	{cmdMetadata, 1, 1}, {cmdClose, 1, 1}, {cmdHeartbeat, 1, 1}, {cmdRoute, 1, 1},
 	{cmdPartitions, 1, 1}, {cmdStreamStats, 1, 1}, {cmdCreateSuperStream, 1, 1},
 	{cmdDeleteSuperStream, 1, 1},
+	{cmdResolveOffsetSpec, 1, 1},
 }
 
 // reader decodes the fields of a frame. A short frame sets bad.

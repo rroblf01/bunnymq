@@ -517,6 +517,10 @@ func (c *conn) dispatch(key, version uint16, r *reader) bool {
 		}
 	case cmdDeleteSuperStream:
 		c.deleteSuperStream(corr, r)
+	case cmdResolveOffsetSpec:
+		if !c.resolveOffsetSpec(corr, r) {
+			return false
+		}
 	case cmdClose:
 		w := reply(cmdClose, corr)
 		w.u16(codeOK)

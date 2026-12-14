@@ -560,12 +560,14 @@ frame against RabbitMQ 4.3:
   `x-queue-leader-locator: balanced`), a direct exchange with
   `x-super-stream: true` and bindings with `x-stream-partition-order`;
   `Route`, `Partitions` and `DeleteSuperStream` as RabbitMQ.
+- `ResolveOffsetSpec` (command 31): the offset a subscription with the given
+  offset specification would start at, an offset inside a chunk resolving to
+  the chunk's first offset, as osiris resolves it.
 
 Differences: there is a single node, so `Metadata` lists no replicas.
 RabbitMQ sometimes holds back new chunks from a subscription that has used much
 of its credit; BunnyMQ delivers while credit remains (clients top up credit
-after each chunk). Command 31, which RabbitMQ 4.3 announces, is not implemented
-or announced. `Create` refuses an `x-max-age` that does not parse, which
+after each chunk). `Create` refuses an `x-max-age` that does not parse, which
 RabbitMQ's stream manager accepts. Annotations from AMQP 0-9-1 `x-` headers are
 written in key order, not in header order. Stream protocol connections are
 listed with the other connections in the management API.

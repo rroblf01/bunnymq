@@ -1006,6 +1006,18 @@ func (l *StreamLog) OffsetAt(t time.Time) uint64 {
 	return l.next
 }
 
+// ChunkOf returns the first offset of the chunk holding offset: the first
+// chunk for an offset before the stream's start, and the next offset for one
+// at or beyond its end.
+func (l *StreamLog) ChunkOf(offset uint64) uint64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if s, ci, ok := l.locateLocked(offset); ok {
+		return s.chunks[ci].first
+	}
+	return l.next
+}
+
 // locate returns the segment and chunk holding offset, or the first chunk
 // after it. ok is false when the offset is at or beyond the end.
 func (l *StreamLog) locateLocked(offset uint64) (seg *streamSegment, ci int, ok bool) {

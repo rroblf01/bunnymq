@@ -416,8 +416,7 @@ def scenario_handshake(host):
     f[2].u32()
     code = f[2].u16()
     versions = [(f[2].u16(), f[2].u16(), f[2].u16()) for _ in range(f[2].i32())]
-    # RabbitMQ 4.3 also announces command 31, which BunnyMQ does not implement.
-    out["command_versions"] = [code, [v for v in versions if v[0] != 31]]
+    out["command_versions"] = [code, versions]
     c.close()
     return out
 
@@ -579,6 +578,49 @@ def scenario_offsets(host):
     r = c.req(0x1c, s16("nope"))[2]
     out["stats_missing"] = [r.u16(), r.i32()]
     c.code(0x0e, s16(s))
+    c.close()
+    return out
+
+
+def resolve(c, stream, spec, props=None):
+    kind = spec[0]
+    off = struct.pack(">H", kind)
+    if kind == 4:
+        off += struct.pack(">Q", spec[1])
+    elif kind == 5:
+        off += struct.pack(">q", spec[1])
+    f = c.req(0x1f, s16(stream) + off + smap(props or {}))
+    if not isinstance(f, tuple):
+        return f
+    r = f[2]
+    return [r.u16(), r.u16(), r.u64()]
+
+
+def scenario_resolve_offset_spec(host):
+    """ResolveOffsetSpec (command 31) on an empty stream, on a stream of three
+    chunks (three messages, then one, then one), and on a missing one."""
+    c = connect(host)
+    s = name("resolve")
+    create(c, s)
+    now = int(time.time() * 1000)
+    specs = {"first": (1,), "last": (2,), "next": (3,), "offset_0": (4, 0), "offset_1": (4, 1),
+             "offset_3": (4, 3), "offset_4": (4, 4), "offset_beyond": (4, 50),
+             "timestamp_past": (5, now - 3600000), "timestamp_future": (5, now + 3600000)}
+    out = {"empty": {k: resolve(c, s, v) for k, v in specs.items()}}
+    declare_publisher(c, 1, "", s)
+    publish(c, 1, [(i, data(f"m{i}")) for i in range(3)])
+    confirms(c, 3)
+    publish_each(c, 1, [(3, data("m3")), (4, data("m4"))])
+    time.sleep(0.5)
+    out["chunks"] = {k: resolve(c, s, v) for k, v in specs.items()}
+    out["chunk_selector_all"] = resolve(c, s, (2,), {"chunk_selector": "all"})
+    out["missing"] = resolve(c, "nope-" + s, (1,))
+    c.code(0x0e, s16(s))
+    c.close()
+    c = connect(host)
+    c.send(0x1f, 1, struct.pack(">I", 1) + s16(s) + struct.pack(">H", 9))
+    out["bad_type"] = [[hex(f[0]), f[2].b.hex()] if isinstance(f, tuple) else f
+                       for f in c.others(1.0)]
     c.close()
     return out
 
