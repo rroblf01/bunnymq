@@ -109,3 +109,15 @@ broker state; both outputs must be identical.
 test/compat/dropin/run.sh                # builds bunnymq:compat
 SHOW=1 test/compat/dropin/run.sh my:tag  # an existing image, printing results
 ```
+
+## Cluster test
+
+`../cluster/run.sh` starts a 3-node RabbitMQ 4.3.8 cluster, then a 3-node
+BunnyMQ cluster, and plays the same scenario on each: queues declared on one
+node and used from the others, a stopped node and its return, and a lost
+majority. It compares what the clients and the management API observed.
+
+```sh
+test/cluster/run.sh                               # builds bunnymq:cluster-test
+BUNNYMQ_IMAGE=my:tag test/cluster/run.sh          # an existing image
+```
