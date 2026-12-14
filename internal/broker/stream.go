@@ -36,6 +36,9 @@ type StreamSpec struct {
 	Offset    uint64
 	Timestamp time.Time
 	Filter    *store.StreamFilter
+	// Match, when set, skips the messages it rejects without using credit
+	// (AMQP 1.0 property filter expressions).
+	Match func(*model.Message) bool
 }
 
 var intervalRE = regexp.MustCompile(`^([0-9]+)([YMDhms])$`)
@@ -333,6 +336,9 @@ func (s *streamQueue) read(sc *streamConsumer, r *store.StreamReader) {
 			msg.Properties.Headers = model.Table{}
 		}
 		msg.Properties.Headers["x-stream-offset"] = int64(m.Offset)
+		if spec := c.Stream; spec != nil && spec.Match != nil && !spec.Match(msg) {
+			continue
+		}
 		q.mu.Lock()
 		if !c.NoAck {
 			c.InFlight++ // pre-settled deliveries (AMQP 1.0, STOMP auto) hold no credit

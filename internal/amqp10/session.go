@@ -358,8 +358,9 @@ func (s *session) attachConsumer(f *frame, l *link) *amqpError {
 	addr, isStr := addrVal.(string)
 	var queueName string
 	replySource := source
+	dynamic := asBool(describedField(source, 4))
 	switch {
-	case asBool(describedField(source, 4)):
+	case dynamic:
 		name, reply, volatile, err := s.dynamicSource(f, l, source)
 		if err != nil {
 			s.refuseAttach(f, err)
@@ -421,6 +422,10 @@ func (s *session) attachConsumer(f *frame, l *link) *amqpError {
 		Tag: fmt.Sprintf("ctag-%d-%d-%d", c.connID, s.channel, l.handle), Queue: q,
 		NoAck: l.settled, Priority: priority, Sink: l,
 	}
+	fs, hasFilter := orderedFilterSet(f)
+	if !dynamic {
+		replySource = replyTerminus(source, q.IsStream(), fs.effective, hasFilter)
+	}
 	if q.IsStream() {
 		args := streamFilterArgs(describedField(source, 7))
 		spec, err := q.ParseStreamConsumerArgs(args)
@@ -432,6 +437,10 @@ func (s *session) attachConsumer(f *frame, l *link) *amqpError {
 			}
 			s.refuseAttach(f, brokerError(err))
 			return nil
+		}
+		if len(fs.props) > 0 {
+			props := fs.props
+			spec.Match = func(m *model.Message) bool { return matchesPropFilters(props, m) }
 		}
 		l.consumer.Stream = spec
 	}

@@ -588,6 +588,114 @@ def scenario_dynamic(host):
     return out
 
 
+def unview(v):
+    """Replaces memoryviews by bytes, keeping the types of keys and values
+    (symbols stay symbols) for a repr."""
+    from rabbitmq_amqp_python_client.qpid.proton import Described
+    if isinstance(v, memoryview):
+        return bytes(v)
+    if isinstance(v, dict):
+        return {k: unview(x) for k, x in v.items()}
+    if isinstance(v, Described):
+        return Described(v.descriptor, unview(v.value))
+    return v
+
+
+def scenario_property_filters(host):
+    """AMQP property filter expressions: properties and application
+    properties of stream messages, string prefixes and suffixes, numbers of
+    other types, invalid expressions, the filter set echoed at attach and a
+    classic queue, which does not filter."""
+    from rabbitmq_amqp_python_client.qpid.proton import Described
+    from rabbitmq_amqp_python_client.qpid.proton._data import ulong, uint, timestamp
+    from rabbitmq_amqp_python_client.qpid.proton.reactor import Filter
+    import pika
+
+    def prop(**kv):
+        return Described(symbol("amqp:properties-filter"), {symbol(k.replace("_", "-")): v for k, v in kv.items()})
+
+    def app(d):
+        return Described(symbol("amqp:application-properties-filter"), d)
+
+    def first():
+        return Described(symbol("rabbitmq:stream-offset-spec"), "first")
+
+    def take(q, filters, n=8):
+        c = blocking(host)
+        try:
+            r = c.create_receiver("/queues/" + q, credit=20, options=Filter(filters))
+        except Exception as e:
+            c.close()
+            return ["refused", norm(str(e.args[0]).split("closed due to: ")[-1])]
+        src = r.link.remote_source
+        src.filter.rewind()
+        echo = repr(unview(src.filter.get_object())) if src.filter.next() else None
+        got = []
+        try:
+            for _ in range(n):
+                msg = r.receive(timeout=1.5)
+                got.append(norm(msg.body))
+                r.accept()
+        except Exception as e:
+            got.append(type(e).__name__)
+        r.close()
+        c.close()
+        return {"echo": echo, "dist": str(src.distribution_mode), "got": got}
+
+    m = Mgmt(host)
+    q, cq = name("pf"), name("pfc")
+    m.req("PUT", "/queues/" + q, {"arguments": {"x-queue-type": "stream"}})
+    m.req("PUT", "/queues/" + cq, {"durable": True})
+    m.close()
+    c = blocking(host)
+    for dest in (q, cq):
+        s = c.create_sender("/queues/" + dest)
+        send(s, Message(body="a", subject="order.created", id=ulong(7), correlation_id="c-1", content_type="text/plain",
+                        group_id="g1", group_sequence=3, application_properties={"k": 1, "s": "red-apple", "b": True}))
+        send(s, Message(body="b", subject="order.deleted", id="m-2", reply_to="/queues/x", user_id=b"guest",
+                        creation_time=1700000000.0, application_properties={"k": 2.0, "s": "green-apple"}))
+        send(s, Message(body="c", subject="invoice.created", application_properties={"k": 1, "s": "&weird"}))
+        s.close()
+    c.close()
+    pc = pika.BlockingConnection(pika.ConnectionParameters(host))
+    ch = pc.channel()
+    ch.basic_publish("", q, b"d", pika.BasicProperties(message_id="m-4", correlation_id="c-1", type="t",
+                                                       headers={"k": 1, "s": "red-cherry"}))
+    pc.close()
+    time.sleep(0.5)
+    out = {
+        "subject": take(q, {symbol("o"): first(), symbol("p"): prop(subject="order.created")}),
+        "subject_prefix": take(q, {symbol("o"): first(), symbol("p"): prop(subject="&p:order.")}),
+        "subject_suffix": take(q, {symbol("o"): first(), symbol("p"): prop(subject="&s:.created")}),
+        "message_id_ulong": take(q, {symbol("o"): first(), symbol("p"): prop(message_id=ulong(7))}),
+        "message_id_string": take(q, {symbol("o"): first(), symbol("p"): prop(message_id="m-4")}),
+        "correlation_id": take(q, {symbol("o"): first(), symbol("p"): prop(correlation_id="c-1")}),
+        "content_type": take(q, {symbol("o"): first(), symbol("p"): prop(content_type=symbol("text/plain"))}),
+        "group": take(q, {symbol("o"): first(), symbol("p"): prop(group_id="g1", group_sequence=uint(3))}),
+        "user_id": take(q, {symbol("o"): first(), symbol("p"): prop(user_id=b"guest")}),
+        "creation_time": take(q, {symbol("o"): first(), symbol("p"): prop(creation_time=timestamp(1700000000000))}),
+        "app_number": take(q, {symbol("o"): first(), symbol("a"): app({"k": 1})}),
+        "app_float": take(q, {symbol("o"): first(), symbol("a"): app({"k": 2})}),
+        "app_suffix": take(q, {symbol("o"): first(), symbol("a"): app({"s": "&s:apple"})}),
+        "app_escape": take(q, {symbol("o"): first(), symbol("a"): app({"s": "&&weird"})}),
+        "app_bool": take(q, {symbol("o"): first(), symbol("a"): app({"b": True})}),
+        "app_null": take(q, {symbol("o"): first(), symbol("a"): app({"k": None})}),
+        "both": take(q, {symbol("o"): first(), symbol("p"): prop(subject="&p:order."), symbol("a"): app({"k": 1})}),
+        "invalid_modifier": take(q, {symbol("o"): first(), symbol("p"): prop(subject="&x:order")}),
+        "unknown_property": take(q, {symbol("o"): first(), symbol("p"): prop(nope="x")}),
+        "wrong_type": take(q, {symbol("o"): first(), symbol("p"): prop(subject=symbol("order.created"))}),
+        "two_property_filters": take(q, {symbol("o"): first(), symbol("p"): prop(subject="&p:order."),
+                                         symbol("p2"): prop(subject="invoice.created")}),
+        "code_descriptor": take(q, {symbol("o"): first(), symbol("p"): Described(ulong(0x173), {symbol("subject"): "invoice.created"})}),
+        "classic": take(cq, {symbol("p"): prop(subject="order.created")}),
+    }
+    m = Mgmt(host)
+    m.req("DELETE", "/queues/" + q)
+    m.req("DELETE", "/queues/" + cq)
+    m.close()
+    return out
+
+
 def scenario_stream(host):
     """Consuming a stream: rabbitmq:stream-* filters, settlement and the
     x-stream-offset annotation."""

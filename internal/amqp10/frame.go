@@ -23,6 +23,9 @@ type frame struct {
 	Desc    uint64
 	Fields  []any
 	Payload []byte
+	// Perf is the encoded performative, to decode again where the order and
+	// types of map keys matter (an attach's filter set).
+	Perf []byte
 	// Empty marks a frame without a performative (a heartbeat).
 	Empty bool
 }
@@ -63,7 +66,8 @@ func readFrame(br *bufio.Reader, max uint32) (*frame, error) {
 	if !ok {
 		return nil, errors.New("amqp10: frame does not contain a performative")
 	}
-	f := &frame{Type: hdr[5], Channel: binary.BigEndian.Uint16(hdr[6:8]), Payload: body[perfStart+d.pos:]}
+	f := &frame{Type: hdr[5], Channel: binary.BigEndian.Uint16(hdr[6:8]), Payload: body[perfStart+d.pos:],
+		Perf: body[perfStart : perfStart+d.pos]}
 	switch x := desc.Desc.(type) {
 	case uint64:
 		f.Desc = x

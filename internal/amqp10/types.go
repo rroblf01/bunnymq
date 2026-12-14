@@ -60,6 +60,9 @@ type decoder struct {
 	b   []byte
 	pos int
 	err error
+	// ordered decodes maps as orderedMap, keeping their keys' types and
+	// order.
+	ordered bool
 }
 
 func newDecoder(b []byte) *decoder { return &decoder{b: b} }
@@ -226,6 +229,14 @@ func (d *decoder) typed(code byte) any {
 			return nil
 		}
 		// count is the number of keys and values.
+		if d.ordered {
+			om := make(orderedMap, 0, count/2)
+			for i := 0; i+1 < count && d.err == nil; i += 2 {
+				k := d.value()
+				om = append(om, entry{Key: k, Value: d.value()})
+			}
+			return om
+		}
 		out := make(map[string]any, count/2)
 		for i := 0; i+1 < count && d.err == nil; i += 2 {
 			k := d.value()

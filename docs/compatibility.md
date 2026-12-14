@@ -257,7 +257,7 @@ Implemented:
 
 Known limitations:
 
-- No link resumption, no AMQP 1.0 transactions and no SQL or property filter
+- No link resumption, no AMQP 1.0 transactions and no SQL filter
   expressions. AMQP 1.0 transactions are an explicit
   non-goal; see [`v1-scope.md`](v1-scope.md).
 - Binding locations returned by `GET /bindings` identify arguments with a
@@ -516,6 +516,15 @@ segment files (`streams/` in the data directory). As in RabbitMQ 4.3:
   publishers) feeds a per-chunk Bloom filter; `x-stream-filter` and
   `x-stream-match-unfiltered` skip chunks without a matching value, so a chunk
   shared with matching messages is delivered whole, as in RabbitMQ.
+- AMQP 1.0 property filter expressions (`amqp:properties-filter` and
+  `amqp:application-properties-filter`, by name or code), as RabbitMQ 4.3
+  implements them: exact values, `&p:` prefixes, `&s:` suffixes, `&&`
+  escapes and null, numbers equal across types, up to 16 fields, one filter
+  per section (the last one in the filter set). Messages that do not match
+  are skipped without using credit, whatever protocol published them. The
+  attach is answered with the filters in place: filters that do not parse
+  are left out, and other queue types echo property filters without
+  applying them, like RabbitMQ.
 - `basic.get`, `queue.purge` and automatic acknowledgement close the
   connection with `NOT_IMPLEMENTED`; `x-priority` is refused.
 - AMQP 1.0 receivers use the `rabbitmq:stream-offset-spec`,

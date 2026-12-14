@@ -16,6 +16,7 @@
 - AMQP 1.0 dynamic sources and targets: `temporary-queue` termini get an
   exclusive queue deleted with the link, and `rabbitmq:volatile-queue`
   sources a direct reply-to address, as in RabbitMQ 4.3.
+- AMQP 1.0 property filter expressions on streams, as in RabbitMQ 4.3.
 - `mqtt.mailbox_soft_limit`: the QoS 0 session queue drops its oldest
   messages while more than the limit (200) wait for a slow client, as in
   RabbitMQ.
@@ -45,6 +46,9 @@
 - An unknown MQTT protocol name or level closes the connection without a
   CONNACK, and an empty client identifier without a clean session is
   refused before MQTT 5, as in RabbitMQ.
+- AMQP 1.0 attaches are answered with RabbitMQ's source: the filters in
+  place, the distribution mode (`copy` for streams, `move` otherwise), the
+  supported outcomes and the default outcome.
 - Queues, exchanges and bindings declared by MQTT, STOMP and stream protocol
   clients name the client's user in their events, not `rmq-internal`.
 
