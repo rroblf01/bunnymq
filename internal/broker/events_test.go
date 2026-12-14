@@ -53,9 +53,11 @@ func TestEventExchange(t *testing.T) {
 	if err := v.BindQueue("events", EventExchange, "#", nil); err != nil {
 		t.Fatal(err)
 	}
-	// The queue.created and binding.created events of the setup itself.
-	nextEvent(t, q)
-	nextEvent(t, q)
+	// The binding.created event of the setup itself, after its
+	// queue.created when that was published after the binding: events are
+	// published asynchronously.
+	for nextEvent(t, q).RoutingKey != "binding.created" {
+	}
 
 	s := v.As("alice")
 	if _, err := s.DeclareExchange("x", "direct", false, true, false, false, model.Table{"alternate-exchange": "ae"}); err != nil {
