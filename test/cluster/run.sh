@@ -1,0 +1,54 @@
+#!/bin/sh
+# Plays the cluster scenario of cluster_diff.py against a 3-node RabbitMQ
+# cluster, then a 3-node BunnyMQ cluster, stopping and starting nodes between
+# its phases, and compares what both did. Everything runs in containers and
+# is removed at the end. BUNNYMQ_IMAGE names an image to test instead of
+# building one from this repository.
+set -eu
+cd "$(dirname "$0")"
+if [ -z "${BUNNYMQ_IMAGE:-}" ]; then
+    echo "building bunnymq:cluster-test from this repository"
+    docker build -q -t bunnymq:cluster-test ../.. >/dev/null
+fi
+C="docker compose -p bunnymq-cluster-test"
+cleanup() { $C --profile rabbitmq --profile bunnymq --profile compare down -v --remove-orphans >/dev/null 2>&1 || true; }
+trap cleanup EXIT INT TERM
+cleanup
+rm -rf out && mkdir -p out
+$C --profile rabbitmq build -q driver-r >/dev/null 2>&1
+
+wait_for() { # file: waits for the driver to write it, unless it failed
+    while [ ! -e "out/$1" ]; do
+        if [ -z "$($C --profile "$target" ps -q --status running "$driver")" ] && [ ! -e "out/$1" ]; then
+            $C --profile "$target" logs --no-log-prefix "$driver" | tail -30
+            echo "the $target driver stopped before $1"
+            exit 1
+        fi
+        sleep 1
+    done
+}
+
+play() { # target profile prefix
+    target=$1 p=$2 driver=driver-$2
+    echo "== $target"
+    $C --profile "$target" up -d --wait "${p}1" "${p}2" "${p}3" >/dev/null 2>&1
+    $C --profile "$target" up -d "$driver" >/dev/null 2>&1
+    wait_for "$target.ready-1"
+    echo "   stopping n2"
+    $C --profile "$target" stop "${p}2" >/dev/null
+    touch "out/$target.go-2"
+    wait_for "$target.ready-2"
+    echo "   starting n2"
+    $C --profile "$target" up -d --wait "${p}2" >/dev/null
+    touch "out/$target.go-3"
+    wait_for "$target.ready-3"
+    echo "   stopping n2 and n3"
+    $C --profile "$target" stop "${p}2" "${p}3" >/dev/null
+    touch "out/$target.go-4"
+    wait_for "$target.ready-4"
+    $C --profile "$target" down -v >/dev/null 2>&1
+}
+
+play rabbitmq r
+play bunnymq b
+$C --profile compare run --rm compare

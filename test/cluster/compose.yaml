@@ -1,0 +1,59 @@
+# Two 3-node clusters, RabbitMQ 4.3.8 and BunnyMQ, each on its own network
+# where its nodes are n1, n2 and n3. run.sh drives one after the other.
+x-rabbitmq: &rabbitmq
+  image: rabbitmq:4.3.8-management
+  profiles: [rabbitmq]
+  environment:
+    RABBITMQ_ERLANG_COOKIE: clustertestcookie
+  volumes:
+    - ./rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+  healthcheck:
+    test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+    interval: 3s
+    timeout: 10s
+    retries: 60
+
+x-bunnymq: &bunnymq
+  image: ${BUNNYMQ_IMAGE:-bunnymq:cluster-test}
+  profiles: [bunnymq]
+  environment:
+    RABBITMQ_ERLANG_COOKIE: clustertestcookie
+  volumes:
+    - ./rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+  healthcheck:
+    test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+    interval: 3s
+    timeout: 10s
+    retries: 60
+
+services:
+  r1: {<<: *rabbitmq, hostname: n1, networks: {rnet: {aliases: [n1]}}}
+  r2: {<<: *rabbitmq, hostname: n2, networks: {rnet: {aliases: [n2]}}}
+  r3: {<<: *rabbitmq, hostname: n3, networks: {rnet: {aliases: [n3]}}}
+  b1: {<<: *bunnymq, hostname: n1, networks: {bnet: {aliases: [n1]}}}
+  b2: {<<: *bunnymq, hostname: n2, networks: {bnet: {aliases: [n2]}}}
+  b3: {<<: *bunnymq, hostname: n3, networks: {bnet: {aliases: [n3]}}}
+
+  driver-r:
+    build: {context: ., dockerfile: driver.Dockerfile}
+    image: bunnymq-cluster-driver
+    profiles: [rabbitmq]
+    networks: [rnet]
+    volumes: ["./out:/out"]
+    command: ["run", "rabbitmq"]
+  driver-b:
+    build: {context: ., dockerfile: driver.Dockerfile}
+    image: bunnymq-cluster-driver
+    profiles: [bunnymq]
+    networks: [bnet]
+    volumes: ["./out:/out"]
+    command: ["run", "bunnymq"]
+  compare:
+    image: bunnymq-cluster-driver
+    profiles: [compare]
+    volumes: ["./out:/out"]
+    command: ["compare"]
+
+networks:
+  rnet: {}
+  bnet: {}
