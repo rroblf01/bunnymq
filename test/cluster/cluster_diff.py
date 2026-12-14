@@ -75,6 +75,38 @@ def queues():
     return sorted((q["name"], q.get("node"), q.get("state"), q.get("messages")) for q in qs or [])
 
 
+def qq_view():
+    status, q = api("n1", "GET", "/queues/%2F/qq")
+    if status != 200:
+        return status
+    return [q.get("node"), q.get("leader"), sorted(q.get("members") or []), sorted(q.get("online") or []),
+            q.get("type"), q.get("state")]
+
+
+def wait_qq(cond, timeout=30):
+    deadline = time.time() + timeout
+    while True:
+        view = qq_view()
+        if time.time() > deadline or cond(view):
+            return view
+        time.sleep(1)
+
+
+def publish_confirmed(queue, body):
+    def fn(ch):
+        ch.confirm_delivery()
+        ch.basic_publish("", queue, body, pika.BasicProperties(delivery_mode=2))
+        return "confirmed"
+    return fn
+
+
+def get_one(queue):
+    def fn(ch):
+        m, _, body = ch.basic_get(queue, auto_ack=True)
+        return None if m is None else [body.decode(), m.redelivered]
+    return fn
+
+
 def sync(target, phase):
     open(f"{OUT}/{target}.ready-{phase}", "w").close()
     while not os.path.exists(f"{OUT}/{target}.go-{phase + 1}"):
@@ -112,6 +144,16 @@ def run(target):
     res["p1_consumed_with_prefetch_1"] = [b.decode() for _, b in got]
     ch3.basic_ack(got[0][0])
     ch3.basic_cancel(tag)
+    # A quorum queue declared on n2, its leader, used from the others.
+    ch2.queue_declare("qq", durable=True, arguments={"x-queue-type": "quorum"})
+    chq = c1.channel()
+    chq.confirm_delivery()
+    for i in range(3):
+        chq.basic_publish("", "qq", b"q%d" % i, pika.BasicProperties(delivery_mode=2))
+    m, _, body = ch3.basic_get("qq", auto_ack=False)
+    res["p1_qq_get"] = [body.decode(), m.redelivered]
+    ch3.basic_ack(m.delivery_tag)
+    res["p1_qq_passive"] = c1.channel().queue_declare("qq", passive=True).method.message_count
     try:
         ch1.queue_declare("ex", passive=True)
         res["p1_other_nodes_exclusive"] = "ok"
@@ -127,6 +169,8 @@ def run(target):
         res["p1_queues"] = queues()
         if time.time() > deadline or any(q[0] == "cq" and q[3] == depth for q in res["p1_queues"]):
             break
+    res["p1_queues"] = [q for q in res["p1_queues"] if q[0] != "qq"]
+    res["p1_qq"] = wait_qq(lambda v: isinstance(v, list) and len(v[3]) == 3)
     _, nodes = api("n1", "GET", "/nodes")
     # cluster_links fill in as RabbitMQ collects statistics: not compared.
     res["p1_nodes"] = sorted((n["name"], n["running"], "cluster_links" in n) for n in nodes)
@@ -161,6 +205,12 @@ def run(target):
     res["p2_nodes"] = sorted((n["name"], n["running"]) for n in nodes)
     res["p2_down_node_keys"] = sorted(next(n for n in nodes if not n["running"]).keys())
     res["p2_queues"] = [q for q in queues() if q[0] in ("cq", "mq", "tq", "ex")]
+    # The quorum queue lost its leader: another member leads.
+    res["p2_qq_publish"] = outcome(on("n1")(publish_confirmed("qq", b"q3")))
+    res["p2_qq_get"] = outcome(on("n3")(get_one("qq")))
+    res["p2_qq_passive"] = outcome(on("n1")(lambda ch: ch.queue_declare("qq", passive=True).method.message_count))
+    view = wait_qq(lambda v: isinstance(v, list) and v[1] not in (None, "rabbit@n2") and len(v[3]) == 2)
+    res["p2_qq"] = view if not isinstance(view, list) else [view[1] != "rabbit@n2", view[0] == view[1]] + view[2:]
     status, q = api("n1", "GET", "/queues/%2F/cq")
     res["p2_queue_page_state"] = [status, q and q.get("state")]
     sync(target, 2)
@@ -172,6 +222,10 @@ def run(target):
     res["p3_get_cq"] = outcome(on("n3")(lambda ch: ch.basic_get("cq", auto_ack=True)[2].decode()))
     _, nodes = api("n1", "GET", "/nodes")
     res["p3_nodes"] = sorted((n["name"], n["running"]) for n in nodes)
+    view = wait_qq(lambda v: isinstance(v, list) and len(v[3]) == 3)
+    res["p3_qq"] = view if not isinstance(view, list) else view[2:]
+    res["p3_qq_passive"] = outcome(on("n1")(lambda ch: ch.queue_declare("qq", passive=True).method.message_count))
+    res["p3_qq_get"] = outcome(on("n2")(get_one("qq")))
     sync(target, 3)
 
     # Phase 4: n2 and n3 are down; n1 is a minority.
@@ -187,6 +241,9 @@ def run(target):
     res["p4_declare_exchange"] = outcome(on("n1")(lambda ch: ch.exchange_declare("newx", "direct") and "declared"))
     res["p4_declare_queue"] = outcome(on("n1")(lambda ch: ch.queue_declare("newq").method.queue))
     res["p4_bind"] = outcome(on("n1")(lambda ch: ch.queue_bind("mq", "amq.direct", "k2") and "bound"))
+    # Without a majority the quorum queue takes no messages.
+    res["p4_qq_passive"] = outcome(on("n1")(lambda ch: ch.queue_declare("qq", passive=True).method.message_count))
+    res["p4_qq_publish"] = outcome(on("n1")(publish_confirmed("qq", b"lost")))
 
     with open(f"{OUT}/{target}.json", "w") as f:
         json.dump(res, f, indent=1, sort_keys=True)

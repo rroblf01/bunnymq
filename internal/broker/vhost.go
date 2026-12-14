@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/rroblf01/bunnymq/internal/model"
 )
@@ -156,7 +157,7 @@ func (v *VHost) QueueForUse(name, owner string) (*Queue, *Error) {
 	if err != nil {
 		return nil, err
 	}
-	if q.remote != nil && !q.remote.available() {
+	if q.remote != nil && !q.remote.available() || q.qq != nil && !q.qq.available() {
 		return nil, stoppedError(q)
 	}
 	return q, nil
@@ -414,15 +415,23 @@ func (v *VHost) declareQueue(actor, name string, passive, durable, exclusive, au
 			return nil, err
 		}
 	}
+	var members []string
+	if strArg(args["x-queue-type"]) == "quorum" && v.broker.groupHost() != nil {
+		members = v.broker.quorumMembers(args)
+	}
 	err := v.broker.exec(&command{Op: opQueueDeclare, Actor: actor, VHost: v.Name, Name: name,
 		Durable: durable, Exclusive: exclusive, AutoDelete: autoDelete, Args: wireTable{args},
-		Owner: owner, Kind: kind, Home: v.broker.self(), Inc: v.broker.incarnation()})
+		Owner: owner, Kind: kind, Home: v.broker.self(), Inc: v.broker.incarnation(), Members: members})
 	if err != nil {
 		return nil, amqpErr(err)
 	}
 	q, ok := v.Queue(name)
 	if !ok {
 		return nil, errf(CodeNotFound, "no queue '%s' in vhost '%s'", name, v.Name)
+	}
+	if q.qq != nil {
+		// As in RabbitMQ, the declaration returns once the queue runs.
+		q.qq.waitTarget(10 * time.Second)
 	}
 	return q, nil
 }
@@ -461,7 +470,9 @@ func applyQueueDeclare(b *Broker, c *command) error {
 	v.mu.Unlock()
 	var q *Queue
 	var qerr *Error
-	if r := b.remoteLink(); r != nil && c.Home != "" && c.Home != b.self() {
+	if len(c.Members) > 0 {
+		q = newQuorumFront(v, name, c, args)
+	} else if r := b.remoteLink(); r != nil && c.Home != "" && c.Home != b.self() {
 		q = newRemoteQueue(v, r, name, c.Home, c.Durable, c.Exclusive, c.AutoDelete, args, c.Owner)
 		q.Inc = c.Inc
 	} else {
@@ -471,6 +482,9 @@ func applyQueueDeclare(b *Broker, c *command) error {
 		q.Kind = c.Kind
 		q.Home = c.Home
 		v.applyQueuePolicy(q)
+		if len(c.Members) > 0 {
+			newQuorum(b, q, c.Members, c.Origin == b.self() && c.Home == b.self())
+		}
 	}
 	v.mu.Lock()
 	v.creating--
@@ -565,8 +579,8 @@ func (v *VHost) removeQueue(actor, name string) bool {
 		}
 	}
 	switch {
-	case q.remote != nil:
-		// Its messages are on its own node.
+	case q.remote != nil, q.qq != nil:
+		// Its messages are on its own node, or in its group.
 	case q.stream != nil:
 		_ = v.broker.store.DeleteStream(v.Name, q.storeName())
 	case q.Durable:

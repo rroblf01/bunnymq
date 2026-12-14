@@ -213,6 +213,13 @@ func (r *remote) homeQueue(vhost, name string) (*Queue, *Error) {
 		return nil, errf(CodeNotFound, "no vhost '%s'", vhost)
 	}
 	q, ok := v.Queue(name)
+	if ok && q.qq != nil {
+		// A quorum queue is served by its leader's engine.
+		if e := q.qq.engineQueue(); e != nil {
+			return e, nil
+		}
+		ok = false
+	}
 	if !ok || q.remote != nil {
 		return nil, errf(CodeNotFound, "no queue '%s' in vhost '%s'", name, vhost)
 	}
@@ -434,7 +441,7 @@ func (r *remote) onStatus(string, []byte) ([]byte, error) {
 	out := map[string]queueStatus{}
 	for _, v := range r.b.VHosts() {
 		for _, q := range v.Queues() {
-			if q.remote != nil {
+			if q.IsRemote() {
 				continue
 			}
 			i := q.Info()
@@ -520,6 +527,9 @@ func (rc *remoteConsumer) forgetIfDone() {
 type remoteQueue struct {
 	r    *remote
 	home string
+	// front is set on a quorum queue's stand-in: its consumers belong to
+	// the front, which moves them when the leader changes.
+	front *quorum
 
 	// proxies are the local consumers, guarded by the queue's lock.
 	proxies map[*Consumer]*proxy
@@ -786,14 +796,23 @@ func (rq *remoteQueue) queueStatus(q *Queue) (queueStatus, bool) {
 // Running reports whether the queue can be used: it is on this node, or its
 // node is reachable.
 func (q *Queue) Running() bool {
+	if q.qq != nil {
+		return q.qq.running()
+	}
 	if q.remote == nil {
 		return true
 	}
 	return q.remote.r.p.Connected(q.remote.home)
 }
 
-// IsRemote reports whether another node holds the queue.
-func (q *Queue) IsRemote() bool { return q.remote != nil }
+// IsRemote reports whether another node holds the queue: for a quorum
+// queue, whether another node leads it.
+func (q *Queue) IsRemote() bool {
+	if q.qq != nil {
+		return q.qq.engineQueue() == nil
+	}
+	return q.remote != nil
+}
 
 // closeRemote closes the stand-in of a deleted queue: its consumers are
 // cancelled.
@@ -817,6 +836,27 @@ func (rq *remoteQueue) close(q *Queue) {
 		if n, ok := c.Sink.(interface{ ConsumerCancelled(*Consumer, string) }); ok {
 			n.ConsumerCancelled(c, c.Tag)
 		}
+	}
+}
+
+// closeQuiet drops a quorum queue's stand-in as the queue's leader moves:
+// its proxies are cancelled on the old leader's node, but the consumers are
+// not, as they move to the new one.
+func (rq *remoteQueue) closeQuiet(q *Queue) {
+	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		return
+	}
+	q.closed = true
+	proxies := make([]*proxy, 0, len(rq.proxies))
+	for _, p := range rq.proxies {
+		proxies = append(proxies, p)
+	}
+	q.consumers = nil
+	q.mu.Unlock()
+	for _, p := range proxies {
+		go p.cancel(true)
 	}
 }
 
@@ -1074,8 +1114,9 @@ func (r *remote) peerChanged(node string, up bool) {
 	if up {
 		return
 	}
+	grace := LostNodeGrace
 	go func() {
-		time.Sleep(LostNodeGrace)
+		time.Sleep(grace)
 		if !r.p.Connected(node) {
 			r.b.DropQueuesOf(node, false)
 		}
@@ -1130,12 +1171,20 @@ func (r *remote) peerChanged(node string, up bool) {
 	for _, seq := range seqs {
 		r.finishPublish(seq, false)
 	}
-	// RabbitMQ cancels the consumers of a queue whose node is lost.
+	// RabbitMQ cancels the consumers of a queue whose node is lost; those
+	// of a quorum queue wait for its next leader.
 	for _, p := range proxies {
 		p.mu.Lock()
 		p.cancelled = true
 		p.buf = nil
 		p.mu.Unlock()
+		if f := p.rq.front; f != nil {
+			p.q.mu.Lock()
+			delete(p.rq.proxies, p.c)
+			p.q.mu.Unlock()
+			f.wake()
+			continue
+		}
 		q, c := p.q, p.c
 		q.mu.Lock()
 		for i, other := range q.consumers {

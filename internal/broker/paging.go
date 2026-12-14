@@ -23,6 +23,10 @@ const (
 )
 
 func (q *Queue) shouldPageLocked(size int64) bool {
+	if q.qrep != nil {
+		// A quorum queue's messages are in its replicated state.
+		return false
+	}
 	return q.resident >= pageWindow || q.residentBytes+size > pageWindowBytes
 }
 

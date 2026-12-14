@@ -55,6 +55,7 @@ type clusterQueue struct {
 	Kind       string    `json:"kind,omitempty"`
 	Home       string    `json:"home,omitempty"`
 	Inc        string    `json:"inc,omitempty"`
+	Members    []string  `json:"members,omitempty"`
 }
 
 type clusterBinding struct {
@@ -108,10 +109,15 @@ func (v *VHost) clusterImage() clusterVHost {
 	slices.SortFunc(queues, func(x, y *Queue) int { return strings.Compare(x.Name, y.Name) })
 	for _, q := range queues {
 		q.mu.Lock()
-		owner := q.Owner
+		owner, home := q.Owner, q.Home
 		q.mu.Unlock()
+		var members []string
+		if q.qq != nil {
+			members = q.qq.members
+		}
 		cv.Queues = append(cv.Queues, clusterQueue{Name: q.Name, Durable: q.Durable, Exclusive: q.Exclusive,
-			AutoDelete: q.AutoDelete, Args: wireTable{q.Args}, Owner: owner, Kind: q.Kind, Home: q.Home, Inc: q.Inc})
+			AutoDelete: q.AutoDelete, Args: wireTable{q.Args}, Owner: owner, Kind: q.Kind, Home: home, Inc: q.Inc,
+			Members: members})
 	}
 	return cv
 }
@@ -254,11 +260,15 @@ func (v *VHost) restoreImage(actor string, cv clusterVHost) error {
 	for _, q := range v.Queues() {
 		cq, ok := queues[q.Name]
 		if ok && cq.Durable == q.Durable && cq.Exclusive == q.Exclusive && cq.AutoDelete == q.AutoDelete &&
-			sameTable(cq.Args.T, q.Args) && cq.Inc == q.Inc && v.broker.homedHere(cq.Home) == (q.remote == nil) {
+			sameTable(cq.Args.T, q.Args) && cq.Inc == q.Inc && (len(cq.Members) > 0) == (q.qq != nil) &&
+			(q.qq != nil || v.broker.homedHere(cq.Home) == (q.remote == nil)) {
 			q.mu.Lock()
 			q.Owner = cq.Owner
-			q.mu.Unlock()
 			q.Home = cq.Home
+			q.mu.Unlock()
+			if q.qq != nil {
+				q.qq.wake()
+			}
 			continue
 		}
 		v.removeQueue(actor, q.Name)
@@ -269,7 +279,7 @@ func (v *VHost) restoreImage(actor string, cv clusterVHost) error {
 		}
 		if err := applyQueueDeclare(b, &command{Actor: actor, VHost: v.Name, Name: cq.Name, Durable: cq.Durable,
 			Exclusive: cq.Exclusive, AutoDelete: cq.AutoDelete, Args: cq.Args, Owner: cq.Owner, Kind: cq.Kind,
-			Home: cq.Home, Inc: cq.Inc}); err != nil {
+			Home: cq.Home, Inc: cq.Inc, Members: cq.Members}); err != nil {
 			return err
 		}
 	}

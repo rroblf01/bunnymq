@@ -52,6 +52,9 @@ type Node struct {
 
 	mu   sync.Mutex
 	meta *raft.Group
+	// groups are the other groups this node is a member of: one per
+	// quorum queue.
+	groups map[string]*raft.Group
 
 	stop   chan struct{}
 	formed chan struct{}
@@ -128,7 +131,67 @@ func (n *Node) group(id string) *raft.Group {
 	if id == MetaGroup {
 		return n.meta
 	}
-	return nil
+	return n.groups[id]
+}
+
+// GroupSpec describes a group other than the metadata one, such as a quorum
+// queue's.
+type GroupSpec struct {
+	ID           string
+	StateMachine raft.StateMachine
+	// Members bootstrap the group when this member has no state for it:
+	// every member starts from the same membership.
+	Members       []string
+	SnapshotAfter func() uint64
+	OnStatus      func(raft.Status)
+}
+
+// StartGroup starts this node's member of a group, from its stored state or
+// from the spec's members.
+func (n *Node) StartGroup(spec GroupSpec) (*raft.Group, error) {
+	n.mu.Lock()
+	if g := n.groups[spec.ID]; g != nil {
+		n.mu.Unlock()
+		return g, nil
+	}
+	n.mu.Unlock()
+	var boot *raft.Membership
+	if len(spec.Members) > 0 {
+		boot = &raft.Membership{Voters: spec.Members}
+	}
+	g, err := raft.StartGroup(raft.GroupConfig{Group: spec.ID, Member: n.self, Storage: n.cfg.Storage,
+		StateMachine: spec.StateMachine, Send: n.tr.SendRaft, Tick: n.cfg.Tick, ElectionTicks: n.cfg.ElectionTicks,
+		SnapshotAfter: spec.SnapshotAfter, OnStatus: spec.OnStatus, Bootstrap: boot, Logger: n.cfg.Logger})
+	if err != nil {
+		return nil, err
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if other := n.groups[spec.ID]; other != nil {
+		g.Stop()
+		return other, nil
+	}
+	if n.groups == nil {
+		n.groups = map[string]*raft.Group{}
+	}
+	n.groups[spec.ID] = g
+	return g, nil
+}
+
+// StopGroup stops this node's member of a group; with remove its stored
+// state is deleted too, as when the queue is.
+func (n *Node) StopGroup(id string, remove bool) {
+	n.mu.Lock()
+	g := n.groups[id]
+	delete(n.groups, id)
+	n.mu.Unlock()
+	if g != nil {
+		g.Stop()
+		<-g.Done()
+	}
+	if remove {
+		_ = n.cfg.Storage.Delete(id)
+	}
 }
 
 func (n *Node) startMeta(bootstrap *raft.Membership) error {
@@ -492,8 +555,13 @@ func (n *Node) Stop() {
 	n.mu.Lock()
 	g := n.meta
 	n.meta = nil
+	groups := n.groups
+	n.groups = nil
 	n.mu.Unlock()
 	if g != nil {
+		g.Stop()
+	}
+	for _, g := range groups {
 		g.Stop()
 	}
 }

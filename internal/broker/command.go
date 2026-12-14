@@ -102,6 +102,7 @@ const (
 	opTracing         = "vhost.tracing"
 	opClusterName     = "cluster.name"
 	opNodeQueuesDrop  = "node.queues.drop"
+	opQueueLeader     = "queue.leader"
 	opAuth            = "auth"
 )
 
@@ -125,6 +126,8 @@ type command struct {
 	Home       string    `json:"home,omitempty"`
 	IfUnused   bool      `json:"if_unused,omitempty"`
 	Inc        string    `json:"inc,omitempty"`
+	// Members are a replicated quorum queue's nodes.
+	Members []string `json:"members,omitempty"`
 
 	// Bindings: Name is the source exchange, Dest the destination and
 	// ToExchange tells an exchange destination from a queue.
@@ -263,6 +266,7 @@ func init() {
 		opTracing:         applyTracing,
 		opClusterName:     applyClusterName,
 		opNodeQueuesDrop:  applyNodeQueuesDrop,
+		opQueueLeader:     applyQueueLeader,
 	}
 }
 

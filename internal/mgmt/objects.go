@@ -367,6 +367,16 @@ func (s *Server) queueJSON(v *broker.VHost, q *broker.Queue) map[string]any {
 	if q.Home != "" {
 		node = q.Home
 	}
+	if qt == "quorum" {
+		leader, members, online, ok := q.QuorumNodes()
+		if !ok {
+			leader, members, online = node, []string{node}, []string{node}
+		}
+		if leader != "" {
+			node = leader
+		}
+		streamFields = map[string]any{"leader": leader, "members": members, "online": online}
+	}
 	if !q.Running() {
 		// Its node is down.
 		state = "down"

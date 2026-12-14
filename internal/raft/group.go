@@ -39,8 +39,14 @@ type GroupConfig struct {
 	ElectionTicks  int
 	HeartbeatTicks int
 	// SnapshotEvery is the number of applied entries between snapshots
-	// (4096 by default).
+	// (4096 by default). SnapshotAfter, when set, overrides it with a
+	// number computed after each batch of applied entries, for a state
+	// machine whose snapshots cost more as it grows.
 	SnapshotEvery uint64
+	SnapshotAfter func() uint64
+	// OnStatus, when set, is called on the group's goroutine whenever the
+	// member's role or the leader it knows changes. It must not block.
+	OnStatus func(Status)
 	// Bootstrap starts a new group with this membership when there is no
 	// persisted state.
 	Bootstrap *Membership
@@ -87,6 +93,16 @@ type Group struct {
 type waiter struct {
 	term uint64
 	ch   chan groupResult
+	// cb, when set, is called on the group's goroutine instead.
+	cb func(Result, error)
+}
+
+func (w waiter) finish(r groupResult) {
+	if w.cb != nil {
+		w.cb(r.res, r.err)
+		return
+	}
+	w.ch <- r
 }
 
 type groupResult struct {
@@ -227,13 +243,36 @@ func (g *Group) propose(ctx context.Context, fn func() (uint64, uint64, error)) 
 			return
 		}
 		if old, ok := g.waiters[idx]; ok {
-			old.ch <- groupResult{err: ErrDropped}
+			old.finish(groupResult{err: ErrDropped})
 		}
 		g.waiters[idx] = waiter{term: term, ch: ch}
 	}); err != nil {
 		return Result{}, err
 	}
 	return g.wait(ctx, ch)
+}
+
+// ProposeAsync replicates a command without waiting: done is called on the
+// group's goroutine once the command is applied on this member, or with the
+// error that stopped it. Commands proposed one after the other from one
+// goroutine are applied in that order. done must not block.
+func (g *Group) ProposeAsync(data []byte, done func(Result, error)) {
+	fn := func() {
+		idx, term, err := g.r.Propose(data)
+		if err != nil {
+			done(Result{}, err)
+			return
+		}
+		if old, ok := g.waiters[idx]; ok {
+			old.finish(groupResult{err: ErrDropped})
+		}
+		g.waiters[idx] = waiter{term: term, cb: done}
+	}
+	select {
+	case g.calls <- fn:
+	case <-g.done:
+		done(Result{}, ErrStopped)
+	}
 }
 
 // TransferLeadership asks the leader to hand over to another voter.
@@ -314,7 +353,7 @@ func (g *Group) run() {
 
 func (g *Group) failAll(err error) {
 	for idx, w := range g.waiters {
-		w.ch <- groupResult{err: err}
+		w.finish(groupResult{err: err})
 		delete(g.waiters, idx)
 	}
 }
@@ -334,7 +373,7 @@ func (g *Group) process() error {
 			}
 			for idx, w := range g.waiters {
 				if idx <= s.Index {
-					w.ch <- groupResult{err: ErrUnknown}
+					w.finish(groupResult{err: ErrUnknown})
 					delete(g.waiters, idx)
 				}
 			}
@@ -348,9 +387,9 @@ func (g *Group) process() error {
 			if w, ok := g.waiters[e.Index]; ok {
 				delete(g.waiters, e.Index)
 				if w.term == e.Term {
-					w.ch <- groupResult{res: Result{Index: e.Index, Value: v}}
+					w.finish(groupResult{res: Result{Index: e.Index, Value: v}})
 				} else {
-					w.ch <- groupResult{err: ErrDropped}
+					w.finish(groupResult{err: ErrDropped})
 				}
 			}
 			g.applied = e.Index
@@ -367,7 +406,11 @@ func (g *Group) process() error {
 			}
 			g.appliedWaiters = keep
 		}
-		if g.applied >= g.r.log.snapIndex()+g.cfg.SnapshotEvery {
+		every := g.cfg.SnapshotEvery
+		if g.cfg.SnapshotAfter != nil {
+			every = max(g.cfg.SnapshotAfter(), 1)
+		}
+		if g.applied >= g.r.log.snapIndex()+every {
 			if err := g.snapshot(); err != nil {
 				return err
 			}
@@ -416,5 +459,8 @@ func (g *Group) snapshot() error {
 func (g *Group) publishStatus() {
 	s := g.r.Status()
 	s.Applied = g.applied
-	g.status.Store(&s)
+	old := g.status.Swap(&s)
+	if g.cfg.OnStatus != nil && (old == nil || old.Role != s.Role || old.Leader != s.Leader || old.Term != s.Term) {
+		g.cfg.OnStatus(s)
+	}
 }

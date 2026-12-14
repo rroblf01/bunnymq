@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -102,6 +103,10 @@ type Queue struct {
 	Inc string
 	// remote is set when the queue is the stand-in of one Home holds.
 	remote *remoteQueue
+	// qq is set on the front of a replicated quorum queue, and qrep on the
+	// engine its leader runs, whose changes it replicates.
+	qq   *quorum
+	qrep *quorum
 	// softLimit, when positive, drops the oldest ready messages beyond it:
 	// RabbitMQ's MQTT QoS 0 queue drops messages for a client that does not
 	// keep up (mqtt.mailbox_soft_limit).
@@ -371,6 +376,9 @@ func (q *Queue) Offer(e model.Entry) (bool, *Error) { return q.offer(e, nil) }
 // offer is Offer for a publish that tracks durability: a persisted copy adds
 // itself to d and releases it once it is on disk.
 func (q *Queue) offer(e model.Entry, d *durability) (bool, *Error) {
+	if q.qq != nil {
+		return q.qq.offer(e, d)
+	}
 	if q.remote != nil {
 		return q.remote.offer(q, e, d)
 	}
@@ -408,6 +416,12 @@ func (q *Queue) offer(e model.Entry, d *durability) (bool, *Error) {
 		}
 		return false, nil
 	}
+	if q.qrep != nil {
+		// The message enters the queue once its enqueue is committed.
+		q.mu.Unlock()
+		q.qrep.enqueue(e, d)
+		return true, nil
+	}
 	if q.Durable && e.Message.Persistent() && q.log != nil {
 		var done func()
 		if d != nil {
@@ -424,6 +438,33 @@ func (q *Queue) offer(e model.Entry, d *durability) (bool, *Error) {
 		}
 		e.Loc = loc
 	}
+	dropped := q.enqueueLocked(e)
+	q.scheduleExpiryLocked()
+	q.cond.Signal()
+	q.mu.Unlock()
+
+	q.discard(dropped, "maxlen")
+	return true, nil
+}
+
+// insertCommitted adds a message whose enqueue a quorum queue's group
+// committed to its leader's engine.
+func (q *Queue) insertCommitted(e model.Entry) {
+	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		return
+	}
+	dropped := q.enqueueLocked(e)
+	q.scheduleExpiryLocked()
+	q.cond.Signal()
+	q.mu.Unlock()
+	q.discard(dropped, "maxlen")
+}
+
+// enqueueLocked adds an entry and returns those its arrival pushes out.
+func (q *Queue) enqueueLocked(e model.Entry) []model.Entry {
+	size := int64(e.Size)
 	if q.shouldPageLocked(size) {
 		q.pageOutLocked(&e)
 	} else {
@@ -447,12 +488,18 @@ func (q *Queue) offer(e model.Entry, d *durability) (bool, *Error) {
 	for q.softLimit > 0 && q.readyLenLocked() > q.softLimit && q.headReadyLocked() {
 		dropped = append(dropped, q.popLocked())
 	}
-	q.scheduleExpiryLocked()
-	q.cond.Signal()
-	q.mu.Unlock()
+	return dropped
+}
 
-	q.discard(dropped, "maxlen")
-	return true, nil
+// forget releases what keeps an entry that left the queue: its record in
+// the message store, or its place in a quorum queue's replicated state.
+func (q *Queue) forget(log *store.QueueLog, e model.Entry) {
+	if log != nil {
+		log.Ack(e.Loc)
+	}
+	if q.qrep != nil {
+		q.qrep.settle(e.ID)
+	}
 }
 
 // fullLocked reports whether accepting a message of the given size would
@@ -477,9 +524,7 @@ func (q *Queue) discard(entries []model.Entry, reason string) {
 	log := q.log
 	q.mu.Unlock()
 	for _, e := range entries {
-		if log != nil {
-			log.Ack(e.Loc)
-		}
+		q.forget(log, e)
 		q.deadLetter(e, reason)
 	}
 }
@@ -565,6 +610,12 @@ func (q *Queue) hasReadyConsumerLocked() bool {
 
 // Touch records use of the queue for x-expires, for example a redeclaration.
 func (q *Queue) Touch() {
+	if q.qq != nil {
+		if e := q.qq.engineQueue(); e != nil {
+			e.Touch()
+		}
+		return
+	}
 	q.mu.Lock()
 	q.touchLocked()
 	q.mu.Unlock()
@@ -576,7 +627,7 @@ func (q *Queue) touchLocked() {
 }
 
 func (q *Queue) armIdleLocked() {
-	if q.closed || q.Opts.Expires <= 0 || q.remote != nil {
+	if q.closed || q.Opts.Expires <= 0 || q.remote != nil || q.qq != nil {
 		if q.idleTimer != nil {
 			q.idleTimer.Stop()
 		}
@@ -651,6 +702,11 @@ func (q *Queue) eachReadyLocked(fn func(e *model.Entry)) {
 // queue options without changing the declared arguments used for redeclare
 // equivalence checks.
 func (q *Queue) applyPolicyArgs(ap appliedPolicies) {
+	if q.qq != nil {
+		if e := q.qq.engineQueue(); e != nil {
+			e.applyPolicyArgs(ap)
+		}
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.policy, q.opPolicy, q.policyDef = ap.user, ap.operator, ap.effective
@@ -821,8 +877,10 @@ func (q *Queue) dispatchLoop() {
 			q.mu.Unlock()
 			continue
 		}
-		if c.NoAck && noAckLog != nil {
-			noAckLog.Ack(e.Loc)
+		if c.NoAck {
+			q.forget(noAckLog, e)
+		} else if q.qrep != nil {
+			q.qrep.delivered(e.ID)
 		}
 	}
 }
@@ -873,6 +931,12 @@ func (q *Queue) pickConsumerLocked() *Consumer {
 
 // Notify wakes the dispatcher, for example after prefetch or readiness changes.
 func (q *Queue) Notify() {
+	if q.qq != nil {
+		for _, t := range q.qq.targets() {
+			t.Notify()
+		}
+		return
+	}
 	if q.remote != nil {
 		q.mu.Lock()
 		proxies := make([]*proxy, 0, len(q.remote.proxies))
@@ -896,6 +960,9 @@ func (q *Queue) Notify() {
 
 // AddConsumer registers a consumer.
 func (q *Queue) AddConsumer(c *Consumer) *Error {
+	if q.qq != nil {
+		return q.qq.addConsumer(c)
+	}
 	if q.remote != nil {
 		return q.remote.addConsumer(q, c)
 	}
@@ -931,6 +998,10 @@ func (q *Queue) AddConsumer(c *Consumer) *Error {
 // RemoveConsumer unregisters a consumer and optionally deletes an auto-delete
 // queue after its last consumer goes away.
 func (q *Queue) RemoveConsumer(c *Consumer) {
+	if q.qq != nil {
+		q.qq.removeConsumer(c)
+		return
+	}
 	if q.remote != nil {
 		q.remote.removeConsumer(q, c)
 		return
@@ -957,6 +1028,12 @@ func (q *Queue) RemoveConsumer(c *Consumer) {
 
 // Ack acknowledges a delivery. c may be nil for basic.get.
 func (q *Queue) Ack(c *Consumer, id uint64) bool {
+	if q.qq != nil {
+		if t := q.qq.targetOf(c); t != nil {
+			return t.Ack(c, id)
+		}
+		return false
+	}
 	if q.remote != nil {
 		return q.remote.settle(q, c, settleAck, id)
 	}
@@ -979,9 +1056,7 @@ func (q *Queue) Ack(c *Consumer, id uint64) bool {
 	q.cond.Broadcast()
 	log := q.log
 	q.mu.Unlock()
-	if log != nil {
-		log.Ack(e.Loc)
-	}
+	q.forget(log, e)
 	return true
 }
 
@@ -996,6 +1071,12 @@ func (q *Queue) Requeue(c *Consumer, id uint64) bool { return q.giveBack(c, id, 
 func (q *Queue) Release(c *Consumer, id uint64) bool { return q.giveBack(c, id, false) }
 
 func (q *Queue) giveBack(c *Consumer, id uint64, failed bool) bool {
+	if q.qq != nil {
+		if t := q.qq.targetOf(c); t != nil {
+			return t.giveBack(c, id, failed)
+		}
+		return false
+	}
 	if q.remote != nil {
 		if failed {
 			return q.remote.settle(q, c, settleRequeue, id)
@@ -1027,9 +1108,7 @@ func (q *Queue) giveBack(c *Consumer, id uint64, failed bool) bool {
 			q.cond.Broadcast()
 			log := q.log
 			q.mu.Unlock()
-			if log != nil {
-				log.Ack(e.Loc)
-			}
+			q.forget(log, e)
 			q.deadLetter(e, "delivery_limit")
 			return true
 		}
@@ -1040,6 +1119,9 @@ func (q *Queue) giveBack(c *Consumer, id uint64, failed bool) bool {
 	q.stats.Redeliver++
 	q.cond.Broadcast()
 	q.mu.Unlock()
+	if q.qrep != nil {
+		q.qrep.returned(e.ID, e.Acquired, e.Failed)
+	}
 	return true
 }
 
@@ -1064,6 +1146,12 @@ func deliveryView(e model.Entry) model.Entry {
 
 // Reject settles a delivery, either requeueing it or dead-lettering/dropping it.
 func (q *Queue) Reject(c *Consumer, id uint64, requeue bool) bool {
+	if q.qq != nil {
+		if t := q.qq.targetOf(c); t != nil {
+			return t.Reject(c, id, requeue)
+		}
+		return false
+	}
 	if q.remote != nil && !requeue {
 		return q.remote.settle(q, c, settleReject, id)
 	}
@@ -1085,15 +1173,19 @@ func (q *Queue) Reject(c *Consumer, id uint64, requeue bool) bool {
 	q.cond.Broadcast()
 	log := q.log
 	q.mu.Unlock()
-	if log != nil {
-		log.Ack(e.Loc)
-	}
+	q.forget(log, e)
 	q.deadLetter(e, "rejected")
 	return true
 }
 
 // Get pops one ready message. When noAck is false the caller must settle it.
 func (q *Queue) Get(noAck bool) (model.Entry, int, bool) {
+	if q.qq != nil {
+		if t := q.qq.waitTarget(5 * time.Second); t != nil {
+			return t.Get(noAck)
+		}
+		return model.Entry{}, 0, false
+	}
 	if q.remote != nil {
 		return q.remote.get(q, noAck)
 	}
@@ -1123,8 +1215,10 @@ func (q *Queue) Get(noAck bool) (model.Entry, int, bool) {
 		n := q.readyLenLocked()
 		q.mu.Unlock()
 		q.discard(gone, "expired")
-		if noAck && log != nil {
-			log.Ack(e.Loc)
+		if noAck {
+			q.forget(log, e)
+		} else if q.qrep != nil {
+			q.qrep.delivered(e.ID)
 		}
 		return deliveryView(e), n, true
 	}
@@ -1139,6 +1233,12 @@ func (q *Queue) Get(noAck bool) (model.Entry, int, bool) {
 // returned copies keep the redelivered flag they had when fetched. remaining
 // is the number of ready messages left after each fetch.
 func (q *Queue) GetMessages(count int, requeue bool) (got []model.Entry, remaining []int) {
+	if q.qq != nil {
+		if e := q.qq.engineQueue(); e != nil {
+			return e.GetMessages(count, requeue)
+		}
+		return nil, nil
+	}
 	if q.remote != nil {
 		return nil, nil
 	}
@@ -1169,9 +1269,9 @@ func (q *Queue) GetMessages(count int, requeue bool) (got []model.Entry, remaini
 	q.discard(gone, "expired")
 	if requeue {
 		q.cond.Broadcast()
-	} else if log != nil {
+	} else {
 		for _, e := range got {
-			log.Ack(e.Loc)
+			q.forget(log, e)
 		}
 	}
 	return got, remaining
@@ -1201,6 +1301,16 @@ type QueueInfo struct {
 
 // Info returns a snapshot of the queue's counters.
 func (q *Queue) Info() QueueInfo {
+	if q.qq != nil {
+		var info QueueInfo
+		if t := q.qq.target(); t != nil {
+			info = t.Info()
+		}
+		q.mu.Lock()
+		defer q.mu.Unlock()
+		info.Options, info.Policy, info.OperatorPolicy, info.PolicyDefinition = q.Opts, q.policy, q.opPolicy, q.policyDef
+		return info
+	}
 	if q.remote != nil {
 		st, _ := q.remote.queueStatus(q)
 		q.mu.Lock()
@@ -1236,6 +1346,12 @@ func (q *Queue) Info() QueueInfo {
 
 // Purge removes ready messages, keeping unacknowledged ones recoverable.
 func (q *Queue) Purge() int {
+	if q.qq != nil {
+		if t := q.qq.waitTarget(5 * time.Second); t != nil {
+			return t.Purge()
+		}
+		return 0
+	}
 	if q.remote != nil {
 		return q.remote.purge(q)
 	}
@@ -1244,7 +1360,7 @@ func (q *Queue) Purge() int {
 	}
 	q.mu.Lock()
 	n := q.readyLenLocked()
-	var locs []uint64
+	var locs, ids []uint64
 	if q.log != nil {
 		locs = make([]uint64, 0, n)
 		q.eachReadyLocked(func(e *model.Entry) {
@@ -1252,6 +1368,9 @@ func (q *Queue) Purge() int {
 				locs = append(locs, e.Loc)
 			}
 		})
+	}
+	if q.qrep != nil {
+		q.eachReadyLocked(func(e *model.Entry) { ids = append(ids, e.ID) })
 	}
 	for i := range q.levels {
 		q.levels[i].reset()
@@ -1269,11 +1388,21 @@ func (q *Queue) Purge() int {
 	if log != nil {
 		log.Purge(locs)
 	}
+	if q.qrep != nil {
+		q.qrep.settleAll(ids)
+	}
 	return n
 }
 
 // Close stops the queue and releases its log.
 func (q *Queue) Close() error {
+	if q.qq != nil {
+		q.mu.Lock()
+		q.closed = true
+		q.mu.Unlock()
+		q.qq.close()
+		return nil
+	}
 	if q.remote != nil {
 		q.remote.close(q)
 		return nil
@@ -1318,6 +1447,58 @@ func (q *Queue) Close() error {
 		return log.Destroy()
 	default:
 		return log.Close()
+	}
+}
+
+// closeQuiet stops a quorum queue's engine as its node stops leading the
+// queue: its consumers are not cancelled, as they move to the new leader,
+// and the messages stay in the replicated state.
+func (q *Queue) closeQuiet() {
+	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		return
+	}
+	q.closed = true
+	for _, t := range []*time.Timer{q.expTimer, q.ctTimer, q.idleTimer} {
+		if t != nil {
+			t.Stop()
+		}
+	}
+	q.cond.Broadcast()
+	consumers := slices.Clone(q.consumers)
+	log, temp := q.log, q.tempLog
+	q.log = nil
+	q.mu.Unlock()
+	for _, c := range consumers {
+		// The consumers of other nodes follow the leader from their side.
+		if rc, ok := c.Sink.(*remoteConsumer); ok {
+			rc.ConsumerCancelled(c, c.Tag)
+		}
+	}
+	if log != nil && temp {
+		_ = log.Destroy()
+	}
+}
+
+// detachQuiet removes a consumer that moves to another queue: it is not
+// cancelled.
+func (q *Queue) detachQuiet(c *Consumer) {
+	q.mu.Lock()
+	for i, other := range q.consumers {
+		if other == c {
+			q.consumers = append(q.consumers[:i], q.consumers[i+1:]...)
+			break
+		}
+	}
+	var p *proxy
+	if q.remote != nil {
+		p = q.remote.proxies[c]
+	}
+	q.cond.Broadcast()
+	q.mu.Unlock()
+	if p != nil {
+		p.cancel(true)
 	}
 }
 
@@ -1471,6 +1652,12 @@ func (q *Queue) Options() QueueOptions {
 
 // Stats returns a snapshot of queue counters.
 func (q *Queue) Stats() QueueStats {
+	if q.qq != nil {
+		if t := q.qq.target(); t != nil {
+			return t.Stats()
+		}
+		return QueueStats{}
+	}
 	if q.remote != nil {
 		st, _ := q.remote.queueStatus(q)
 		return st.Stats
@@ -1482,6 +1669,12 @@ func (q *Queue) Stats() QueueStats {
 
 // Depth returns ready and unacknowledged message counts.
 func (q *Queue) Depth() (ready, unacked int) {
+	if q.qq != nil {
+		if t := q.qq.target(); t != nil {
+			return t.Depth()
+		}
+		return 0, 0
+	}
 	if q.remote != nil {
 		st, _ := q.remote.queueStatus(q)
 		return st.Ready, st.Unacked
@@ -1496,6 +1689,12 @@ func (q *Queue) Depth() (ready, unacked int) {
 
 // Consumers returns a copy of the consumer list.
 func (q *Queue) Consumers() []*Consumer {
+	if q.qq != nil {
+		if e := q.qq.engineQueue(); e != nil {
+			return e.Consumers()
+		}
+		return q.qq.localConsumers()
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	out := make([]*Consumer, len(q.consumers))
@@ -1505,6 +1704,12 @@ func (q *Queue) Consumers() []*Consumer {
 
 // HasConsumers reports whether any consumer is registered.
 func (q *Queue) HasConsumers() bool {
+	if q.qq != nil {
+		if t := q.qq.target(); t != nil {
+			return t.HasConsumers()
+		}
+		return len(q.qq.localConsumers()) > 0
+	}
 	if q.remote != nil {
 		st, _ := q.remote.queueStatus(q)
 		return st.Consumers > 0
@@ -1533,6 +1738,12 @@ func (q *Queue) SetSoftLimit(n int) {
 // message has a priority of 0 or more (rabbit_federation_queue runs its
 // link then, and pauses it otherwise).
 func (q *Queue) FederationState() (empty, activeUnfederated bool) {
+	if q.qq != nil {
+		if e := q.qq.engineQueue(); e != nil {
+			return e.FederationState()
+		}
+		return true, false
+	}
 	if q.stream != nil {
 		return false, false
 	}

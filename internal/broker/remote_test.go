@@ -182,8 +182,11 @@ func (s *testSink) next(t *testing.T) model.Entry {
 }
 
 func newLinkedCluster(t *testing.T, n int) (*fakeNet, []*Broker) {
-	_, bs := newFakeCluster(t, n)
+	c, bs := newFakeCluster(t, n)
 	net := newFakeNet()
+	c.gmu.Lock()
+	c.net = net
+	c.gmu.Unlock()
 	for i, b := range bs {
 		b.SetPeers(net.peer(fmt.Sprintf("rabbit@n%d", i)))
 	}

@@ -18,6 +18,13 @@ import (
 type fakeCluster struct {
 	mu      sync.Mutex
 	brokers []*Broker
+	t       *testing.T
+	// The Raft groups of quorum queues, run for real, and the network
+	// that cuts them off (see quorum_test.go).
+	gmu      sync.Mutex
+	net      *fakeNet
+	groups   map[string]map[string]*raft.Group
+	storages map[string]*raft.Storage
 }
 
 type fakeReplicator struct {
@@ -41,7 +48,7 @@ func (r fakeReplicator) Propose(_ context.Context, cmd []byte) ([]byte, error) {
 }
 
 func newFakeCluster(t *testing.T, n int) (*fakeCluster, []*Broker) {
-	c := &fakeCluster{}
+	c := &fakeCluster{t: t}
 	for i := 0; i < n; i++ {
 		b := openTestBroker(t, t.TempDir())
 		t.Cleanup(b.Close)
