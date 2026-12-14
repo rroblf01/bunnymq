@@ -68,6 +68,12 @@ type Config struct {
 	// 0 never drops QoS 0 messages).
 	MQTTMailboxSoftLimit int    `json:"mqtt_mailbox_soft_limit"`
 	MQTTMaxSessionExpiry uint32 `json:"mqtt_max_session_expiry_interval_seconds"`
+	// rabbitmq_tracing settings: the directory of the trace logs
+	// (tracing.dir) and the user its tracers consume as (tracing.username
+	// and tracing.password, guest by default as in RabbitMQ).
+	TracingDir      string `json:"tracing_dir"`
+	TracingUsername string `json:"tracing_username"`
+	TracingPassword string `json:"-"`
 	// Stream protocol settings: the host and port Metadata advertises
 	// (stream.advertised_host and stream.advertised_port; the host name and
 	// the listener's port when empty), and the frame size and heartbeat
@@ -166,6 +172,9 @@ func Default() *Config {
 		MQTTListen:           ":1883",
 		MQTTPrefetch:         10,
 		MQTTMailboxSoftLimit: 200,
+		TracingDir:           "/var/tmp/rabbitmq-tracing",
+		TracingUsername:      "guest",
+		TracingPassword:      "guest",
 		MQTTMaxSessionExpiry: 86400,
 		MQTTTLSListen:        ":8883",
 		STOMPListen:          ":61613",

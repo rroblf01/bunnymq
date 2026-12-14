@@ -28,6 +28,7 @@ RabbitMQ's. Supported keys:
 | `prometheus.tcp.port`/`ip`, `prometheus.return_per_object_metrics` | Prometheus endpoint |
 | `mqtt.listeners.tcp.*`, `mqtt.listeners.ssl.*`, `mqtt.vhost` | MQTT |
 | `mqtt.prefetch` (default 10), `mqtt.max_session_expiry_interval_seconds` (default 86400, `infinity`) | Unacknowledged QoS 1 deliveries per MQTT connection and the session expiry cap |
+| `tracing.dir` (default `/var/tmp/rabbitmq-tracing`), `tracing.username`, `tracing.password` (default `guest`) | Trace log directory of the `rabbitmq_tracing` plugin, and the user its tracers consume as |
 | `mqtt.mailbox_soft_limit` (default 200, 0 disables) | QoS 0 messages waiting for a slow MQTT client beyond which the oldest are dropped |
 | `stomp.listeners.tcp.*`, `stomp.listeners.ssl.*`, `stomp.default_vhost` | STOMP |
 | `stream.listeners.tcp.*`, `stream.listeners.ssl.*` | Stream protocol (5552, 5551) |

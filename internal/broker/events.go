@@ -215,6 +215,13 @@ func ErlangFields(keys []string, t model.Table) []any {
 	return out
 }
 
+// AMQPFieldType is the AMQP 0-9-1 type name of a table value, as Erlang
+// shows it: longstr, signedint, table...
+func AMQPFieldType(v any) string { return fieldType(v) }
+
+// ErlangValue formats a table value as Erlang prints it.
+func ErlangValue(v any) string { return erlangValue(v) }
+
 func erlangField(k string, v any) string {
 	return "{" + erlangBinary(k) + "," + fieldType(v) + "," + erlangValue(v) + "}"
 }

@@ -31,6 +31,10 @@
   `messages_ready_details` and `messages_unacknowledged_details`, and the
   UI charts show the broker's history instead of what the open page
   sampled.
+- The `rabbitmq_tracing` plugin: `/api/traces` and `/api/trace-files` log
+  the firehose to files in `tracing.dir`, as JSON lines or RabbitMQ's text
+  records, with a Tracing page in the UI. `tracing.dir`, `tracing.username`
+  and `tracing.password` are read from `rabbitmq.conf`.
 
 ### Fixed
 

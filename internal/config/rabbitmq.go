@@ -36,6 +36,9 @@ const (
 	// neither is enabled by default.
 	PluginConsistentHash = "rabbitmq_consistent_hash_exchange"
 	PluginEventExchange  = "rabbitmq_event_exchange"
+	// PluginTracing adds the /api/traces endpoints that log the firehose to
+	// files.
+	PluginTracing = "rabbitmq_tracing"
 )
 
 // DefaultPlugins is the plugin set used when no enabled_plugins file or
@@ -47,7 +50,7 @@ var DefaultPlugins = []string{PluginManagement, PluginPrometheus, PluginMQTT, Pl
 var supportedPlugins = map[string]bool{
 	PluginManagement: true, PluginPrometheus: true, PluginMQTT: true, PluginSTOMP: true,
 	PluginWebMQTT: true, PluginWebSTOMP: true, PluginStream: true, PluginStreamManagement: true,
-	PluginConsistentHash: true, PluginEventExchange: true, PluginAuthHTTP: true, PluginAuthCache: true, PluginAuthOAuth2: true, PluginAuthLDAP: true,
+	PluginConsistentHash: true, PluginEventExchange: true, PluginTracing: true, PluginAuthHTTP: true, PluginAuthCache: true, PluginAuthOAuth2: true, PluginAuthLDAP: true,
 	"rabbitmq_management_agent": true, "rabbitmq_amqp1_0": true, "rabbitmq_web_dispatch": true,
 }
 
@@ -216,6 +219,12 @@ func applyRabbitKey(cfg *Config, key, value string, seen map[string]bool) error 
 		cfg.MQTTVHost = value
 	case key == "mqtt.ignore_colons_in_username":
 		cfg.MQTTIgnoreColons = value == "true"
+	case key == "tracing.dir":
+		cfg.TracingDir = value
+	case key == "tracing.username":
+		cfg.TracingUsername = value
+	case key == "tracing.password":
+		cfg.TracingPassword = value
 	case key == "mqtt.mailbox_soft_limit":
 		n, err := strconv.Atoi(value)
 		if err != nil || n < 0 {

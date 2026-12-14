@@ -184,6 +184,17 @@ Implemented:
   policies, operator policies, vhost and user limits and vhosts changed
   through the management API or `rabbitmqctl`. Erlang-specific values (pids,
   addresses, client properties, arguments) are rendered the same way.
+- The `rabbitmq_tracing` plugin, built in and available when it is in
+  `enabled_plugins`: `/api/traces` starts and stops traces (a pattern over
+  the firehose's routing keys, `json` or `text` format, an optional
+  `max_payload_bytes` and tracer credentials, `tracing.username` and
+  `tracing.password` by default), each consuming through an exclusive
+  `amq.gen-` queue, and `/api/trace-files` lists, serves and deletes the logs
+  in `tracing.dir`. Requests, errors, the JSON log lines and the text
+  records (Erlang terms wrapped as RabbitMQ prints them) were checked against
+  RabbitMQ 4.3. As in RabbitMQ, traces end with the broker and their logs
+  stay. Unlike RabbitMQ, a refused trace (bad credentials, or a name already
+  tracing) leaves nothing behind. The UI has a Tracing page under Admin.
 
 Known limitations:
 
@@ -491,7 +502,7 @@ resetting forms being filled in, filters by virtual host, and follows the
 browser's light or dark preference. Charts show the last ten minutes of the
 broker's sample history. The UI is
 not a copy of RabbitMQ's: pages and labels differ, and features BunnyMQ lacks
-(federation, shovels, tracing) are absent.
+(federation, shovels) are absent.
 
 ## Stream queues
 
@@ -630,7 +641,7 @@ language uses.
 - Clustering, mirrors and quorum queues with Raft.
 - Federation and shovel.
 - Arbitrary RabbitMQ plugins (the delayed message, consistent hash and event
-  exchanges are built in).
+  exchanges and the tracing plugin are built in).
 - AMQP 0-10.
 - Erlang distribution: `rabbitmqctl` reaches only the local node, through a
   unix socket, and cluster commands report a standalone node.

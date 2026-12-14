@@ -23,13 +23,13 @@ RUN set -eux; \
                 rabbitmq-queues rabbitmq-upgrade docker-entrypoint.sh curl; do \
         ln -s bunnymq usr/local/bin/$tool; \
     done; \
-    mkdir -p bin etc/rabbitmq/conf.d var/lib/rabbitmq/bunnymq tmp; \
+    mkdir -p bin etc/rabbitmq/conf.d var/lib/rabbitmq/bunnymq tmp var/tmp; \
     ln -s /usr/local/bin/bunnymq bin/sh; \
     ln -s /usr/local/bin/bunnymq bunnymq; \
     printf 'root:x:0:0:root:/root:/bin/sh\nrabbitmq:x:999:999:RabbitMQ:/var/lib/rabbitmq:/bin/sh\n' > etc/passwd; \
     printf 'root:x:0:\nrabbitmq:x:999:\n' > etc/group; \
     chown -R 999:999 etc/rabbitmq var/lib/rabbitmq; \
-    chmod 1777 etc/rabbitmq etc/rabbitmq/conf.d var/lib/rabbitmq tmp
+    chmod 1777 etc/rabbitmq etc/rabbitmq/conf.d var/lib/rabbitmq tmp var/tmp
 
 FROM scratch
 

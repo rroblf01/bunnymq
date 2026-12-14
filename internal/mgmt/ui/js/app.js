@@ -57,6 +57,9 @@ async function start() {
   session.user = state.whoami;
   // The stream pages exist while rabbitmq_stream_management is enabled.
   state.streamMgmt = await api("stream/connections?page=1&page_size=1").then(() => true, () => false);
+  // The tracing page exists while rabbitmq_tracing is enabled.
+  state.tracing = (state.whoami.tags || []).includes("administrator") &&
+    (await api("nodes").then((nodes) => nodes.some((n) => (n.enabled_plugins || []).includes("rabbitmq_tracing")), () => false));
   renderShell();
   await navigate();
 }

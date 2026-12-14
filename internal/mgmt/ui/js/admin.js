@@ -1,7 +1,8 @@
 // Admin views: users, virtual hosts, permissions, policies and operator
-// policies, limits, feature flags, deprecated features and the cluster name.
+// policies, limits, feature flags, deprecated features, the cluster name and
+// tracing (with rabbitmq_tracing).
 
-import { api, enc, html, fmtNum, tag, yes, props, kvTable, toast, confirmDialog, formData, argEditor, readArgs } from "./core.js";
+import { api, enc, html, fmtNum, fmtBytes, tag, yes, props, kvTable, toast, confirmDialog, formData, argEditor, readArgs } from "./core.js";
 import { table, withLists, fetchList, listControls } from "./lists.js";
 
 const sections = [
@@ -12,6 +13,7 @@ const sections = [
   ["feature-flags", "Feature Flags"],
   ["deprecated-features", "Deprecated Features"],
   ["cluster", "Cluster"],
+  ["tracing", "Tracing"],
 ];
 
 function isAdmin(ctx) {
@@ -19,7 +21,7 @@ function isAdmin(ctx) {
 }
 
 function adminNav(ctx, active) {
-  const visible = isAdmin(ctx) ? sections : sections.filter(([k]) => k === "policies");
+  const visible = isAdmin(ctx) ? sections.filter(([k]) => k !== "tracing" || ctx.state.tracing) : sections.filter(([k]) => k === "policies");
   return html`<nav class="subnav">${visible.map(([k, l]) => html`<a href="#/admin/${k}" class="${k === active ? "active" : ""}">${l}</a>`)}</nav>`;
 }
 
@@ -562,6 +564,80 @@ const cluster = {
   },
 };
 
+// ---- tracing ---------------------------------------------------------------
+
+const tracing = {
+  title: "Tracing",
+  async render(ctx) {
+    const [traces, files] = await Promise.all([api("traces"), api("trace-files")]);
+    const shown = ctx.state.vhost ? traces.filter((t) => t.vhost === ctx.state.vhost) : traces;
+    return html`${adminNav(ctx, "tracing")}
+      <section class="panel" data-live><h2>Traces</h2>${table(ctx, null, [
+        ["Virtual host", null, (t) => vhostLink(t.vhost)],
+        ["Name", null, (t) => t.name],
+        ["Pattern", null, (t) => html`<code>${t.pattern}</code>`],
+        ["Format", null, (t) => t.format],
+        ["Payload limit", null, (t) => (t.max_payload_bytes === undefined ? "unlimited" : fmtBytes(t.max_payload_bytes)), "num"],
+        ["Queue", null, (t) => (t.queue ? t.queue.name : "")],
+        ["", null, (t) => html`<button class="button small ghost" data-action="stop" data-vhost="${t.vhost}" data-name="${t.name}">Stop</button>`],
+      ], shown, "No traces running")}</section>
+      <section class="panel"><h2>Add a trace</h2>
+        <form data-form="add" class="form">
+          <label>Virtual host <select name="vhost">${vhostOptions(ctx, ctx.state.vhost || "/")}</select></label>
+          <label>Name <input name="name" required></label>
+          <label>Format <select name="format"><option>text</option><option>json</option></select></label>
+          <label>Max payload bytes <input name="max" type="number" min="0" placeholder="unlimited"></label>
+          <label>Pattern <input name="pattern" value="#" required></label>
+          <label>Tracer connection username <input name="username" autocomplete="off"></label>
+          <label>Tracer connection password <input name="password" type="password" autocomplete="new-password"></label>
+          <p class="muted">The pattern is matched against routing keys <code>publish.&lt;exchange&gt;</code> and <code>deliver.&lt;queue&gt;</code>.
+            Without a username the tracer connects as the configured <code>tracing.username</code>.</p>
+          <div><button class="button">Add trace</button></div></form></section>
+      <section class="panel" data-live><h2>Trace log files</h2>${table(ctx, null, [
+        ["Name", null, (f) => f.name],
+        ["Size", null, (f) => fmtBytes(f.size), "num"],
+        ["", null, (f) => html`<button class="button small" data-action="download" data-name="${f.name}">Download</button>
+          <button class="button small ghost" data-action="remove" data-name="${f.name}">Delete</button>`],
+      ], files, "No trace log files")}</section>`;
+  },
+  actions: {
+    async stop(el, ctx) {
+      await api(`traces/${enc(el.dataset.vhost)}/${enc(el.dataset.name)}`, { method: "DELETE" }).then(() => ctx.refresh(true), (e) => toast(e.message, "err"));
+    },
+    async download(el) {
+      try {
+        const res = await api(`trace-files/${enc(el.dataset.name)}`, { raw: true });
+        const url = URL.createObjectURL(await res.blob());
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = el.dataset.name;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 10000);
+      } catch (e) {
+        toast(e.message, "err");
+      }
+    },
+    async remove(el, ctx) {
+      if (!(await confirmDialog(`Delete the trace log ${el.dataset.name}?`, "Delete"))) return;
+      await api(`trace-files/${enc(el.dataset.name)}`, { method: "DELETE" }).then(() => ctx.refresh(true), (e) => toast(e.message, "err"));
+    },
+  },
+  forms: {
+    async add(form, ctx) {
+      const d = formData(form);
+      const body = { format: d.format, pattern: d.pattern };
+      if (d.max !== "" && d.max !== undefined) body.max_payload_bytes = Number(d.max);
+      if (d.username) {
+        body.tracer_connection_username = d.username;
+        body.tracer_connection_password = d.password || "";
+      }
+      await api(`traces/${enc(d.vhost)}/${enc(d.name)}`, { method: "PUT", body });
+      toast("Trace started");
+      ctx.refresh(true);
+    },
+  },
+};
+
 const adminIndex = {
   title: "Admin",
   async render(ctx) {
@@ -581,6 +657,7 @@ export const adminRoutes = [
   { path: ["admin", "feature-flags"], view: featureFlags, tab: "admin" },
   { path: ["admin", "deprecated-features"], view: deprecatedFeatures, tab: "admin" },
   { path: ["admin", "cluster"], view: cluster, tab: "admin" },
+  { path: ["admin", "tracing"], view: tracing, tab: "admin" },
 ];
 
 export { readArgs };

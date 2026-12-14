@@ -34,6 +34,7 @@ type Server struct {
 
 	rates   rates
 	history history
+	traces  traces
 
 	// watermark is the memory high watermark setting changed by
 	// rabbitmqctl set_vm_memory_high_watermark, as {"relative": f} or
@@ -197,6 +198,7 @@ func (s *Server) routes(rt *router) {
 	rt.handle(get, "stomp/subscriptions", mgmt, s.handleSTOMPSubscriptions)
 	rt.handle(get, "amqp10/links", mgmt, s.handleAMQP10Links)
 	s.registerStreamRoutes(rt, mgmt)
+	s.traceRoutes(rt)
 }
 
 // withKind records whether a binding route's destination is a queue (q) or

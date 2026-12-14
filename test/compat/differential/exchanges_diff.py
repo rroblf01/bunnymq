@@ -11,6 +11,7 @@ import socket
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 import paho.mqtt.client as mqtt
@@ -422,6 +423,75 @@ def scenario_firehose(host):
     time.sleep(0.3)
     out["after_off"] = len(drain(ch, tq))
     c.close()
+    return out
+
+
+def raw_api(host, method, path):
+    r = urllib.request.Request(f"http://{host}:15672{path}", method=method)
+    r.add_header("Authorization", "Basic " + base64.b64encode(b"guest:guest").decode())
+    try:
+        with urllib.request.urlopen(r, timeout=10) as res:
+            return res.status, res.headers.get("Content-Type"), res.read().decode()
+    except urllib.error.HTTPError as e:
+        return e.code, e.headers.get("Content-Type"), e.read().decode()
+
+
+def trace_text(text):
+    """A text trace log without its times, addresses and node."""
+    text = re.sub(r"\d{4}-\d\d-\d\dT[\d:.]+[+-]\d\d:\d\d", "<time>", text)
+    return text
+
+
+def scenario_tracing_plugin(host):
+    """The rabbitmq_tracing plugin's /api/traces and /api/trace-files."""
+    setup(host)
+    out = {}
+    for f in api(host, "GET", "/api/trace-files")[1]:
+        api(host, "DELETE", "/api/trace-files/" + urllib.parse.quote(f["name"], safe=""))
+    put = lambda name, body, vh=VH: api(host, "PUT", f"/api/traces/{vh}/{name}", body)[0:2]
+    out["bad format"] = put("t", {"format": "xml", "pattern": "#"})
+    out["missing"] = put("t", {"format": "json"})
+    out["bad name"] = put("..%2Fx", {"format": "json", "pattern": "#"})
+    out["bad payload"] = put("t", {"format": "json", "pattern": "#", "max_payload_bytes": "x"})
+    out["no vhost"] = put("t", {"format": "json", "pattern": "#"}, "no-such-vhost")[0]
+    out["json"] = put("tj", {"format": "json", "pattern": "#", "max_payload_bytes": 5})
+    out["text"] = put("tt", {"format": "text", "pattern": "publish.#", "tracer_connection_username": "guest",
+                             "tracer_connection_password": "guest"})
+    # A refused PUT (bad credentials, or a name already tracing) leaves a
+    # broken trace behind in RabbitMQ, so this scenario avoids them.
+    out["tracing"] = api(host, "GET", f"/api/vhosts/{VH}")[1]["tracing"]
+    out["list"] = api(host, "GET", "/api/traces")
+    out["one"] = api(host, "GET", f"/api/traces/{VH}/tj")
+    out["node"] = api(host, "GET", f"/api/traces/node/rabbit@{host}/{VH}/tj")[0]
+    out["other node"] = api(host, "GET", "/api/traces/node/rabbit@nowhere")
+    out["missing trace"] = api(host, "GET", f"/api/traces/{VH}/zz")
+
+    c = connect(host)
+    ch = c.channel()
+    ch.queue_declare("tq", durable=True)
+    ch.basic_publish("", "tq", b"hello world", pika.BasicProperties(
+        content_type="text/plain", headers={"h": 1, "s": "v"}, delivery_mode=2, priority=3))
+    ch.basic_get("tq", auto_ack=True)
+    ch.basic_publish("", "tq", b"second", pika.BasicProperties(
+        message_id="m-2", correlation_id="c" * 30, app_id="app",
+        headers={"nested": {"a": [1, "x", {"deep": "y" * 40}], "b": True}, "long": "z" * 70, "n": 3}))
+    time.sleep(1)
+    c.close()
+
+    out["delete"] = [api(host, "DELETE", f"/api/traces/{VH}/{n}")[0] for n in ("tj", "tt", "tt")]
+    out["tracing after"] = api(host, "GET", f"/api/vhosts/{VH}")[1]["tracing"]
+    files = api(host, "GET", "/api/trace-files")[1]
+    out["files"] = sorted(f["name"] for f in files)
+    status, ctype, body = raw_api(host, "GET", "/api/trace-files/tj.log")
+    lines = [json.loads(l) for l in body.splitlines() if l]
+    for l in lines:
+        l["timestamp"] = "<time>"
+    out["tj.log"] = [status, ctype, lines]
+    status, ctype, body = raw_api(host, "GET", "/api/trace-files/tt.log")
+    out["tt.log"] = [status, ctype, trace_text(body)]
+    out["missing file"] = raw_api(host, "GET", "/api/trace-files/zz.log")[0]
+    out["unsafe file"] = raw_api(host, "GET", "/api/trace-files/..%2Fx")[0]
+    out["delete files"] = [raw_api(host, "DELETE", f"/api/trace-files/{n}")[0] for n in ("tj.log", "tt.log", "tt.log")]
     return out
 
 
