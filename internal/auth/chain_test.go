@@ -204,7 +204,9 @@ func TestCacheBackend(t *testing.T) {
 		return 200, "allow"
 	})
 	h := NewHTTPBackend(false, base+"/user", base+"/vhost", base+"/resource", base+"/topic", time.Second, 0)
-	c := NewCacheBackend(h, h, 50*time.Millisecond, false)
+	c := NewCacheBackend(h, h, time.Minute, false)
+	now := time.Now()
+	c.now = func() time.Time { return now }
 	s := newStore(t)
 	s.SetChain([]ChainEntry{{Authn: c, Authz: []Backend{c}}})
 
@@ -224,7 +226,7 @@ func TestCacheBackend(t *testing.T) {
 	if n := len(svc.take()); n != 11 {
 		t.Fatalf("%d requests, want 11", n)
 	}
-	time.Sleep(80 * time.Millisecond)
+	now = now.Add(time.Minute + time.Millisecond)
 	s.Login(LoginRequest{Username: "u", Password: "good"})
 	if n := len(svc.take()); n != 1 {
 		t.Fatalf("%d requests after expiry, want 1", n)

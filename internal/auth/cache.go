@@ -21,6 +21,7 @@ type CacheBackend struct {
 	CacheRefusals bool
 
 	salt    []byte
+	now     func() time.Time // the clock, replaced in tests
 	mu      sync.Mutex
 	entries map[string]cacheEntry
 }
@@ -46,7 +47,7 @@ func NewCacheBackend(authn, authz Backend, ttl time.Duration, cacheRefusals bool
 	salt := make([]byte, 32)
 	_, _ = rand.Read(salt)
 	return &CacheBackend{Authn: authn, Authz: authz, TTL: ttl, CacheRefusals: cacheRefusals,
-		salt: salt, entries: make(map[string]cacheEntry)}
+		salt: salt, now: time.Now, entries: make(map[string]cacheEntry)}
 }
 
 func (c *CacheBackend) Name() string { return "rabbit_auth_backend_cache" }
@@ -58,7 +59,7 @@ func (c *CacheBackend) get(key string) (any, bool) {
 	if !ok {
 		return nil, false
 	}
-	if time.Now().After(e.expires) {
+	if c.now().After(e.expires) {
 		delete(c.entries, key)
 		return nil, false
 	}
@@ -68,7 +69,7 @@ func (c *CacheBackend) get(key string) (any, bool) {
 func (c *CacheBackend) put(key string, value any) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	now := time.Now()
+	now := c.now()
 	if len(c.entries) > 10000 {
 		for k, e := range c.entries {
 			if now.After(e.expires) {
