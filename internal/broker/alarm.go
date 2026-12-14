@@ -155,18 +155,37 @@ func blockReason(memory, disk bool) string {
 	return ""
 }
 
-// monitor checks resident memory and free disk space every interval until
-// stop is closed.
+// Like RabbitMQ's disk monitor, the checks come sooner as free space nears
+// the limit: the delay is the time a fast disk would take to fill the
+// margin left, between minAlarmInterval and the monitor's interval.
+const (
+	minAlarmInterval = 100 * time.Millisecond
+	fastDiskRate     = 250 << 20 // bytes per second
+)
+
+// nextCheck returns the delay before the next check.
+func (a *Alarms) nextCheck(interval time.Duration) time.Duration {
+	free, limit := a.diskFree.Load(), a.diskLimit.Load()
+	if free == 0 || free <= limit {
+		return min(interval, minAlarmInterval*5)
+	}
+	d := time.Duration(float64(free-limit) / fastDiskRate * float64(time.Second))
+	return max(minAlarmInterval, min(d, interval))
+}
+
+// monitor checks resident memory and free disk space until stop is closed,
+// at most interval apart.
 func (a *Alarms) monitor(dir string, interval time.Duration, stop <-chan struct{}) {
-	t := time.NewTicker(interval)
+	t := time.NewTimer(0)
 	defer t.Stop()
 	for {
-		a.check(dir)
 		select {
 		case <-t.C:
 		case <-stop:
 			return
 		}
+		a.check(dir)
+		t.Reset(a.nextCheck(interval))
 	}
 }
 

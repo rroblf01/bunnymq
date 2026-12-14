@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"hash/crc32"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -470,5 +472,60 @@ func TestPagingStoreIsTemporary(t *testing.T) {
 	defer s2.Close()
 	if _, err := os.Stat(filepath.Join(dir, pagingDir)); !os.IsNotExist(err) {
 		t.Fatalf("paging directory survived a restart: %v", err)
+	}
+}
+
+// A full disk must neither confirm unwritten messages nor break the queue
+// for good: once there is room again, the buffered records are written,
+// their publishers confirmed, and new messages accepted.
+func TestQueueLogRecoversFromFullDisk(t *testing.T) {
+	s := newStore(t)
+	l, _ := open(t, s, false)
+	var full atomic.Bool
+	real := writeAt
+	writeAt = func(f *os.File, b []byte, off int64) (int, error) {
+		if full.Load() {
+			return 0, syscall.ENOSPC
+		}
+		return real(f, b, off)
+	}
+	t.Cleanup(func() { writeAt = real })
+
+	full.Store(true)
+	var confirmed atomic.Int32
+	if _, err := l.Append(entry(1, "accepted"), func() { confirmed.Add(1) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.commit(false); !errors.Is(err, syscall.ENOSPC) {
+		t.Fatalf("commit on a full disk: %v", err)
+	}
+	if confirmed.Load() != 0 {
+		t.Fatal("a message that was not written was confirmed")
+	}
+	if _, err := l.Append(entry(2, "refused"), nil); !errors.Is(err, syscall.ENOSPC) {
+		t.Fatalf("append on a full disk: %v", err)
+	}
+
+	full.Store(false)
+	deadline := time.Now().Add(5 * time.Second)
+	for confirmed.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if confirmed.Load() != 1 {
+		t.Fatal("the buffered message was not confirmed once the disk had room")
+	}
+	if _, err := l.Append(entry(3, "after"), nil); err != nil {
+		t.Fatalf("append after recovery: %v", err)
+	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_, entries := open(t, s, false)
+	var bodies []string
+	for _, e := range entries {
+		bodies = append(bodies, string(e.Message.Body))
+	}
+	if strings.Join(bodies, ",") != "accepted,after" {
+		t.Fatalf("recovered %v", bodies)
 	}
 }

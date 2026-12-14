@@ -51,3 +51,23 @@ func TestAlarmThrottle(t *testing.T) {
 		t.Fatal("a killed connection kept waiting")
 	}
 }
+
+func TestAlarmChecksComeSoonerNearTheDiskLimit(t *testing.T) {
+	a := newAlarms()
+	a.SetLimits(1<<30, 100<<20)
+	for _, c := range []struct {
+		free uint64
+		want time.Duration
+	}{
+		{10 << 30, time.Second},             // far away: the regular interval
+		{350 << 20, time.Second},            // 250 MiB margin: one second at 250 MiB/s
+		{150 << 20, 200 * time.Millisecond}, // 50 MiB margin
+		{101 << 20, minAlarmInterval},       // nearly there
+		{50 << 20, 500 * time.Millisecond},  // in alarm: checks to clear it
+	} {
+		a.diskFree.Store(c.free)
+		if got := a.nextCheck(time.Second); got != c.want {
+			t.Errorf("free %d MiB: next check in %v, want %v", c.free>>20, got, c.want)
+		}
+	}
+}

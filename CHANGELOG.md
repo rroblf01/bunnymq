@@ -2,6 +2,37 @@
 
 ## Unreleased
 
+### Fixed
+
+- A full disk no longer breaks a durable queue for good. A failed write was
+  remembered forever, so the queue refused every message even after its
+  consumers freed the disk. Without `sync_writes`, publishers could also be
+  confirmed for messages that were never written. Now the unwritten records
+  stay buffered and their confirms are held back. They are written, and
+  confirmed, as soon as there is room again. New publishes are refused only
+  while the disk is still full.
+- The disk alarm is checked more often as free space nears the limit, as in
+  RabbitMQ, so fast publishers are blocked before the disk fills. Before, it
+  was checked once a second.
+- Definitions exports leave out `"internal": false` on exchanges, as
+  RabbitMQ does. Internal exchanges are still exported, with
+  `"internal": true`. RabbitMQ leaves them out but keeps their bindings,
+  which makes its own export fail to import.
+
+### Added
+
+- `docs/migration.md`: how to move from RabbitMQ, either by draining the
+  queues first or without downtime with RabbitMQ's shovel. Every step is
+  rehearsed by `test/migration/run.sh` against RabbitMQ 4.3.8: definitions,
+  password hashes, policies, limits, the messages of classic and quorum
+  queues with their properties and order, and routing afterwards. It also
+  runs weekly in the `differential` workflow.
+- `test/soak/`: a soak test. It runs mixed load while the broker is killed
+  or restarted, then fills the disk up to the alarm and then completely, and
+  checks that no confirmed message is lost or corrupted and that memory stays
+  flat. Every container has CPU, memory and disk limits. The `soak` workflow
+  runs it for hours on a GitHub runner.
+
 ### Changed
 
 - The management UI uses the project's rabbit icon as its favicon

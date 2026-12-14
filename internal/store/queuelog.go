@@ -92,9 +92,13 @@ type QueueLog struct {
 	lastSync   time.Time
 	lastAcks   time.Time // when acknowledgement flags were last written
 	ackCount   int       // acknowledgements not yet written
-	err        error
+	err        error     // fatal: an fsync or flag write failed
+	werr       error     // the last write of buf failed (a full disk); retried
 	closed     bool
 }
+
+// writeAt writes to a segment file; tests replace it to simulate a full disk.
+var writeAt = func(f *os.File, b []byte, off int64) (int, error) { return f.WriteAt(b, off) }
 
 // OpenQueue opens or creates the message store of a durable queue and
 // returns its live messages in publication order. Only the first resident
@@ -258,6 +262,14 @@ func (l *QueueLog) rotateLocked(num uint32) error {
 		if err := l.writeBufferLocked(); err != nil {
 			return err
 		}
+	}
+	// Create the new segment before retiring the old one, so that a failure
+	// leaves the log as it was.
+	f, err := os.OpenFile(filepath.Join(l.dir, segmentName(num)), os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if l.active != nil {
 		old := l.active
 		if old.live <= 0 {
 			// Nothing in it needs to survive: no fsync, just delete it.
@@ -268,10 +280,6 @@ func (l *QueueLog) rotateLocked(num uint32) error {
 		} else if old.sync && l.syncWrites {
 			l.toSync = append(l.toSync, old)
 		}
-	}
-	f, err := os.OpenFile(filepath.Join(l.dir, segmentName(num)), os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
-	if err != nil {
-		return err
 	}
 	seg := &segment{num: num, f: f}
 	l.segs[num] = seg
@@ -285,7 +293,7 @@ func (l *QueueLog) writeBufferLocked() error {
 	if len(l.buf) == 0 {
 		return nil
 	}
-	if _, err := l.active.f.WriteAt(l.buf, l.bufStart); err != nil {
+	if _, err := writeAt(l.active.f, l.buf, l.bufStart); err != nil {
 		return err
 	}
 	l.bufStart += int64(len(l.buf))
@@ -318,6 +326,16 @@ func (l *QueueLog) append(e model.Entry, durable func(), flags byte) (uint64, er
 		l.mu.Unlock()
 		return 0, err
 	}
+	if l.werr != nil {
+		// The disk was full: accept new messages only once the records
+		// already accepted are written.
+		if err := l.writeBufferLocked(); err != nil {
+			l.werr = err
+			l.mu.Unlock()
+			return 0, err
+		}
+		l.werr = nil
+	}
 	start := len(l.buf)
 	buf, err := appendRecordFlags(l.buf, e, flags)
 	if err != nil {
@@ -331,7 +349,9 @@ func (l *QueueLog) append(e model.Entry, durable func(), flags byte) (uint64, er
 		rec := append([]byte(nil), buf[start:]...)
 		l.buf = buf[:start]
 		if err := l.rotateLocked(l.active.num + 1); err != nil {
-			l.err = err
+			if len(l.buf) > 0 {
+				l.werr = err
+			}
 			l.mu.Unlock()
 			return 0, err
 		}
@@ -348,7 +368,7 @@ func (l *QueueLog) append(e model.Entry, durable func(), flags byte) (uint64, er
 	}
 	if len(l.buf) >= maxBuffered {
 		if err := l.writeBufferLocked(); err != nil {
-			l.err = err
+			l.werr = err
 		}
 	}
 	l.mu.Unlock()
@@ -403,8 +423,13 @@ func (l *QueueLog) commitPending(force bool) (bool, error) {
 		l.mu.Unlock()
 		return false, nil
 	}
-	if err := l.writeBufferLocked(); err != nil && l.err == nil {
-		l.err = err
+	// A failed write (a full disk) keeps its records buffered and is
+	// retried by the next commit; their publishers are not confirmed
+	// before then.
+	if err := l.writeBufferLocked(); err != nil {
+		l.werr = err
+	} else {
+		l.werr = nil
 	}
 	// Acknowledgement flags are written in batches: most segments die
 	// (every message acknowledged) before the next batch and are deleted
@@ -421,7 +446,7 @@ func (l *QueueLog) commitPending(force bool) (bool, error) {
 		l.ackCount = 0
 		l.lastAcks = time.Now()
 	}
-	target := l.written
+	target := l.written - int64(len(l.buf)) // only what reached the file
 	unsynced := target > l.durable || len(l.toSync) > 0
 	needSync := l.syncWrites && unsynced &&
 		(force || len(l.waiters) > 0 || time.Since(l.lastSync) >= idleSyncInterval)
@@ -493,8 +518,12 @@ func (l *QueueLog) commitPending(force bool) (bool, error) {
 		}
 		l.waiters = append(l.waiters[:0], l.waiters[i:]...)
 	}
-	pending := len(l.dead) > 0 || l.ackCount > 0 || l.syncWrites && (l.written > l.durable || len(l.toSync) > 0)
+	pending := len(l.dead) > 0 || l.ackCount > 0 || l.werr != nil ||
+		l.syncWrites && (l.written > l.durable || len(l.toSync) > 0)
 	err := l.err
+	if err == nil {
+		err = l.werr
+	}
 	l.mu.Unlock()
 	for _, fn := range ready {
 		fn()

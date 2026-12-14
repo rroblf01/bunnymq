@@ -108,6 +108,14 @@ The management API shows such connections as `blocked` (`blocking` before
 they publish), and alarms appear in `/api/nodes`, the `rabbitmq_alarms_*`
 metrics, `rabbitmq-diagnostics alarms` and `status`.
 
+Checks come sooner as free space nears the limit (down to every 100 ms), as
+in RabbitMQ, so fast publishers are blocked before the disk fills. If the
+disk fills anyway, a durable queue keeps the messages it could not write in
+memory and does not confirm them. It refuses new ones, closing the channel
+with `INTERNAL_ERROR`. As soon as consumers free space, it writes the pending
+messages and confirms them. In the same situation RabbitMQ 4.3 takes the
+vhost down.
+
 The thresholds can be changed at runtime with
 `rabbitmqctl set_vm_memory_high_watermark <fraction> | absolute <size>` and
 `rabbitmqctl set_disk_free_limit <size> | mem_relative <fraction>`; a

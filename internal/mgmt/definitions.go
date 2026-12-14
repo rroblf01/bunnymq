@@ -117,7 +117,7 @@ type DefExchange struct {
 	Type       string      `json:"type"`
 	Durable    bool        `json:"durable"`
 	AutoDelete bool        `json:"auto_delete"`
-	Internal   bool        `json:"internal"`
+	Internal   bool        `json:"internal,omitempty"` // omitted when false, as RabbitMQ does
 	Arguments  model.Table `json:"arguments"`
 }
 

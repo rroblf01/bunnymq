@@ -376,6 +376,11 @@ Access follows RabbitMQ's user tags: a user needs `management`, `monitoring`,
 definitions need `administrator`; policy changes need `policymaker`. The
 default user is created with the `administrator` tag.
 
+Definitions exports use RabbitMQ's format. One difference: internal
+exchanges are exported, with `"internal": true`. RabbitMQ leaves them out but
+keeps their bindings, so its export cannot be imported back.
+[migration.md](migration.md) describes moving from RabbitMQ.
+
 Definitions import accepts RabbitMQ exports, including users hashed with
 `rabbit_password_hashing_sha256`, `_sha512` or `_md5`, their permissions,
 topic permissions and limits, and vhost limits (`vhost-limits` parameters and
