@@ -53,8 +53,9 @@ type channel struct {
 	// permCache holds the latest successful permission checks, as
 	// RabbitMQ's channels do, so that repeated operations do not query the
 	// authorization backend again.
-	permMu    sync.Mutex
-	permCache []string
+	permMu     sync.Mutex
+	permCache  []string
+	topicCache []string
 
 	mu         sync.Mutex
 	closed     bool
@@ -98,30 +99,42 @@ func newChannel(c *amqpConn, id uint16) *channel {
 	}
 }
 
+// clearPermCache forgets the cached checks, when the user's credentials
+// change.
+func (ch *channel) clearPermCache() {
+	ch.permMu.Lock()
+	ch.permCache, ch.topicCache = nil, nil
+	ch.permMu.Unlock()
+}
+
 // permCacheSize is RabbitMQ's MAX_PERMISSION_CACHE_SIZE.
 const permCacheSize = 12
 
 // The cache is kept for users of external backends only: checks of
 // internal users are cheap and see permission changes at once.
-func (ch *channel) cached(key string) bool {
+func (ch *channel) cached(key string) bool { return ch.inCache(&ch.permCache, key) }
+
+func (ch *channel) cache(key string) { ch.addCache(&ch.permCache, key) }
+
+func (ch *channel) inCache(list *[]string, key string) bool {
 	if ch.conn.srv.Broker.Auth().IsInternal(ch.conn.user) {
 		return false
 	}
 	ch.permMu.Lock()
 	defer ch.permMu.Unlock()
-	return slices.Contains(ch.permCache, key)
+	return slices.Contains(*list, key)
 }
 
-func (ch *channel) cache(key string) {
+func (ch *channel) addCache(list *[]string, key string) {
 	if ch.conn.srv.Broker.Auth().IsInternal(ch.conn.user) {
 		return
 	}
 	ch.permMu.Lock()
 	defer ch.permMu.Unlock()
-	if len(ch.permCache) >= permCacheSize {
-		ch.permCache = ch.permCache[:permCacheSize-1]
+	if len(*list) >= permCacheSize {
+		*list = (*list)[:permCacheSize-1]
 	}
-	ch.permCache = slices.Insert(ch.permCache, 0, key)
+	*list = slices.Insert(*list, 0, key)
 }
 
 // allowed checks an action (configure, write or read) on an exchange or
@@ -196,12 +209,12 @@ func (ch *channel) topicAllowed(exchange, key, action string) bool {
 		return true
 	}
 	ckey := "topic\x00" + exchange + "\x00" + key + "\x00" + action
-	if ch.cached(ckey) {
+	if ch.inCache(&ch.topicCache, ckey) {
 		return true
 	}
 	ok, berr := a.CheckTopic(c.user, c.vhostName, exchange, key, action, nil)
 	if ok {
-		ch.cache(ckey)
+		ch.addCache(&ch.topicCache, ckey)
 		return true
 	}
 	msg := fmt.Sprintf("%s access to topic '%s' in exchange '%s' in vhost '%s' refused for user '%s'", action, key, exchange, c.vhostName, c.user)

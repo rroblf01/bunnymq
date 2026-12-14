@@ -137,6 +137,8 @@ func applyAuthKey(cfg *Config, key, value string) (bool, error) {
 		default:
 			cfg.warn("unsupported setting %s ignored", key)
 		}
+	case strings.HasPrefix(key, "auth_oauth2."):
+		return true, applyOAuth2Key(cfg, key, value)
 	case strings.HasPrefix(key, "auth_cache."):
 		c := &cfg.AuthCache
 		switch strings.TrimPrefix(key, "auth_cache.") {
@@ -227,4 +229,183 @@ func checkAuthBackends(cfg *Config) {
 		cfg.warn("no usable authentication backend; using the internal backend")
 	}
 	cfg.AuthBackends = kept
+}
+
+// AuthOAuth2 is the auth_oauth2 section of the OAuth 2 backend plugin, as
+// read from rabbitmq.conf; unset values are nil or empty.
+type AuthOAuth2 struct {
+	OAuth2ResourceServer
+	DefaultKey string `json:"default_key"`
+	// SigningKeys are PEM files by key id.
+	SigningKeys map[string]string `json:"signing_keys"`
+	JWKSURI     string            `json:"jwks_uri"`
+	Issuer      string            `json:"issuer"`
+	// DiscoveryPath and DiscoveryParams build the OpenID discovery URL.
+	DiscoveryPath   string      `json:"discovery_endpoint_path"`
+	DiscoveryParams [][2]string `json:"discovery_endpoint_params"`
+	Algorithms      []string    `json:"algorithms"`
+	// HTTPSCACertFile and HTTPSVerify configure downloads of keys.
+	HTTPSCACertFile string `json:"https_cacertfile"`
+	HTTPSVerifyNone bool   `json:"https_verify_none"`
+	// ResourceServers are auth_oauth2.resource_servers.<name>.
+	ResourceServers map[string]*OAuth2ResourceServer `json:"resource_servers"`
+}
+
+// OAuth2ResourceServer holds the settings of a resource server.
+type OAuth2ResourceServer struct {
+	ID                      string              `json:"id"`
+	ScopePrefix             *string             `json:"scope_prefix"`
+	AdditionalScopesKey     *string             `json:"additional_scopes_key"`
+	PreferredUsernameClaims map[string]string   `json:"preferred_username_claims"`
+	VerifyAud               *bool               `json:"verify_aud"`
+	RequireExp              *bool               `json:"require_exp"`
+	ScopeAliases            map[string][]string `json:"scope_aliases"`
+	aliasIndex              map[string][2]string
+}
+
+// UsernameClaims returns the preferred username claims in order, nil when
+// none is set.
+func (r *OAuth2ResourceServer) UsernameClaims() []string {
+	keys := make([]string, 0, len(r.PreferredUsernameClaims))
+	for k := range r.PreferredUsernameClaims {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		a, errA := strconv.Atoi(keys[i])
+		b, errB := strconv.Atoi(keys[j])
+		if errA == nil && errB == nil {
+			return a < b
+		}
+		return keys[i] < keys[j]
+	})
+	var out []string
+	for _, k := range keys {
+		out = append(out, r.PreferredUsernameClaims[k])
+	}
+	return out
+}
+
+// applyResourceServerKey sets one resource server setting; key is relative
+// to the server.
+func (r *OAuth2ResourceServer) apply(cfg *Config, full, key, value string) error {
+	boolean := func() (*bool, error) {
+		b, err := strconv.ParseBool(value)
+		if err != nil {
+			return nil, fmt.Errorf("invalid boolean %q", value)
+		}
+		return &b, nil
+	}
+	var err error
+	switch {
+	case key == "id", key == "resource_server_id":
+		r.ID = value
+	case key == "scope_prefix":
+		r.ScopePrefix = &value
+	case key == "additional_scopes_key":
+		r.AdditionalScopesKey = &value
+	case key == "verify_aud":
+		r.VerifyAud, err = boolean()
+	case key == "require_exp":
+		r.RequireExp, err = boolean()
+	case key == "preferred_username_claims":
+		if r.PreferredUsernameClaims == nil {
+			r.PreferredUsernameClaims = map[string]string{}
+		}
+		r.PreferredUsernameClaims[""] = value
+	case strings.HasPrefix(key, "preferred_username_claims."):
+		if r.PreferredUsernameClaims == nil {
+			r.PreferredUsernameClaims = map[string]string{}
+		}
+		r.PreferredUsernameClaims[strings.TrimPrefix(key, "preferred_username_claims.")] = value
+	case strings.HasPrefix(key, "scope_aliases."):
+		if r.ScopeAliases == nil {
+			r.ScopeAliases = map[string][]string{}
+		}
+		rest := strings.TrimPrefix(key, "scope_aliases.")
+		if idx, attr, ok := strings.Cut(rest, "."); ok && (attr == "alias" || attr == "scope") {
+			if r.aliasIndex == nil {
+				r.aliasIndex = map[string][2]string{}
+			}
+			e := r.aliasIndex[idx]
+			if attr == "alias" {
+				e[0] = value
+			} else {
+				e[1] = value
+			}
+			r.aliasIndex[idx] = e
+			if e[0] != "" && e[1] != "" {
+				r.ScopeAliases[e[0]] = strings.Fields(e[1])
+			}
+		} else {
+			r.ScopeAliases[rest] = strings.Fields(value)
+		}
+	case key == "resource_server_type", key == "oauth_provider_id":
+		cfg.warn("unsupported setting %s ignored (rich authorization requests and multiple OAuth providers are not supported)", full)
+	default:
+		return errUnknownOAuth2Key
+	}
+	return err
+}
+
+var errUnknownOAuth2Key = fmt.Errorf("unknown key")
+
+func applyOAuth2Key(cfg *Config, key, value string) error {
+	o := &cfg.AuthOAuth2
+	rest := strings.TrimPrefix(key, "auth_oauth2.")
+	if name, sub, ok := strings.Cut(strings.TrimPrefix(rest, "resource_servers."), "."); ok && strings.HasPrefix(rest, "resource_servers.") {
+		if o.ResourceServers == nil {
+			o.ResourceServers = map[string]*OAuth2ResourceServer{}
+		}
+		rs := o.ResourceServers[name]
+		if rs == nil {
+			rs = &OAuth2ResourceServer{}
+			o.ResourceServers[name] = rs
+		}
+		if err := rs.apply(cfg, key, sub, value); err != nil {
+			if err == errUnknownOAuth2Key {
+				cfg.warn("unsupported setting %s ignored", key)
+				return nil
+			}
+			return err
+		}
+		return nil
+	}
+	switch {
+	case rest == "default_key":
+		o.DefaultKey = value
+	case strings.HasPrefix(rest, "signing_keys."):
+		if o.SigningKeys == nil {
+			o.SigningKeys = map[string]string{}
+		}
+		o.SigningKeys[strings.TrimPrefix(rest, "signing_keys.")] = value
+	case rest == "jwks_uri", rest == "jwks_url":
+		o.JWKSURI = value
+	case rest == "issuer":
+		o.Issuer = value
+	case rest == "discovery_endpoint_path":
+		o.DiscoveryPath = value
+	case strings.HasPrefix(rest, "discovery_endpoint_params."):
+		o.DiscoveryParams = append(o.DiscoveryParams, [2]string{strings.TrimPrefix(rest, "discovery_endpoint_params."), value})
+	case strings.HasPrefix(rest, "algorithms."):
+		o.Algorithms = append(o.Algorithms, value)
+	case rest == "https.cacertfile":
+		o.HTTPSCACertFile = value
+	case rest == "https.verify", rest == "https.peer_verification":
+		o.HTTPSVerifyNone = value == "verify_none"
+	case strings.HasPrefix(rest, "https."), rest == "token_endpoint", rest == "authorization_endpoint",
+		rest == "end_session_endpoint", strings.HasPrefix(rest, "discovery."):
+		// TLS details beyond the CA, and endpoints used only by the
+		// management UI's login flow.
+	case strings.HasPrefix(rest, "oauth_providers."), rest == "default_oauth_provider":
+		cfg.warn("unsupported setting %s ignored (multiple OAuth providers are not supported)", key)
+	default:
+		if err := o.OAuth2ResourceServer.apply(cfg, key, rest, value); err != nil {
+			if err == errUnknownOAuth2Key {
+				cfg.warn("unsupported setting %s ignored", key)
+				return nil
+			}
+			return err
+		}
+	}
+	return nil
 }

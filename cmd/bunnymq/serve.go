@@ -12,6 +12,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -85,7 +86,7 @@ func authChain(cfg *config.Config, au *auth.Store) []auth.ChainEntry {
 	if len(cfg.AuthBackends) == 0 {
 		return nil
 	}
-	var httpBackend auth.Backend
+	var httpBackend, oauthBackend auth.Backend
 	backend := func(name string) auth.Backend {
 		switch name {
 		case "http":
@@ -97,6 +98,16 @@ func authChain(cfg *config.Config, au *auth.Store) []auth.ChainEntry {
 			return httpBackend
 		case "internal":
 			return au.Internal()
+		case "oauth2":
+			if oauthBackend == nil {
+				b, err := oauth2Backend(&cfg.AuthOAuth2)
+				if err != nil {
+					slog.Error("cannot configure the OAuth 2 backend", "error", err)
+					return nil
+				}
+				oauthBackend = b
+			}
+			return oauthBackend
 		}
 		return nil
 	}
@@ -137,6 +148,113 @@ func authChain(cfg *config.Config, au *auth.Store) []auth.ChainEntry {
 		chain = append(chain, auth.ChainEntry{Authn: authn, Authz: []auth.Backend{authz}})
 	}
 	return chain
+}
+
+// oauth2Backend builds the OAuth 2 backend from auth_oauth2.*.
+func oauth2Backend(c *config.AuthOAuth2) (*auth.OAuth2Backend, error) {
+	keys := map[string]any{}
+	for kid, path := range c.SigningKeys {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("signing key %s: %w", kid, err)
+		}
+		k, err := auth.ParsePEMKey(data)
+		if err != nil {
+			return nil, fmt.Errorf("signing key %s: %w", kid, err)
+		}
+		keys[kid] = k
+	}
+	o := auth.NewOAuth2Backend(keys)
+	o.DefaultKey, o.Algorithms, o.JWKSURI = c.DefaultKey, c.Algorithms, c.JWKSURI
+	if c.Issuer != "" && c.JWKSURI == "" {
+		u, err := url.Parse(c.Issuer)
+		if err != nil {
+			return nil, fmt.Errorf("issuer: %w", err)
+		}
+		p := c.DiscoveryPath
+		if p == "" {
+			p = "/.well-known/openid-configuration"
+		}
+		if !strings.HasPrefix(p, "/") {
+			p = "/" + p
+		}
+		u.Path = strings.TrimSuffix(u.Path, "/") + p
+		if len(c.DiscoveryParams) > 0 {
+			q := url.Values{}
+			for _, kv := range c.DiscoveryParams {
+				q.Add(kv[0], kv[1])
+			}
+			u.RawQuery = q.Encode()
+		}
+		o.DiscoveryURL = u.String()
+	}
+	if c.HTTPSCACertFile != "" || c.HTTPSVerifyNone {
+		tc := &tls.Config{InsecureSkipVerify: c.HTTPSVerifyNone}
+		if c.HTTPSCACertFile != "" {
+			pem, err := os.ReadFile(c.HTTPSCACertFile)
+			if err != nil {
+				return nil, fmt.Errorf("https.cacertfile: %w", err)
+			}
+			tc.RootCAs = x509.NewCertPool()
+			tc.RootCAs.AppendCertsFromPEM(pem)
+		}
+		o.Client = &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{TLSClientConfig: tc}}
+	}
+	root := &c.OAuth2ResourceServer
+	bval := func(p *bool, def bool) bool {
+		if p == nil {
+			return def
+		}
+		return *p
+	}
+	claims := func(r *config.OAuth2ResourceServer, def []string) []string {
+		if cl := r.UsernameClaims(); cl != nil {
+			return cl
+		}
+		return def
+	}
+	o.Root = auth.ResourceServer{
+		ID: root.ID, VerifyAud: bval(root.VerifyAud, true), RequireExp: bval(root.RequireExp, true),
+		PreferredUsernameClaims: claims(root, []string{"sub", "client_id"}), ScopeAliases: root.ScopeAliases,
+	}
+	if root.AdditionalScopesKey != nil {
+		o.Root.AdditionalScopesKey = *root.AdditionalScopesKey
+	}
+	switch {
+	case root.ScopePrefix != nil:
+		o.Root.ScopePrefix = root.ScopePrefix
+	case root.ID != "":
+		p := root.ID + "."
+		o.Root.ScopePrefix = &p
+	}
+	for name, r := range c.ResourceServers {
+		id := r.ID
+		if id == "" {
+			id = name
+		}
+		rs := auth.ResourceServer{
+			ID: id, VerifyAud: bval(r.VerifyAud, o.Root.VerifyAud), RequireExp: bval(r.RequireExp, o.Root.RequireExp),
+			PreferredUsernameClaims: claims(r, o.Root.PreferredUsernameClaims), ScopeAliases: r.ScopeAliases,
+			AdditionalScopesKey: o.Root.AdditionalScopesKey,
+		}
+		if rs.ScopeAliases == nil {
+			rs.ScopeAliases = o.Root.ScopeAliases
+		}
+		if r.AdditionalScopesKey != nil {
+			rs.AdditionalScopesKey = *r.AdditionalScopesKey
+		}
+		switch {
+		case r.ScopePrefix != nil:
+			rs.ScopePrefix = r.ScopePrefix
+		case root.ScopePrefix != nil:
+			rs.ScopePrefix = root.ScopePrefix
+		default:
+			p := id + "."
+			rs.ScopePrefix = &p
+		}
+		o.Servers[id] = rs
+	}
+	return o, nil
 }
 
 // openBroker opens the data directory, users and broker core.

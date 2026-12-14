@@ -143,6 +143,68 @@ type amqpConn struct {
 	clientPropKeys []string
 	mechanism      string
 	pid            string
+
+	// expiry closes the connection when the user's credentials (an OAuth 2
+	// token) expire.
+	expiryMu sync.Mutex
+	expiry   *time.Timer
+}
+
+// startExpiryTimer (re)arms the credential expiry timer, as RabbitMQ's
+// maybe_start_credential_expiry_timer.
+func (c *amqpConn) startExpiryTimer() {
+	c.expiryMu.Lock()
+	defer c.expiryMu.Unlock()
+	if c.expiry != nil {
+		c.expiry.Stop()
+		c.expiry = nil
+	}
+	at := c.srv.Broker.Auth().Expiry(c.user)
+	if at.IsZero() {
+		return
+	}
+	c.expiry = time.AfterFunc(max(0, time.Until(at)), func() {
+		select {
+		case <-c.done:
+		default:
+			c.forceClose("credential expired")
+		}
+	})
+}
+
+func (c *amqpConn) vhostRefusal(berr *auth.BackendError) string {
+	msg := "access to vhost '" + c.vhostName + "' refused for user '" + c.user + "'"
+	if berr != nil {
+		msg = berr.Describe(msg, 0)
+	}
+	return msg
+}
+
+// updateSecret handles connection.update-secret.
+func (c *amqpConn) updateSecret(secret string) bool {
+	a := c.srv.Broker.Auth()
+	if err := a.UpdateSecret(c.user, secret); err != nil {
+		text := "Secret update failed"
+		if errors.Is(err, auth.ErrSecretRefused) {
+			text = "New secret was refused by one of the backends"
+		}
+		c.protocolError(ReplyNotAllowed, text)
+		return false
+	}
+	if ok, berr := a.CheckVHostFrom(c.user, c.vhostName, c.nc.RemoteAddr(), nil); !ok {
+		c.protocolError(ReplyNotAllowed, c.vhostRefusal(berr))
+		return false
+	}
+	c.chMu.Lock()
+	for _, ch := range c.channels {
+		ch.clearPermCache()
+	}
+	c.chMu.Unlock()
+	if err := c.writeDirect(EncodeFrame(FrameMethod, 0, EncodeMethod(ClassConnection, ConnectionUpdateSecretOk, nil))); err != nil {
+		return false
+	}
+	c.startExpiryTimer()
+	return true
 }
 
 // forceClose closes the connection from the server side, as the management
@@ -299,8 +361,8 @@ func (c *amqpConn) handshake() error {
 	if !ok {
 		return &authError{code: ReplyNotAllowed, text: "NOT_ALLOWED - vhost " + c.vhostName + " not found"}
 	}
-	if !c.srv.Broker.Auth().HasVHostFrom(c.user, c.vhostName, c.nc.RemoteAddr(), nil) {
-		return &authError{code: ReplyNotAllowed, text: "NOT_ALLOWED - access to vhost '" + c.vhostName + "' refused for user '" + c.user + "'"}
+	if ok, berr := c.srv.Broker.Auth().CheckVHostFrom(c.user, c.vhostName, c.nc.RemoteAddr(), nil); !ok {
+		return &authError{code: ReplyNotAllowed, text: "NOT_ALLOWED - " + c.vhostRefusal(berr)}
 	}
 	c.vhost = v
 
@@ -330,6 +392,7 @@ func (c *amqpConn) handshake() error {
 	}
 	c.id = id
 	c.emitConnectionCreated()
+	c.startExpiryTimer()
 
 	// connection.open-ok
 	w := NewWriter()
@@ -650,6 +713,14 @@ func (c *amqpConn) handleConnectionFrame(f *Frame) bool {
 		return false
 	case ConnectionBlocked, ConnectionUnblocked:
 		return true
+	case ConnectionUpdateSecret:
+		secret := r.LongStr()
+		_ = r.ShortStr() // reason
+		if r.Err() != nil {
+			c.protocolError(ReplySyntaxError, r.Err().Error())
+			return false
+		}
+		return c.updateSecret(string(secret))
 	default:
 		c.protocolError(ReplyCommandInvalid, "unexpected connection method")
 		return false
@@ -725,6 +796,11 @@ func (c *amqpConn) sendAndClose(frames ...[]byte) {
 func (c *amqpConn) close() {
 	c.once.Do(func() {
 		close(c.done)
+		c.expiryMu.Lock()
+		if c.expiry != nil {
+			c.expiry.Stop()
+		}
+		c.expiryMu.Unlock()
 		c.chMu.Lock()
 		chs := make([]*channel, 0, len(c.channels))
 		for _, ch := range c.channels {

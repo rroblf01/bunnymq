@@ -214,6 +214,21 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			return
 		}
 		u, p, ok := r.BasicAuth()
+		if h := r.Header.Get("Authorization"); len(h) >= 6 && strings.EqualFold(h[:6], "bearer") {
+			// An OAuth 2 token, passed to the backends as the password.
+			u, p = "", strings.TrimSpace(h[6:])
+			if p == "" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			ok = true
+		}
+		if !ok && r.Header.Get("Authorization") == "" {
+			// No credentials: a challenge without a body, as RabbitMQ.
+			w.Header().Set("WWW-Authenticate", `Basic realm="RabbitMQ Management"`)
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
 		if ok {
 			u, ok = s.Broker.Auth().Login(auth.LoginRequest{Username: u, Password: p, Remote: remoteAddr(r.RemoteAddr)})
 		}

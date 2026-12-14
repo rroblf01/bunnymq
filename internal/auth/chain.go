@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"time"
 )
 
 // Authentication and authorization backends, as RabbitMQ's auth_backends:
@@ -161,6 +162,68 @@ func (s *Store) identity(name string) *Identity {
 	return s.identities[name]
 }
 
+// refresher is implemented by backends whose credentials expire and can be
+// replaced on an open connection (OAuth 2 tokens).
+type refresher interface {
+	Expiry(id *Identity) time.Time
+	Update(id *Identity, secret string) (state any, tags []string, err error)
+}
+
+// Expiry returns when a user's credentials expire, or the zero time.
+func (s *Store) Expiry(username string) time.Time {
+	id := s.identity(username)
+	if id == nil {
+		return time.Time{}
+	}
+	var at time.Time
+	for _, z := range id.Authz {
+		if r, ok := z.(refresher); ok {
+			if t := r.Expiry(id); !t.IsZero() && (at.IsZero() || t.Before(at)) {
+				at = t
+			}
+		}
+	}
+	return at
+}
+
+// ErrSecretRefused is UpdateSecret's error when a backend refuses the new
+// secret.
+var ErrSecretRefused = errors.New("New secret was refused by one of the backends")
+
+// UpdateSecret replaces the secret (token) of a user whose credentials
+// expire, as RabbitMQ's update_state. Users without expiring credentials
+// are left alone.
+func (s *Store) UpdateSecret(username, secret string) error {
+	id := s.identity(username)
+	if id == nil {
+		return nil
+	}
+	next := *id
+	refreshed := false
+	var tags []string
+	for _, z := range id.Authz {
+		r, ok := z.(refresher)
+		if !ok || r.Expiry(id).IsZero() {
+			continue
+		}
+		st, t, err := r.Update(id, secret)
+		if err == ErrRefused {
+			return ErrSecretRefused
+		}
+		if err != nil {
+			return err
+		}
+		next.State = st
+		tags = append(tags, t...)
+		refreshed = true
+	}
+	if refreshed {
+		next.Tags = tags
+		s.remember(&next)
+	}
+	return nil
+}
+
 // IsInternal reports whether a user was authenticated by the internal
 // backend.
 func (s *Store) IsInternal(name string) bool { return s.identity(name) == nil }
@@ -189,9 +252,15 @@ func (s *Store) HasVHost(username, vhost string) bool {
 // HasVHostFrom reports whether a user connecting from remote may access a
 // virtual host; ctx is the connection's context for the backends.
 func (s *Store) HasVHostFrom(username, vhost string, remote net.Addr, ctx [][2]string) bool {
+	ok, _ := s.CheckVHostFrom(username, vhost, remote, ctx)
+	return ok
+}
+
+// CheckVHostFrom is HasVHostFrom, also returning a backend error.
+func (s *Store) CheckVHostFrom(username, vhost string, remote net.Addr, ctx [][2]string) (bool, *BackendError) {
 	id := s.identity(username)
 	if id == nil {
-		return s.hasVHostInternal(username, vhost)
+		return s.hasVHostInternal(username, vhost), nil
 	}
 	ip := "unknown"
 	if remote != nil {
@@ -200,11 +269,15 @@ func (s *Store) HasVHostFrom(username, vhost string, remote net.Addr, ctx [][2]s
 		}
 	}
 	for _, z := range id.Authz {
-		if ok, err := z.VHost(id, vhost, ip, ctx); err != nil || !ok {
-			return false
+		ok, err := z.VHost(id, vhost, ip, ctx)
+		if err != nil {
+			return false, &BackendError{Backend: z.Name(), Err: err}
+		}
+		if !ok {
+			return false, nil
 		}
 	}
-	return true
+	return true, nil
 }
 
 // Can checks an action (configure, write or read) on a resource (a queue

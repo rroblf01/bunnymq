@@ -95,6 +95,65 @@ services:
       BROKER_B: rabbitmq-auth
       AUTHSERVER: authserver
 
+  # OAuth 2 (oauth-diff): both brokers trust the same signing keys, written
+  # by oauthkeys to a shared volume; the test signs its tokens with them.
+  oauthkeys:
+    build:
+      context: .
+      dockerfile: oauth.Dockerfile
+    command: ["python", "/genkeys.py"]
+    volumes:
+      - oauth-keys:/keys
+
+  bunnymq-oauth:
+    image: bunnymq:compat
+    hostname: bunnymq-oauth
+    depends_on:
+      oauthkeys:
+        condition: service_completed_successfully
+    volumes:
+      - ./oauth/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+      - ./oauth/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
+      - oauth-keys:/etc/rabbitmq/oauth:ro
+    healthcheck:
+      test: rabbitmq-diagnostics -q ping
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  rabbitmq-oauth:
+    image: rabbitmq:4.3.8-management
+    hostname: rabbitmq-oauth
+    depends_on:
+      oauthkeys:
+        condition: service_completed_successfully
+    volumes:
+      - ./oauth/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+      - ./oauth/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
+      - oauth-keys:/etc/rabbitmq/oauth:ro
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 10s
+      retries: 20
+      start_period: 20s
+
+  oauth-diff:
+    build:
+      context: .
+      dockerfile: oauth.Dockerfile
+    volumes:
+      - ./oauth_diff.py:/oauth_diff.py:ro
+      - oauth-keys:/keys:ro
+    depends_on:
+      bunnymq-oauth:
+        condition: service_healthy
+      rabbitmq-oauth:
+        condition: service_healthy
+    environment:
+      BROKER_A: bunnymq-oauth
+      BROKER_B: rabbitmq-oauth
+
   pika-diff:
     build:
       context: .
@@ -250,3 +309,6 @@ services:
     environment:
       BROKER_A: bunnymq
       BROKER_B: rabbitmq
+
+volumes:
+  oauth-keys:
