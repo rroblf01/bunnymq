@@ -19,7 +19,8 @@ import (
 type session struct {
 	c       *conn
 	channel uint16
-	ending  bool // ended with an error, waiting for the client's end
+	pid     string // names the session in events
+	ending  bool   // ended with an error, waiting for the client's end
 
 	links map[uint32]*link // by handle
 	pairs map[string]*mgmtPair
@@ -124,6 +125,7 @@ func (s *session) releaseLink(l *link) {
 	}
 	if consumer != nil && q != nil {
 		q.RemoveConsumer(consumer)
+		s.emitConsumer(false, l)
 		for _, id := range ids {
 			q.Requeue(consumer, id)
 		}
@@ -408,6 +410,7 @@ func (s *session) attachConsumer(f *frame, l *link) *amqpError {
 		s.refuseAttach(f, brokerError(err))
 		return nil
 	}
+	s.emitConsumer(true, l)
 	s.links[l.handle] = l
 	sndSettle := uint8(0)
 	if l.settled {

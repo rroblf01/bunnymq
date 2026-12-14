@@ -185,6 +185,7 @@ func (s *Server) handleUserLimitPut(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, err.Error())
 		return
 	}
+	s.Broker.Emit("user.limits.set", actor(r), model.Table{"name": "limits", "username": user, name: n})
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -193,6 +194,7 @@ func (s *Server) handleUserLimitDelete(w http.ResponseWriter, r *http.Request) {
 		notFoundError(w, "Not Found")
 		return
 	}
+	s.Broker.Emit("user.limits.cleared", actor(r), model.Table{"name": "limits", "username": r.PathValue("user")})
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -294,6 +296,9 @@ func (s *Server) handleTopicPermissionPut(w http.ResponseWriter, r *http.Request
 		badRequest(w, err.Error())
 		return
 	}
+	s.Broker.Emit("topic.permission.created", actor(r), model.Table{
+		"user": user, "vhost": p.VHost, "exchange": p.Exchange, "write": p.Write, "read": p.Read,
+	})
 	if existed {
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -346,5 +351,6 @@ func (s *Server) handleTopicPermissionDelete(w http.ResponseWriter, r *http.Requ
 		notFoundError(w, "Not Found")
 		return
 	}
+	s.Broker.Emit("topic.permission.deleted", actor(r), model.Table{"user": user, "vhost": vhost})
 	w.WriteHeader(http.StatusNoContent)
 }

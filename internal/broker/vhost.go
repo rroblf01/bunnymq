@@ -245,7 +245,7 @@ func (v *VHost) deleteExchange(actor, name string, ifUnused bool) *Error {
 	}
 	v.mu.RUnlock()
 	for _, other := range all {
-		if other.removeDestination(nil, e) {
+		if len(other.removeDestination(nil, e)) > 0 {
 			v.maybeAutoDeleteExchange(other)
 		}
 	}
@@ -396,8 +396,13 @@ func (v *VHost) deleteQueue(actor, name string, ifUnused, ifEmpty bool) *Error {
 		exchanges = append(exchanges, e)
 	}
 	v.mu.RUnlock()
+	slices.SortFunc(exchanges, func(x, y *Exchange) int { return strings.Compare(x.Name, y.Name) })
 	for _, e := range exchanges {
-		if e.removeDestination(q, nil) {
+		if removed := e.removeDestination(q, nil); len(removed) > 0 {
+			// RabbitMQ reports the bindings removed with the queue.
+			for _, b := range removed {
+				v.emitBinding("binding.deleted", InternalActor, e, b)
+			}
 			v.maybeAutoDeleteExchange(e)
 		}
 	}
@@ -560,7 +565,7 @@ func (v *VHost) deleteExchangeIfAuto(e *Exchange) {
 	}
 	v.mu.RUnlock()
 	for _, other := range all {
-		if other.removeDestination(nil, e) {
+		if len(other.removeDestination(nil, e)) > 0 {
 			v.maybeAutoDeleteExchange(other)
 		}
 	}

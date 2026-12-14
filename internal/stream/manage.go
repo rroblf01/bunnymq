@@ -85,7 +85,7 @@ func (c *conn) declareStream(name string, args model.Table, code uint16) uint16 
 		}
 		return codePreconditionFailed
 	}
-	if _, err := c.v.DeclareQueue(name, false, true, false, false, args, ""); err != nil {
+	if _, err := c.v.As(c.user).DeclareQueue(name, false, true, false, false, args, ""); err != nil {
 		return errorCode(err)
 	}
 	return codeOK
@@ -101,7 +101,7 @@ func (c *conn) deleteStream(corr uint32, r *reader) {
 		c.respond(cmdDelete, corr, codeAccessRefused)
 		return
 	}
-	if err := c.v.DeleteQueue(name, false, false); err != nil {
+	if err := c.v.As(c.user).DeleteQueue(name, false, false); err != nil {
 		c.respond(cmdDelete, corr, codeStreamDoesNotExist)
 		return
 	}
@@ -312,15 +312,15 @@ func (c *conn) declareSuperStream(name string, parts, keys []string, args model.
 		args["x-queue-leader-locator"] = "balanced"
 	}
 	for _, p := range parts {
-		if _, err := c.v.DeclareQueue(p, false, true, false, false, cloneTable(args), ""); err != nil {
+		if _, err := c.v.As(c.user).DeclareQueue(p, false, true, false, false, cloneTable(args), ""); err != nil {
 			return errorCode(err)
 		}
 	}
-	if _, err := c.v.DeclareExchange(name, "direct", false, true, false, false, model.Table{"x-super-stream": true}); err != nil {
+	if _, err := c.v.As(c.user).DeclareExchange(name, "direct", false, true, false, false, model.Table{"x-super-stream": true}); err != nil {
 		return errorCode(err)
 	}
 	for i, p := range parts {
-		if err := c.v.BindQueue(p, name, keys[i], model.Table{"x-stream-partition-order": int64(i)}); err != nil {
+		if err := c.v.As(c.user).BindQueue(p, name, keys[i], model.Table{"x-stream-partition-order": int64(i)}); err != nil {
 			return errorCode(err)
 		}
 	}
@@ -344,10 +344,10 @@ func (c *conn) deleteSuperStream(corr uint32, r *reader) {
 			return
 		}
 	}
-	_ = c.v.DeleteExchange(name, false)
+	_ = c.v.As(c.user).DeleteExchange(name, false)
 	for _, p := range parts {
 		if _, ok := c.stream(p); ok {
-			_ = c.v.DeleteQueue(p, false, false)
+			_ = c.v.As(c.user).DeleteQueue(p, false, false)
 		}
 	}
 	c.respond(cmdDeleteSuperStream, corr, codeOK)

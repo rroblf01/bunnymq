@@ -86,6 +86,9 @@ type conn struct {
 	deliverV2 bool
 	props     map[string]string
 
+	pid         string
+	connectedAt time.Time
+
 	mu         sync.Mutex
 	publishers map[uint8]*publisher
 	subs       map[uint8]*subscription
@@ -148,6 +151,9 @@ func (c *conn) close() {
 		c.subs = map[uint8]*subscription{}
 		c.publishers = map[uint8]*publisher{}
 		c.mu.Unlock()
+		if c.connID != 0 {
+			c.emitConnectionClosed()
+		}
 		for _, s := range subs {
 			c.removeSubscription(s)
 		}
@@ -356,6 +362,7 @@ func (c *conn) handshake() bool {
 				if !ok {
 					code = codeAuthenticationFailure
 				}
+				c.emitAuthentication(ok, user, mechanism)
 				user = name
 			}
 			w := reply(cmdSaslAuthenticate, corr)
@@ -396,6 +403,8 @@ func (c *conn) handshake() bool {
 				return false
 			}
 			c.connID = id
+			c.pid, c.connectedAt = c.srv.Broker.NewPid(), time.Now()
+			c.emitConnectionCreated(mechanism)
 			w := reply(cmdOpen, corr)
 			w.u16(codeOK)
 			w.strMap(map[string]string{

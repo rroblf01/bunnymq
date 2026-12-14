@@ -931,16 +931,18 @@ func (s *Server) putPolicy(w http.ResponseWriter, r *http.Request, operator bool
 		brokerError(w, err)
 		return
 	}
-	if !operator {
-		applyTo := p.ApplyTo
-		if applyTo == "" {
-			applyTo = "all"
-		}
-		s.Broker.Emit("policy.set", actor(r), model.Table{
-			"name": p.Name, "vhost": v.Name, "pattern": p.Pattern, "apply-to": applyTo,
-			"priority": int32(p.Priority), "definition": p.Definition,
-		})
+	applyTo := p.ApplyTo
+	if applyTo == "" {
+		applyTo = "all"
 	}
+	if operator {
+		// RabbitMQ stores operator policies as runtime parameters.
+		s.Broker.Emit("parameter.set", actor(r), model.Table{"component": "operator_policy", "name": p.Name, "vhost": v.Name})
+	}
+	s.Broker.Emit("policy.set", actor(r), model.Table{
+		"name": p.Name, "vhost": v.Name, "pattern": p.Pattern, "apply-to": applyTo,
+		"priority": int32(p.Priority), "definition": p.Definition,
+	})
 	if existed {
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -962,7 +964,10 @@ func (s *Server) deletePolicy(w http.ResponseWriter, r *http.Request, operator b
 		notFound(w)
 		return
 	}
-	if !operator {
+	if operator {
+		s.Broker.Emit("parameter.cleared", actor(r), model.Table{"component": "operator_policy", "name": r.PathValue("name"), "vhost": v.Name})
+		s.Broker.Emit("operator.policy.cleared", actor(r), model.Table{"name": r.PathValue("name"), "vhost": v.Name})
+	} else {
 		s.Broker.Emit("policy.cleared", actor(r), model.Table{"name": r.PathValue("name"), "vhost": v.Name})
 	}
 	w.WriteHeader(http.StatusNoContent)

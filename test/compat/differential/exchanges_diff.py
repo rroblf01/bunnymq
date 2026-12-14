@@ -79,7 +79,7 @@ def norm(value, host):
         # runs without its plugin.
         value = dict(value, exchange_types=[t for t in value["exchange_types"] if t != "x-delayed-message"])
     if isinstance(value, dict):
-        volatile = ("timestamp_in_ms", "connected_at", "peer_port")
+        volatile = ("timestamp_in_ms", "connected_at", "peer_port", "container_id")
         return {norm(k, host): ("<n>" if k in volatile else norm(v, host)) for k, v in sorted(value.items())}
     if isinstance(value, (list, tuple)):
         return [norm(v, host) for v in value]
@@ -505,6 +505,83 @@ def scenario_firehose_protocols(host):
     out["recreated_tracing"] = api(host, "GET", f"/api/vhosts/{VH}")[1].get("tracing")
     api(host, "PUT", f"/api/vhosts/{VH}", {"tracing": False})
     return out
+
+
+def scenario_event_protocols(host):
+    """Events of MQTT, STOMP and AMQP 1.0 connections, operator policies,
+    user limits, topic permissions and the bindings of a deleted queue."""
+    setup(host)
+    listener = connect(host, vhost="/")
+    lch = listener.channel()
+    q = lch.queue_declare("", exclusive=True).method.queue
+    lch.queue_bind(q, "amq.rabbitmq.event", "#")
+    time.sleep(0.5)
+    drain(lch, q)
+
+    def mark(name):
+        # A marker separating the protocols in the event stream.
+        api(host, "PUT", f"/api/vhosts/ev-mark-{name}", {})
+        api(host, "DELETE", f"/api/vhosts/ev-mark-{name}")
+        time.sleep(0.5)
+
+    m = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="ev-mqtt", protocol=mqtt.MQTTv311, clean_session=True)
+    m.username_pw_set("guest", "guest")
+    m.connect(host, 1883)
+    m.loop_start()
+    m.subscribe("ev/t", qos=1)
+    time.sleep(0.5)
+    m.disconnect()
+    m.loop_stop()
+    time.sleep(0.5)
+    mark("stomp")
+
+    s = socket.create_connection((host, 61613))
+    s.sendall(b"CONNECT\naccept-version:1.2\nhost:/\nlogin:guest\npasscode:guest\n\n\0")
+    stomp_frames(s)
+    s.sendall(b"SUBSCRIBE\nid:0\ndestination:/queue/ev.stomp\nack:auto\n\n\0")
+    stomp_frames(s)
+    s.sendall(b"DISCONNECT\n\n\0")
+    s.close()
+    time.sleep(0.5)
+    mark("amqp10")
+
+    a = BlockingConnection(f"amqp://guest:guest@{host}:5672/")
+    snd = a.create_sender("/queues/ev.stomp")
+    snd.close()
+    rcv = a.create_receiver("/queues/ev.stomp", credit=1)
+    rcv.close()
+    a.close()
+    time.sleep(0.5)
+    mark("objects")
+
+    api(host, "PUT", f"/api/operator-policies/{VH}/ev-op", {"pattern": "^x", "definition": {"max-length": 5}})
+    api(host, "DELETE", f"/api/operator-policies/{VH}/ev-op")
+    api(host, "PUT", "/api/user-limits/guest/max-connections", {"value": 100})
+    api(host, "DELETE", "/api/user-limits/guest/max-connections")
+    api(host, "PUT", f"/api/topic-permissions/{VH}/guest", {"exchange": "amq.topic", "write": ".*", "read": ".*"})
+    api(host, "DELETE", f"/api/topic-permissions/{VH}/guest")
+    c = connect(host)
+    ch = c.channel()
+    ch.queue_declare("ev.bq", durable=True)
+    ch.queue_bind("ev.bq", "amq.direct", "k1")
+    ch.queue_delete("ev.bq")
+    c.close()
+    api(host, "DELETE", "/api/queues/%2F/ev.stomp")
+    time.sleep(1)
+
+    # Split at the marker vhosts; events of different processes may
+    # interleave, so each section is compared in sorted order.
+    sections, cur = {}, "mqtt"
+    for mth, props, body in drain(lch, q):
+        h = norm(props.headers or {}, host)
+        name = h.get("name") if isinstance(h.get("name"), str) else ""
+        if mth.routing_key == "vhost.created" and name.startswith("ev-mark-"):
+            cur = name[len("ev-mark-"):]
+        if name.startswith("ev-mark-") or str(h.get("vhost", "")).startswith("ev-mark-"):
+            continue
+        sections.setdefault(cur, []).append(json.dumps({"key": mth.routing_key, "headers": h}, sort_keys=True))
+    listener.close()
+    return {k: sorted(v) for k, v in sections.items()}
 
 
 SCENARIOS = [v for k, v in sorted(globals().items()) if k.startswith("scenario_")]

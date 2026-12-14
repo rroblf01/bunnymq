@@ -176,14 +176,14 @@ Implemented:
   `enabled_plugins`. Events have RabbitMQ 4.3's names and headers (an empty,
   persistent body, the event in the routing key, `timestamp_in_ms` and
   `user_who_performed_action` headers) and were checked against RabbitMQ:
-  authentication, connections, channels and consumers over AMQP 0-9-1;
-  exchanges, queues and bindings whatever the protocol; users, permissions,
-  policies, vhost limits and vhosts changed through the management API or
-  `rabbitmqctl`. Erlang-specific values (pids, addresses, client properties,
-  arguments) are rendered the same way. Connections over MQTT, STOMP, AMQP 1.0
-  and the stream protocol, operator policies, user limits and topic
-  permissions publish no events, and deleting a queue does not publish a
-  `binding.deleted` event for each of its bindings.
+  authentication, connections, channels and consumers over AMQP 0-9-1, MQTT,
+  STOMP, AMQP 1.0 and the stream protocol, each with the headers RabbitMQ
+  gives that protocol; exchanges, queues (with the fields of each queue type)
+  and bindings whatever the protocol, including a `binding.deleted` for each
+  binding of a deleted queue; users, permissions, topic permissions,
+  policies, operator policies, vhost and user limits and vhosts changed
+  through the management API or `rabbitmqctl`. Erlang-specific values (pids,
+  addresses, client properties, arguments) are rendered the same way.
 
 Known limitations:
 

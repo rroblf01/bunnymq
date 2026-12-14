@@ -157,14 +157,14 @@ func (e *Exchange) hasBindings() bool {
 	return len(e.bindings) > 0
 }
 
-func (e *Exchange) removeDestination(q *Queue, dst *Exchange) bool {
+func (e *Exchange) removeDestination(q *Queue, dst *Exchange) []*Binding {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	changed := false
+	var removed []*Binding
 	out := e.bindings[:0]
 	for _, b := range e.bindings {
 		if (q != nil && b.Queue == q) || (dst != nil && b.Exchange == dst) {
-			changed = true
+			removed = append(removed, b)
 			e.unindex(b)
 			continue
 		}
@@ -172,7 +172,7 @@ func (e *Exchange) removeDestination(q *Queue, dst *Exchange) bool {
 	}
 	clear(e.bindings[len(out):])
 	e.bindings = out
-	return changed
+	return removed
 }
 
 func (e *Exchange) match(r *router) []*Binding {

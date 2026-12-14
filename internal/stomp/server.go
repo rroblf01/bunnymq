@@ -90,7 +90,12 @@ type conn struct {
 	heartbeatIn  time.Duration
 	heartbeatOut time.Duration
 	done         chan struct{}
-	throttle     *broker.ConnThrottle
+	// pid and chPid name the connection and its channel in events;
+	// version is the negotiated STOMP version.
+	pid, chPid  string
+	version     string
+	connectedAt time.Time
+	throttle    *broker.ConnThrottle
 }
 
 // Serve handles one STOMP connection.
@@ -149,6 +154,10 @@ func (c *conn) connect(f *frame) bool {
 	}
 	name, authOK := c.srv.Broker.Auth().Login(auth.LoginRequest{Username: login, Password: passcode, Remote: c.nc.RemoteAddr(),
 		Extra: [][2]string{{"vhost", vhost}}})
+	if _, exists := c.srv.Broker.VHost(vhost); exists {
+		// RabbitMQ checks the vhost before the credentials.
+		c.emitAuthentication(authOK, login)
+	}
 	if !authOK {
 		// As RabbitMQ's STOMP plugin.
 		c.writeFrame("ERROR", map[string]string{"message": "Bad CONNECT", "content-type": "text/plain", "version": "1.0,1.1,1.2"},
@@ -189,6 +198,9 @@ func (c *conn) connect(f *frame) bool {
 		return false
 	}
 	c.connID = id
+	c.version = negotiateVersion(f.headers["accept-version"])
+	c.pid, c.chPid, c.connectedAt = c.srv.Broker.NewPid(), c.srv.Broker.NewPid(), time.Now()
+	c.emitConnectionCreated()
 	headers := map[string]string{
 		"version": "1.2", "session": c.id, "server": "BunnyMQ/" + c.srv.Version,
 		"heart-beat": "0,0",
@@ -360,6 +372,7 @@ func (c *conn) handleSubscribe(f *frame) {
 		c.sendError(err.Text)
 		return
 	}
+	c.emitConsumer(true, consumer)
 	sub := &subscription{id: id, dest: dest, ackMode: ackMode, queue: q, cons: consumer}
 	sub.registryID = c.srv.Broker.RegisterSubscription(broker.SubscriptionInfo{
 		Protocol: "STOMP", ConnectionID: c.connID, User: c.user, VHost: c.v.Name,
@@ -420,12 +433,12 @@ func (c *conn) ensureQueue(f *frame, dest string) (*broker.Queue, *broker.Error)
 	durable := f.headers["durable"] == "true"
 	autoDelete := true
 	exclusive := f.headers["exclusive"] == "true"
-	q, err := c.v.DeclareQueue(name, false, durable, exclusive, autoDelete, nil, fmt.Sprintf("stomp-%d", c.connID))
+	q, err := c.v.As(c.user).DeclareQueue(name, false, durable, exclusive, autoDelete, nil, fmt.Sprintf("stomp-%d", c.connID))
 	if err != nil {
 		return nil, err
 	}
 	if exchange != "" {
-		if err := c.v.BindQueue(name, exchange, key, nil); err != nil {
+		if err := c.v.As(c.user).BindQueue(name, exchange, key, nil); err != nil {
 			return nil, err
 		}
 	}
@@ -451,7 +464,7 @@ func (c *conn) declareQueueEndpoint(f *frame, name string) (*broker.Queue, *brok
 	if err != nil {
 		return nil, err
 	}
-	return c.v.DeclareQueue(name, false, durable, f.headers["exclusive"] == "true", f.headers["auto-delete"] == "true",
+	return c.v.As(c.user).DeclareQueue(name, false, durable, f.headers["exclusive"] == "true", f.headers["auto-delete"] == "true",
 		args, fmt.Sprintf("stomp-%d", c.connID))
 }
 
@@ -534,6 +547,7 @@ func (c *conn) handleUnsubscribe(f *frame) {
 	if ok {
 		c.srv.Broker.UnregisterSubscription(sub.registryID)
 		sub.queue.RemoveConsumer(sub.cons)
+		c.emitConsumer(false, sub.cons)
 		c.removeUnacked(id)
 	}
 	c.receipt(f)
@@ -933,6 +947,9 @@ func (c *conn) cleanup() {
 	for _, sub := range subs {
 		c.srv.Broker.UnregisterSubscription(sub.registryID)
 		sub.queue.RemoveConsumer(sub.cons)
+	}
+	if c.pid != "" {
+		c.emitClosed(len(subs))
 	}
 	if c.v != nil {
 		c.v.DeleteExclusive(fmt.Sprintf("stomp-%d", c.connID))

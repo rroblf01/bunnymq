@@ -823,6 +823,56 @@ def scenario_single_active_consumer(host):
     return out
 
 
+
+def event_norm(v, host):
+    import re
+    if isinstance(v, dict):
+        return {k: ("<n>" if k in ("timestamp_in_ms", "connected_at", "peer_port") else event_norm(x, host))
+                for k, x in sorted(v.items())}
+    if isinstance(v, list):
+        return [event_norm(x, host) for x in v]
+    if isinstance(v, bytes):
+        v = v.decode(errors="replace")
+    if isinstance(v, str):
+        v = re.sub(r"<[\w@.-]*\.\d+\.\d+>", "<pid>", v)
+        v = v.replace(f"rabbit@{host}", "rabbit@<node>")
+        v = re.sub(r"\d+\.\d+\.\d+\.\d+:\d+", "<addr>", v)
+        v = re.sub(r"^\{\d+(,\d+){7}\}$", "<ip>", v)
+        v = re.sub(r"diff\.sp\.events\.[0-9a-f]{8}", "<stream>", v)
+    return v
+
+
+def scenario_events(host):
+    """The event exchange's events about a stream protocol connection."""
+    lc = pika.BlockingConnection(pika.ConnectionParameters(host))
+    lch = lc.channel()
+    q = lch.queue_declare("", exclusive=True).method.queue
+    lch.queue_bind(q, "amq.rabbitmq.event", "#")
+    time.sleep(0.5)
+    while lch.basic_get(q, auto_ack=True)[0]:
+        pass
+    st = name("events")
+    c = connect(host)
+    create(c, st)
+    subscribe(c, 1, st)
+    c.code(0x0c, struct.pack(">B", 1))
+    subscribe(c, 2, st, props={"name": "ref"})
+    c.close()
+    time.sleep(1)
+    c = connect(host)
+    c.code(0x0e, s16(st))
+    c.close()
+    time.sleep(1)
+    events = []
+    while True:
+        m, p, b = lch.basic_get(q, auto_ack=True)
+        if not m:
+            break
+        events.append(json.dumps({"key": m.routing_key, "headers": event_norm(p.headers or {}, host)}, sort_keys=True))
+    lc.close()
+    return sorted(events)
+
+
 SCENARIOS = [v for k, v in sorted(globals().items()) if k.startswith("scenario_")]
 if len(sys.argv) > 1:
     SCENARIOS = [s for s in SCENARIOS if any(a in s.__name__ for a in sys.argv[1:])]

@@ -1,13 +1,16 @@
 package broker
 
 import (
+	"crypto/tls"
 	"fmt"
+	"hash/fnv"
 	"math"
 	"net"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rroblf01/bunnymq/internal/model"
@@ -130,12 +133,27 @@ func (v *VHost) emitQueueCreated(actor string, q *Queue) {
 	if !v.broker.EventsEnabled() {
 		return
 	}
-	node := v.broker.cfg.NodeName
-	v.broker.Emit("queue.created", actor, model.Table{
+	h := model.Table{
 		"name": q.Name, "vhost": v.Name, "durable": q.Durable, "auto_delete": q.AutoDelete,
-		"exclusive": q.Exclusive, "arguments": ErlangTable(q.Args), "owner_pid": "",
-		"type": queueTypeModule(q), "leader": node, "members": []any{node},
-	})
+		"arguments": ErlangTable(q.Args), "type": queueTypeModule(q),
+	}
+	// Each queue type reports its own fields, as RabbitMQ's do.
+	switch q.Opts.QueueType {
+	case "stream":
+	case "quorum":
+		h["exclusive"] = false
+	default:
+		node := v.broker.cfg.NodeName
+		owner := ""
+		if q.Exclusive {
+			// The owning connection's process, as RabbitMQ reports it.
+			f := fnv.New32a()
+			f.Write([]byte(q.Owner))
+			owner = v.broker.Pid(uint64(f.Sum32()) << 20)
+		}
+		h["exclusive"], h["owner_pid"], h["leader"], h["members"] = q.Exclusive, owner, node, []any{node}
+	}
+	v.broker.Emit("queue.created", actor, h)
 }
 
 func (v *VHost) emitQueueDeleted(actor string, q *Queue) {
@@ -295,6 +313,63 @@ func (b *Broker) Pid(n uint64) string {
 	return fmt.Sprintf("<%s.%d.%d.0>", b.cfg.NodeName, b.stats.Started.Unix(), n)
 }
 
+var pidSeq atomic.Uint64
+
+// NewPid returns a new process identifier for the events of a connection,
+// channel or session.
+func (b *Broker) NewPid() string { return b.Pid(pidSeq.Add(1)) }
+
+// NetworkHeaders are the address headers of connection and authentication
+// events: host, port, peer_host, peer_port and ssl.
+func NetworkHeaders(nc net.Conn, h model.Table) model.Table {
+	host, port := ErlangIP(nc.LocalAddr())
+	peerHost, peerPort := ErlangIP(nc.RemoteAddr())
+	h["host"], h["port"], h["peer_host"], h["peer_port"] = host, int32(port), peerHost, int32(peerPort)
+	_, isTLS := nc.(*tls.Conn)
+	h["ssl"] = isTLS
+	return h
+}
+
+// TLSHeaders are the certificate and cipher headers of a connection event,
+// empty as RabbitMQ shows them for a plain connection.
+func TLSHeaders(h model.Table) model.Table {
+	for _, k := range []string{"peer_cert_issuer", "peer_cert_subject", "peer_cert_serial_number", "peer_cert_validity",
+		"ssl_protocol", "ssl_key_exchange", "ssl_cipher", "ssl_hash"} {
+		h[k] = ""
+	}
+	return h
+}
+
+// ConsumerEvent describes a consumer in consumer events.
+type ConsumerEvent struct {
+	Tag, Queue, VHost      string
+	Channel                string // the pid of its channel, session or connection
+	Exclusive, AckRequired bool
+	Prefetch               int
+	Args                   model.Table
+}
+
+// EmitConsumerCreated and EmitConsumerDeleted publish consumer events.
+func (b *Broker) EmitConsumerCreated(actor string, c ConsumerEvent) {
+	if !b.EventsEnabled() {
+		return
+	}
+	b.Emit("consumer.created", actor, model.Table{
+		"consumer_tag": c.Tag, "queue": c.Queue, "vhost": c.VHost, "channel": c.Channel,
+		"exclusive": c.Exclusive, "ack_required": c.AckRequired, "prefetch_count": int32(c.Prefetch),
+		"arguments": ErlangTable(c.Args),
+	})
+}
+
+func (b *Broker) EmitConsumerDeleted(actor string, c ConsumerEvent) {
+	if !b.EventsEnabled() {
+		return
+	}
+	b.Emit("consumer.deleted", actor, model.Table{
+		"consumer_tag": c.Tag, "queue": c.Queue, "vhost": c.VHost, "channel": c.Channel,
+	})
+}
+
 // ---- sessions ---------------------------------------------------------------
 
 // Session performs operations on a vhost on behalf of a user, who is named
@@ -318,6 +393,10 @@ func (s Session) DeleteExchange(name string, ifUnused bool) *Error {
 
 func (s Session) DeclareQueue(name string, passive, durable, exclusive, autoDelete bool, args model.Table, owner string) (*Queue, *Error) {
 	return s.v.declareQueue(s.user, name, passive, durable, exclusive, autoDelete, args, owner, true, "")
+}
+
+func (s Session) DeclarePluginQueue(name string, durable, exclusive bool, args model.Table, owner, kind string) (*Queue, *Error) {
+	return s.v.declareQueue(s.user, name, false, durable, exclusive, false, args, owner, false, kind)
 }
 
 func (s Session) DeleteQueue(name string, ifUnused, ifEmpty bool) *Error {

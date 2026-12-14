@@ -10,6 +10,10 @@
   and `mqtt.ignore_colons_in_username` turns it off.
 - STOMP clients choose the vhost with the CONNECT `host` header, as in
   RabbitMQ.
+- The event exchange publishes authentication, connection, channel and
+  consumer events for MQTT, STOMP, AMQP 1.0 and stream protocol clients, and
+  events for operator policies, user limits and topic permissions, with
+  RabbitMQ's headers.
 
 ### Fixed
 
@@ -23,6 +27,10 @@
   RabbitMQ.
 - Firehose trace messages include an empty `headers` table when the message
   has one.
+- Deleting a queue publishes `binding.deleted` for each of its bindings, and
+  `queue.created` carries the fields RabbitMQ gives each queue type.
+- Queues, exchanges and bindings declared by MQTT, STOMP and stream protocol
+  clients name the client's user in their events, not `rmq-internal`.
 
 ## v1.4.0
 

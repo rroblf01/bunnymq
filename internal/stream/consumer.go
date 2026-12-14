@@ -119,6 +119,7 @@ func (c *conn) subscribe(corr uint32, r *reader) bool {
 		actions = c.srv.sacJoin(s)
 	}
 	c.respond(cmdSubscribe, corr, codeOK)
+	c.emitConsumer(true, s)
 	c.watch(name, s.log)
 	if s.sacName != "" {
 		run(actions)
@@ -151,6 +152,7 @@ func (c *conn) removeSubscription(s *subscription) {
 	if s.sacName != "" {
 		c.srv.sacLeave(s)
 	}
+	c.emitConsumer(false, s)
 }
 
 func (c *conn) credit(r *reader) {

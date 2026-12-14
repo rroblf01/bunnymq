@@ -187,6 +187,9 @@ type conn struct {
 	clean         bool
 	sessionExpiry uint32
 	keepAlive     uint16
+	// pid names the connection in events; connectedAt is when it opened.
+	pid         string
+	connectedAt time.Time
 
 	// persistent sessions keep their queues after the connection closes,
 	// for expiry seconds (x-expires); assignedID means the server chose the
@@ -302,6 +305,8 @@ func (c *conn) connect() bool {
 	}
 	name, authOK := c.srv.Broker.Auth().Login(auth.LoginRequest{Username: username, Password: password, Remote: c.nc.RemoteAddr(),
 		Extra: [][2]string{{"vhost", vhost}, {"client_id", c.clientID}, {"password", ""}}})
+	c.pid = c.srv.Broker.NewPid()
+	c.emitAuthentication(authOK, username)
 	if !authOK {
 		return c.refuseConnect(4, 0x86)
 	}
@@ -333,6 +338,8 @@ func (c *conn) connect() bool {
 		return false
 	}
 	c.connID = id
+	c.connectedAt = time.Now()
+	c.emitConnection("connection.created")
 	c.takeOver()
 	if c.clean {
 		c.deleteSession()
@@ -802,7 +809,7 @@ func (c *conn) subscribe(filter string, opts subOptions) byte {
 		}
 		var err *broker.Error
 		if shared {
-			q, err = c.v.DeclareQueue(name, false, false, false, false, nil, "")
+			q, err = c.v.As(c.user).DeclareQueue(name, false, false, false, false, nil, "")
 		} else {
 			// Session queues are durable; they are exclusive when the
 			// session ends with the connection, and expire otherwise. The
@@ -815,7 +822,7 @@ func (c *conn) subscribe(filter string, opts subOptions) byte {
 			} else if qos == 0 {
 				kind = "rabbit_mqtt_qos0_queue"
 			}
-			q, err = c.v.DeclarePluginQueue(name, true, !c.persistent, args, c.owner(), kind)
+			q, err = c.v.As(c.user).DeclarePluginQueue(name, true, !c.persistent, args, c.owner(), kind)
 		}
 		if q == nil {
 			return c.declareFailure(err)
@@ -836,7 +843,7 @@ func (c *conn) subscribe(filter string, opts subOptions) byte {
 		// replace its binding.
 		_ = c.v.UnbindQueue(prev.queue.Name, "amq.topic", amqpTopic(prev.topic), prev.opts.bindingArgs(amqpTopic(prev.topic)))
 	}
-	if err := c.v.BindQueue(q.Name, "amq.topic", key, args); err != nil {
+	if err := c.v.As(c.user).BindQueue(q.Name, "amq.topic", key, args); err != nil {
 		return c.subscribeFailure(0x80)
 	}
 	tag, err := c.consume(q, qos)
@@ -881,6 +888,7 @@ func (c *conn) consume(q *broker.Queue, qos byte) (string, *broker.Error) {
 	if err := q.AddConsumer(consumer); err != nil {
 		return "", err
 	}
+	c.emitConsumer(true, c.user, consumer)
 	c.stateMu.Lock()
 	c.consumers[tag] = consumer
 	if !strings.HasPrefix(q.Name, "mqtt-shared-") {
@@ -992,6 +1000,7 @@ func (c *conn) stopConsumer(tag string) {
 	c.stateMu.Unlock()
 	if consumer != nil {
 		consumer.Queue.RemoveConsumer(consumer)
+		c.emitConsumer(false, c.user, consumer)
 	}
 }
 
@@ -1250,8 +1259,13 @@ func (c *conn) cleanup(graceful bool) {
 	for _, sub := range subs {
 		c.srv.Broker.UnregisterSubscription(sub.regID)
 	}
+	if c.connID != 0 {
+		c.emitConnection("connection.closed")
+	}
 	for _, consumer := range consumers {
 		consumer.Queue.RemoveConsumer(consumer)
+		// The queue drops the consumers of a closed connection.
+		c.emitConsumer(false, broker.InternalActor, consumer)
 	}
 	if !c.persistent && c.v != nil {
 		c.deleteSession()

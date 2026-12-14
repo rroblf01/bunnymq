@@ -501,8 +501,8 @@ func runServe(cfgPath string) {
 	}
 	amqp10Srv := &amqp10.Server{
 		Broker: b, VHost: cfg.DefaultVHost, Version: version, Log: logger, MaxFrame: cfg.FrameMax,
-		PermitV1Addresses: cfg.PermitAMQPAddressV1,
-		AnonymousUser:     cfg.AnonymousLoginUser, AnonymousPass: cfg.AnonymousLoginPass,
+		PermitV1Addresses: cfg.PermitAMQPAddressV1, Heartbeat: cfg.Heartbeat,
+		AnonymousUser: cfg.AnonymousLoginUser, AnonymousPass: cfg.AnonymousLoginPass,
 	}
 	mqttSrv := &mqtt.Server{Broker: b, VHost: vhostOr(cfg.MQTTVHost, cfg.DefaultVHost), Version: version, Log: logger,
 		IgnoreColonsInUsername: cfg.MQTTIgnoreColons,

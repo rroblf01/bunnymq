@@ -3,7 +3,6 @@ package amqp
 import (
 	"crypto/tls"
 	"fmt"
-	"sync/atomic"
 	"time"
 
 	"github.com/rroblf01/bunnymq/internal/broker"
@@ -13,10 +12,8 @@ import (
 // Events of the event exchange (rabbitmq_event_exchange) about AMQP 0-9-1
 // connections, channels and consumers, with RabbitMQ 4.3's headers.
 
-var pidSeq atomic.Uint64
-
 // newPid names a connection or channel; it is set before any event about it.
-func (c *amqpConn) newPid() string { return c.srv.Broker.Pid(pidSeq.Add(1)) }
+func (c *amqpConn) newPid() string { return c.srv.Broker.NewPid() }
 
 func (c *amqpConn) connPid() string { return c.pid }
 

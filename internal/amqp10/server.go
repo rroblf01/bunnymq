@@ -50,6 +50,16 @@ type Server struct {
 	// ANONYMOUS; an empty user disables the mechanism.
 	AnonymousUser string
 	AnonymousPass string
+	// Heartbeat is the heartbeat setting in seconds (60 when zero), reported
+	// as the timeout of connection events, as RabbitMQ does.
+	Heartbeat uint16
+}
+
+func (s *Server) heartbeat() uint16 {
+	if s.Heartbeat == 0 {
+		return 60
+	}
+	return s.Heartbeat
 }
 
 func (s *Server) maxFrame() uint32 {
@@ -129,6 +139,15 @@ type conn struct {
 
 	sessions map[uint16]*session // reader goroutine only
 	throttle *broker.ConnThrottle
+
+	// For events: the pid naming the connection, the SASL mechanism and
+	// what the client's open asked for.
+	pid            string
+	mechanism      string
+	connectedAt    time.Time
+	clientMaxFrame uint32
+	channelMaxEff  uint16
+	clientProps    map[string]any
 
 	// Dispositions of publishes waiting for the disk.
 	pendMu  sync.Mutex
@@ -234,8 +253,10 @@ func (c *conn) sasl() bool {
 		return false
 	}
 	name, ok := "", false
+	c.mechanism = mech
 	if user != "" {
 		name, ok = c.srv.Broker.Auth().Login(auth.LoginRequest{Username: user, Password: pass, Remote: c.nc.RemoteAddr()})
+		c.emitAuthentication(ok, user)
 	}
 	if !ok {
 		_ = c.send(FrameSASL, 0, perfSASLOutcome, []any{uint8(1)}, nil)
@@ -338,6 +359,15 @@ func (c *conn) handleOpen(f *frame) bool {
 		c.peerMaxFrame = 16 << 20
 	}
 	peerIdle := asUint(field(f.Fields, 4))
+	c.clientMaxFrame = 0xffffffff
+	if field(f.Fields, 2) != nil {
+		c.clientMaxFrame = asUint(field(f.Fields, 2))
+	}
+	c.channelMaxEff = channelMax
+	if v := field(f.Fields, 3); v != nil && asUint(v) < channelMax {
+		c.channelMaxEff = uint16(asUint(v))
+	}
+	c.clientProps, _ = field(f.Fields, 9).(map[string]any)
 
 	vhost := c.srv.VHost
 	if vhost == "" {
@@ -377,6 +407,8 @@ func (c *conn) handleOpen(f *frame) bool {
 		return false
 	}
 	c.connID = id
+	c.pid, c.connectedAt = c.srv.Broker.NewPid(), time.Now()
+	c.emitConnectionCreated()
 	if peerIdle > 0 {
 		go c.heartbeat(time.Duration(peerIdle) * time.Millisecond / 2)
 	}
@@ -444,6 +476,7 @@ func (c *conn) close() {
 		c.v.DeleteExclusive(c.owner())
 	}
 	if c.connID != 0 {
+		c.emitConnectionClosed()
 		c.srv.Broker.UnregisterConnection(c.connID)
 	}
 }
@@ -465,7 +498,7 @@ func (c *conn) handleBegin(f *frame) bool {
 		return false
 	}
 	s := &session{
-		c: c, channel: f.Channel,
+		c: c, channel: f.Channel, pid: c.srv.Broker.NewPid(),
 		links:                make(map[uint32]*link),
 		pairs:                make(map[string]*mgmtPair),
 		closing:              make(map[uint32]bool),
