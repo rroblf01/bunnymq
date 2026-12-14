@@ -2,6 +2,8 @@ package broker
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -68,6 +70,19 @@ func (b *Broker) self() string {
 	return b.cfg.NodeName
 }
 
+// incarnation returns a new queue incarnation in a cluster, where the
+// replicated log may be applied again after a restart: a queue deleted and
+// declared again under its name must not find the messages of the first.
+// A single node needs none.
+func (b *Broker) incarnation() string {
+	if !b.Clustered() {
+		return ""
+	}
+	var buf [8]byte
+	_, _ = rand.Read(buf[:])
+	return hex.EncodeToString(buf[:])
+}
+
 // Metadata command operations.
 const (
 	opExchangeDeclare = "exchange.declare"
@@ -108,6 +123,7 @@ type command struct {
 	Kind       string    `json:"kind,omitempty"`
 	Home       string    `json:"home,omitempty"`
 	IfUnused   bool      `json:"if_unused,omitempty"`
+	Inc        string    `json:"inc,omitempty"`
 
 	// Bindings: Name is the source exchange, Dest the destination and
 	// ToExchange tells an exchange destination from a queue.

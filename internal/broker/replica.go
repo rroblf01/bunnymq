@@ -54,6 +54,7 @@ type clusterQueue struct {
 	Owner      string    `json:"owner,omitempty"`
 	Kind       string    `json:"kind,omitempty"`
 	Home       string    `json:"home,omitempty"`
+	Inc        string    `json:"inc,omitempty"`
 }
 
 type clusterBinding struct {
@@ -110,7 +111,7 @@ func (v *VHost) clusterImage() clusterVHost {
 		owner := q.Owner
 		q.mu.Unlock()
 		cv.Queues = append(cv.Queues, clusterQueue{Name: q.Name, Durable: q.Durable, Exclusive: q.Exclusive,
-			AutoDelete: q.AutoDelete, Args: wireTable{q.Args}, Owner: owner, Kind: q.Kind, Home: q.Home})
+			AutoDelete: q.AutoDelete, Args: wireTable{q.Args}, Owner: owner, Kind: q.Kind, Home: q.Home, Inc: q.Inc})
 	}
 	return cv
 }
@@ -252,7 +253,8 @@ func (v *VHost) restoreImage(actor string, cv clusterVHost) error {
 	}
 	for _, q := range v.Queues() {
 		cq, ok := queues[q.Name]
-		if ok && cq.Durable == q.Durable && cq.Exclusive == q.Exclusive && cq.AutoDelete == q.AutoDelete && sameTable(cq.Args.T, q.Args) {
+		if ok && cq.Durable == q.Durable && cq.Exclusive == q.Exclusive && cq.AutoDelete == q.AutoDelete &&
+			sameTable(cq.Args.T, q.Args) && cq.Inc == q.Inc && v.broker.homedHere(cq.Home) == (q.remote == nil) {
 			q.mu.Lock()
 			q.Owner = cq.Owner
 			q.mu.Unlock()
@@ -267,7 +269,7 @@ func (v *VHost) restoreImage(actor string, cv clusterVHost) error {
 		}
 		if err := applyQueueDeclare(b, &command{Actor: actor, VHost: v.Name, Name: cq.Name, Durable: cq.Durable,
 			Exclusive: cq.Exclusive, AutoDelete: cq.AutoDelete, Args: cq.Args, Owner: cq.Owner, Kind: cq.Kind,
-			Home: cq.Home}); err != nil {
+			Home: cq.Home, Inc: cq.Inc}); err != nil {
 			return err
 		}
 	}
@@ -300,6 +302,11 @@ func (v *VHost) restoreImage(actor string, cv clusterVHost) error {
 		}
 	}
 	return nil
+}
+
+// homedHere reports whether a queue of that home is held by this node.
+func (b *Broker) homedHere(home string) bool {
+	return b.remoteLink() == nil || home == "" || home == b.self()
 }
 
 // sameTable compares two argument tables by their JSON form.

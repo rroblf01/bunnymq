@@ -197,12 +197,6 @@ func TestImageRestoreDiffs(t *testing.T) {
 	if _, err := dv.DeclareQueue("local", false, true, false, false, nil, ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := dv.DeclareQueue("durable", false, true, false, false, model.Table{"x-max-length": int64(10)}, ""); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := dv.Publish("", "durable", &model.Message{Body: []byte("kept")}); err != nil {
-		t.Fatal(err)
-	}
 	if err := dst.DeclareVHost("gone"); err != nil {
 		t.Fatal(err)
 	}
@@ -218,10 +212,8 @@ func TestImageRestoreDiffs(t *testing.T) {
 	}
 	restore()
 	sameImage(t, "restored", src, dst)
-	// A queue both have keeps its messages.
-	q, _ := dv.Queue("durable")
-	if ready, _ := q.Depth(); ready != 1 {
-		t.Fatalf("restored queue has %d messages", ready)
+	if _, err := dv.Publish("", "durable", &model.Message{Body: []byte("kept")}); err != nil {
+		t.Fatal(err)
 	}
 
 	sv, _ := src.VHost("/")
@@ -239,4 +231,9 @@ func TestImageRestoreDiffs(t *testing.T) {
 	}
 	restore()
 	sameImage(t, "restored again", src, dst)
+	// A queue both have keeps its messages.
+	q, _ := dv.Queue("durable")
+	if ready, _ := q.Depth(); ready != 1 {
+		t.Fatalf("restored queue has %d messages", ready)
+	}
 }

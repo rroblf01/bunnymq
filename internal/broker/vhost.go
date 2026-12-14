@@ -143,13 +143,32 @@ func (v *VHost) QueueFor(name, owner string) (*Queue, *Error) {
 	if !ok {
 		return nil, errf(CodeNotFound, "no queue '%s' in vhost '%s'", name, v.Name)
 	}
-	q.mu.Lock()
-	locked := q.Exclusive && q.Owner != owner
-	q.mu.Unlock()
-	if locked {
+	if !q.ownedBy(owner) {
 		return nil, errf(CodeResourceLocked, "cannot obtain exclusive access to locked queue '%s' in vhost '%s'. It could be originally declared on another connection or the exclusive property value does not match that of the original declaration.", name, v.Name)
 	}
 	return q, nil
+}
+
+// QueueForUse is QueueFor for consuming, getting and purging, which also
+// need the queue's node: when it is down the queue's process is stopped.
+func (v *VHost) QueueForUse(name, owner string) (*Queue, *Error) {
+	q, err := v.QueueFor(name, owner)
+	if err != nil {
+		return nil, err
+	}
+	if q.remote != nil && !q.remote.available() {
+		return nil, stoppedError(q)
+	}
+	return q, nil
+}
+
+// ownedBy reports whether a connection may use the queue: any may, unless
+// the queue is exclusive to another. The owner of an exclusive queue is a
+// connection of the queue's node.
+func (q *Queue) ownedBy(owner string) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return !q.Exclusive || (q.Owner == owner && q.remote == nil)
 }
 
 // DeclareExchange creates an exchange or validates an existing declaration.
@@ -364,8 +383,11 @@ func (v *VHost) declareQueue(actor, name string, passive, durable, exclusive, au
 	existing, ok := v.queues[name]
 	v.mu.RUnlock()
 	if ok {
-		if existing.Exclusive && existing.Owner != owner {
+		if !existing.ownedBy(owner) {
 			return nil, queueLocked(v, name)
+		}
+		if existing.remote != nil && !existing.remote.available() {
+			return nil, stoppedError(existing)
 		}
 		if passive {
 			existing.Touch()
@@ -394,7 +416,7 @@ func (v *VHost) declareQueue(actor, name string, passive, durable, exclusive, au
 	}
 	err := v.broker.exec(&command{Op: opQueueDeclare, Actor: actor, VHost: v.Name, Name: name,
 		Durable: durable, Exclusive: exclusive, AutoDelete: autoDelete, Args: wireTable{args},
-		Owner: owner, Kind: kind, Home: v.broker.self()})
+		Owner: owner, Kind: kind, Home: v.broker.self(), Inc: v.broker.incarnation()})
 	if err != nil {
 		return nil, amqpErr(err)
 	}
@@ -417,7 +439,7 @@ func applyQueueDeclare(b *Broker, c *command) error {
 	v.mu.RUnlock()
 	if ok {
 		// Declared meanwhile by another client.
-		if existing.Exclusive && existing.Owner != c.Owner {
+		if existing.Exclusive && (existing.Owner != c.Owner || existing.Home != c.Home) {
 			return queueLocked(v, name)
 		}
 		if err := v.assertQueueEquivalent(existing, c.Durable, c.Exclusive, c.AutoDelete, args); err != nil {
@@ -437,7 +459,14 @@ func applyQueueDeclare(b *Broker, c *command) error {
 	}
 	v.creating++
 	v.mu.Unlock()
-	q, qerr := newQueue(v, name, c.Durable, c.Exclusive, c.AutoDelete, args, c.Owner)
+	var q *Queue
+	var qerr *Error
+	if r := b.remoteLink(); r != nil && c.Home != "" && c.Home != b.self() {
+		q = newRemoteQueue(v, r, name, c.Home, c.Durable, c.Exclusive, c.AutoDelete, args, c.Owner)
+		q.Inc = c.Inc
+	} else {
+		q, qerr = newQueueInc(v, name, c.Inc, c.Durable, c.Exclusive, c.AutoDelete, args, c.Owner)
+	}
 	if qerr == nil {
 		q.Kind = c.Kind
 		q.Home = c.Home
@@ -470,6 +499,9 @@ func (v *VHost) deleteQueue(actor, name string, ifUnused, ifEmpty bool) *Error {
 	q, ok := v.Queue(name)
 	if !ok {
 		return errf(CodeNotFound, "no queue '%s' in vhost '%s'", name, v.Name)
+	}
+	if q.remote != nil && !q.remote.available() {
+		return errf(CodeInternalError, "queue '%s' in vhost '%s' process is stopped by supervisor", name, v.Name)
 	}
 	// Consumers and messages are the state of the queue's own node.
 	if ifUnused && q.HasConsumers() {
@@ -527,10 +559,13 @@ func (v *VHost) removeQueue(actor, name string) bool {
 			v.maybeAutoDeleteExchange(actor, e)
 		}
 	}
-	if q.stream != nil {
-		_ = v.broker.store.DeleteStream(v.Name, name)
-	} else if q.Durable {
-		_ = v.broker.store.DeleteQueue(v.Name, name)
+	switch {
+	case q.remote != nil:
+		// Its messages are on its own node.
+	case q.stream != nil:
+		_ = v.broker.store.DeleteStream(v.Name, q.storeName())
+	case q.Durable:
+		_ = v.broker.store.DeleteQueue(v.Name, q.storeName())
 	}
 	v.broker.save()
 	v.emitQueueDeleted(actor, q)
@@ -545,10 +580,7 @@ func (v *VHost) DeleteExclusive(owner string) {
 	v.mu.RLock()
 	var names []string
 	for name, q := range v.queues {
-		q.mu.Lock()
-		exclusive := q.Exclusive && q.Owner == owner
-		q.mu.Unlock()
-		if exclusive {
+		if q.Exclusive && q.ownedBy(owner) {
 			names = append(names, name)
 		}
 	}
@@ -781,10 +813,18 @@ func (v *VHost) PublishMessage(exchangeName, routingKey string, msg *model.Messa
 // nothing had to be persisted, otherwise later from the store's goroutine. It
 // must not block. durable is not called when an error is returned.
 func (v *VHost) PublishAsync(exchangeName, routingKey string, msg *model.Message, durable func()) (PublishResult, *Error) {
+	return v.PublishConfirmed(exchangeName, routingKey, msg, durable, nil)
+}
+
+// PublishConfirmed is PublishAsync for a publisher that confirms: rejected,
+// when not nil, is called before durable if a queue of another node refused
+// the message, which the result cannot tell yet.
+func (v *VHost) PublishConfirmed(exchangeName, routingKey string, msg *model.Message, durable, rejected func()) (PublishResult, *Error) {
 	if durable == nil {
 		return v.publish(exchangeName, routingKey, msg, nil, nil, false)
 	}
 	d := newDurability(durable)
+	d.rejected = rejected
 	res, err := v.publish(exchangeName, routingKey, msg, d, nil, false)
 	if err != nil {
 		return res, err

@@ -97,6 +97,11 @@ type Queue struct {
 	Kind string
 	// Home is the node the queue lives on in a cluster.
 	Home string
+	// Inc tells apart the incarnations of a queue name in a cluster, whose
+	// message stores must not mix.
+	Inc string
+	// remote is set when the queue is the stand-in of one Home holds.
+	remote *remoteQueue
 	// softLimit, when positive, drops the oldest ready messages beyond it:
 	// RabbitMQ's MQTT QoS 0 queue drops messages for a client that does not
 	// keep up (mqtt.mailbox_soft_limit).
@@ -169,11 +174,23 @@ func randomQueueName() string {
 }
 
 func newQueue(v *VHost, name string, durable, exclusive, autoDelete bool, args model.Table, owner string) (*Queue, *Error) {
+	return newQueueInc(v, name, "", durable, exclusive, autoDelete, args, owner)
+}
+
+// storeName is the name the queue's messages are stored under.
+func (q *Queue) storeName() string {
+	if q.Inc == "" {
+		return q.Name
+	}
+	return q.Name + "\x00" + q.Inc
+}
+
+func newQueueInc(v *VHost, name, inc string, durable, exclusive, autoDelete bool, args model.Table, owner string) (*Queue, *Error) {
 	if args == nil {
 		args = model.Table{}
 	}
 	q := &Queue{
-		Name: name, VHost: v, Durable: durable, Exclusive: exclusive,
+		Name: name, VHost: v, Durable: durable, Exclusive: exclusive, Inc: inc,
 		AutoDelete: autoDelete, Args: args, Owner: owner,
 		Opts:    parseQueueOptions(args),
 		unacked: make(map[uint64]model.Entry),
@@ -192,7 +209,7 @@ func newQueue(v *VHost, name string, durable, exclusive, autoDelete bool, args m
 		return q, nil
 	}
 	if durable {
-		log, entries, err := v.broker.store.OpenQueue(v.Name, name, v.broker.SyncWrites(), pageWindow)
+		log, entries, err := v.broker.store.OpenQueue(v.Name, q.storeName(), v.broker.SyncWrites(), pageWindow)
 		if err != nil {
 			return nil, errf(CodeInternalError, "cannot open queue log: %v", err)
 		}
@@ -354,6 +371,9 @@ func (q *Queue) Offer(e model.Entry) (bool, *Error) { return q.offer(e, nil) }
 // offer is Offer for a publish that tracks durability: a persisted copy adds
 // itself to d and releases it once it is on disk.
 func (q *Queue) offer(e model.Entry, d *durability) (bool, *Error) {
+	if q.remote != nil {
+		return q.remote.offer(q, e, d)
+	}
 	if q.stream != nil {
 		return q.stream.append(e, d)
 	}
@@ -556,7 +576,7 @@ func (q *Queue) touchLocked() {
 }
 
 func (q *Queue) armIdleLocked() {
-	if q.closed || q.Opts.Expires <= 0 {
+	if q.closed || q.Opts.Expires <= 0 || q.remote != nil {
 		if q.idleTimer != nil {
 			q.idleTimer.Stop()
 		}
@@ -853,6 +873,18 @@ func (q *Queue) pickConsumerLocked() *Consumer {
 
 // Notify wakes the dispatcher, for example after prefetch or readiness changes.
 func (q *Queue) Notify() {
+	if q.remote != nil {
+		q.mu.Lock()
+		proxies := make([]*proxy, 0, len(q.remote.proxies))
+		for _, p := range q.remote.proxies {
+			proxies = append(proxies, p)
+		}
+		q.mu.Unlock()
+		for _, p := range proxies {
+			p.flush()
+		}
+		return
+	}
 	if q.stream != nil {
 		q.stream.kickAll()
 		return
@@ -864,6 +896,9 @@ func (q *Queue) Notify() {
 
 // AddConsumer registers a consumer.
 func (q *Queue) AddConsumer(c *Consumer) *Error {
+	if q.remote != nil {
+		return q.remote.addConsumer(q, c)
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.closed {
@@ -896,6 +931,10 @@ func (q *Queue) AddConsumer(c *Consumer) *Error {
 // RemoveConsumer unregisters a consumer and optionally deletes an auto-delete
 // queue after its last consumer goes away.
 func (q *Queue) RemoveConsumer(c *Consumer) {
+	if q.remote != nil {
+		q.remote.removeConsumer(q, c)
+		return
+	}
 	q.mu.Lock()
 	for i, other := range q.consumers {
 		if other == c {
@@ -918,6 +957,9 @@ func (q *Queue) RemoveConsumer(c *Consumer) {
 
 // Ack acknowledges a delivery. c may be nil for basic.get.
 func (q *Queue) Ack(c *Consumer, id uint64) bool {
+	if q.remote != nil {
+		return q.remote.settle(q, c, settleAck, id)
+	}
 	if q.stream != nil {
 		q.stream.settle(c)
 		return true
@@ -954,6 +996,12 @@ func (q *Queue) Requeue(c *Consumer, id uint64) bool { return q.giveBack(c, id, 
 func (q *Queue) Release(c *Consumer, id uint64) bool { return q.giveBack(c, id, false) }
 
 func (q *Queue) giveBack(c *Consumer, id uint64, failed bool) bool {
+	if q.remote != nil {
+		if failed {
+			return q.remote.settle(q, c, settleRequeue, id)
+		}
+		return q.remote.settle(q, c, settleRelease, id)
+	}
 	if q.stream != nil {
 		q.stream.settle(c)
 		return true
@@ -1016,6 +1064,9 @@ func deliveryView(e model.Entry) model.Entry {
 
 // Reject settles a delivery, either requeueing it or dead-lettering/dropping it.
 func (q *Queue) Reject(c *Consumer, id uint64, requeue bool) bool {
+	if q.remote != nil && !requeue {
+		return q.remote.settle(q, c, settleReject, id)
+	}
 	if requeue || q.stream != nil {
 		return q.giveBack(c, id, true)
 	}
@@ -1043,6 +1094,9 @@ func (q *Queue) Reject(c *Consumer, id uint64, requeue bool) bool {
 
 // Get pops one ready message. When noAck is false the caller must settle it.
 func (q *Queue) Get(noAck bool) (model.Entry, int, bool) {
+	if q.remote != nil {
+		return q.remote.get(q, noAck)
+	}
 	if q.stream != nil {
 		return model.Entry{}, 0, false
 	}
@@ -1085,6 +1139,9 @@ func (q *Queue) Get(noAck bool) (model.Entry, int, bool) {
 // returned copies keep the redelivered flag they had when fetched. remaining
 // is the number of ready messages left after each fetch.
 func (q *Queue) GetMessages(count int, requeue bool) (got []model.Entry, remaining []int) {
+	if q.remote != nil {
+		return nil, nil
+	}
 	var gone []model.Entry
 	now := time.Now()
 	q.mu.Lock()
@@ -1144,6 +1201,15 @@ type QueueInfo struct {
 
 // Info returns a snapshot of the queue's counters.
 func (q *Queue) Info() QueueInfo {
+	if q.remote != nil {
+		st, _ := q.remote.queueStatus(q)
+		q.mu.Lock()
+		defer q.mu.Unlock()
+		return QueueInfo{Ready: st.Ready, Unacked: st.Unacked, ReadyBytes: st.ReadyBytes,
+			ReadyRAM: st.ReadyRAM, ReadyRAMBytes: st.ReadyRAMBytes, Paged: st.Paged, PagedBytes: st.PagedBytes,
+			UnackedBytes: st.UnackedBytes, Consumers: st.Consumers, Stats: st.Stats, Options: q.Opts,
+			Policy: q.policy, OperatorPolicy: q.opPolicy, PolicyDefinition: q.policyDef, IdleSince: st.IdleSince}
+	}
 	streamCount := -1
 	if q.stream != nil {
 		streamCount = q.stream.count()
@@ -1170,6 +1236,9 @@ func (q *Queue) Info() QueueInfo {
 
 // Purge removes ready messages, keeping unacknowledged ones recoverable.
 func (q *Queue) Purge() int {
+	if q.remote != nil {
+		return q.remote.purge(q)
+	}
 	if q.stream != nil {
 		return 0
 	}
@@ -1205,6 +1274,10 @@ func (q *Queue) Purge() int {
 
 // Close stops the queue and releases its log.
 func (q *Queue) Close() error {
+	if q.remote != nil {
+		q.remote.close(q)
+		return nil
+	}
 	q.mu.Lock()
 	if q.closed {
 		q.mu.Unlock()
@@ -1398,6 +1471,10 @@ func (q *Queue) Options() QueueOptions {
 
 // Stats returns a snapshot of queue counters.
 func (q *Queue) Stats() QueueStats {
+	if q.remote != nil {
+		st, _ := q.remote.queueStatus(q)
+		return st.Stats
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	return q.stats
@@ -1405,6 +1482,10 @@ func (q *Queue) Stats() QueueStats {
 
 // Depth returns ready and unacknowledged message counts.
 func (q *Queue) Depth() (ready, unacked int) {
+	if q.remote != nil {
+		st, _ := q.remote.queueStatus(q)
+		return st.Ready, st.Unacked
+	}
 	if q.stream != nil {
 		return q.stream.count(), 0
 	}
@@ -1424,6 +1505,10 @@ func (q *Queue) Consumers() []*Consumer {
 
 // HasConsumers reports whether any consumer is registered.
 func (q *Queue) HasConsumers() bool {
+	if q.remote != nil {
+		st, _ := q.remote.queueStatus(q)
+		return st.Consumers > 0
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	return len(q.consumers) > 0

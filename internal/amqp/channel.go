@@ -753,7 +753,7 @@ func (ch *channel) handleQueue(methodID uint16, r *Reader) bool {
 		if !ch.allowed("queue", queue, "read") {
 			return false
 		}
-		pq, err := v.QueueFor(queue, ch.conn.baseCtx)
+		pq, err := v.QueueForUse(queue, ch.conn.baseCtx)
 		if err != nil {
 			ch.fail(err.Code, err.Text)
 			return false
@@ -868,7 +868,7 @@ func (ch *channel) handleBasic(methodID uint16, r *Reader) bool {
 		if !ch.allowed("queue", queueName, "read") {
 			return false
 		}
-		q, qerr := ch.conn.vhost.QueueFor(queueName, ch.conn.baseCtx)
+		q, qerr := ch.conn.vhost.QueueForUse(queueName, ch.conn.baseCtx)
 		if qerr != nil {
 			ch.fail(qerr.Code, qerr.Text)
 			return false
@@ -1013,7 +1013,7 @@ func (ch *channel) handleBasic(methodID uint16, r *Reader) bool {
 		if !ch.allowed("queue", queueName, "read") {
 			return false
 		}
-		q, qerr := ch.conn.vhost.QueueFor(queueName, ch.conn.baseCtx)
+		q, qerr := ch.conn.vhost.QueueForUse(queueName, ch.conn.baseCtx)
 		if qerr != nil {
 			ch.fail(qerr.Code, qerr.Text)
 			return false
@@ -1326,7 +1326,11 @@ func (ch *channel) routePublish(p *pendingPublish, durable *sync.WaitGroup) bool
 		durable.Add(1)
 		onDurable = durable.Done
 	}
-	res, err := ch.conn.vhost.PublishAsync(p.exchange, p.routingKey, msg, onDurable)
+	var onReject func()
+	if pc != nil {
+		onReject = func() { pc.rejected.Store(true) }
+	}
+	res, err := ch.conn.vhost.PublishConfirmed(p.exchange, p.routingKey, msg, onDurable, onReject)
 	if err != nil {
 		ch.fail(err.Code, err.Text)
 		return false
@@ -1348,7 +1352,9 @@ func (ch *channel) routePublish(p *pendingPublish, durable *sync.WaitGroup) bool
 	}
 	if pc != nil {
 		// A queue with x-overflow=reject-publish refused the message.
-		pc.rejected.Store(res.Rejected > 0)
+		if res.Rejected > 0 {
+			pc.rejected.Store(true)
+		}
 		ch.confirmed(confirms, seq, pc)
 	}
 	return true

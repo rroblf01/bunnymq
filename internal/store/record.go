@@ -302,3 +302,34 @@ func (d *decoder) amqp10(m *model.Message) {
 	}
 	m.AMQP10 = a
 }
+
+// AppendEntry appends an entry in the form the nodes of a cluster exchange:
+// its delivery counts, then the record payload.
+func AppendEntry(buf []byte, e model.Entry) []byte {
+	buf = binary.AppendUvarint(buf, uint64(e.Acquired))
+	buf = binary.AppendUvarint(buf, uint64(e.Failed))
+	return appendPayload(buf, e)
+}
+
+// DecodeEntry parses AppendEntry's output. The body is copied.
+func DecodeEntry(b []byte) (model.Entry, bool) {
+	acquired, n := binary.Uvarint(b)
+	if n <= 0 {
+		return model.Entry{}, false
+	}
+	b = b[n:]
+	failed, n := binary.Uvarint(b)
+	if n <= 0 {
+		return model.Entry{}, false
+	}
+	e, ok := decodeMessage(b[n:])
+	if !ok {
+		return model.Entry{}, false
+	}
+	e.Acquired, e.Failed = uint32(acquired), uint32(failed)
+	if e.Message != nil {
+		e.Size = len(e.Message.Body)
+		e.Priority = e.Message.Properties.Priority
+	}
+	return e, true
+}

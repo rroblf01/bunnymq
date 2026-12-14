@@ -231,7 +231,7 @@ func openStream(q *Queue) (*streamQueue, error) {
 	// Like RabbitMQ (osiris), a stream is not fsynced before its publishers
 	// are confirmed: the operating system writes it out. sync_writes applies
 	// to queues.
-	log, err := v.broker.store.OpenStream(v.Name, q.Name, false, streamRetention(q.Opts))
+	log, err := v.broker.store.OpenStream(v.Name, q.storeName(), false, streamRetention(q.Opts))
 	if err != nil {
 		return nil, err
 	}

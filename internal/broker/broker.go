@@ -231,8 +231,10 @@ type Broker struct {
 
 	clusterName string
 
-	// repl replicates the metadata commands of a cluster member.
-	repl Replicator
+	// repl replicates the metadata commands of a cluster member, and
+	// remote serves and uses the queues of the other nodes.
+	repl   Replicator
+	remote *remote
 }
 
 // ClusterName returns the cluster name reported by the management API.
