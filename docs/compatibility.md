@@ -240,6 +240,12 @@ Implemented:
   (`delivery-failed` counts against the quorum queue delivery limit,
   `undeliverable-here` dead-letters). Detaching a link or closing the
   session returns unsettled messages to the queue.
+- Dynamic sources and targets, as in RabbitMQ 4.3: the `temporary-queue`
+  capability gets an exclusive `amq.dyn-...` classic queue deleted when the
+  link detaches, and a pre-settled `rabbitmq:volatile-queue` source (with
+  the `link-detach` expiry policy) gets a direct reply-to address whose
+  messages go straight to the link while it has credit and are dropped
+  otherwise. Other dynamic termini are refused with `amqp:not-implemented`.
 - Session windows, link credit with drain and echo, transfers split to the
   client's max frame size, pre-settled (at-most-once) links, heartbeats.
 - Messages are stored as published and delivered with a fresh header and
@@ -251,8 +257,8 @@ Implemented:
 
 Known limitations:
 
-- No link resumption, no AMQP 1.0 transactions, no SQL or property filter
-  expressions and no dynamic (temporary queue) sources. AMQP 1.0 transactions are an explicit
+- No link resumption, no AMQP 1.0 transactions and no SQL or property filter
+  expressions. AMQP 1.0 transactions are an explicit
   non-goal; see [`v1-scope.md`](v1-scope.md).
 - Binding locations returned by `GET /bindings` identify arguments with a
   32-bit hash of the same shape as RabbitMQ's, but not RabbitMQ's

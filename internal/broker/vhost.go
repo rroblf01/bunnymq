@@ -294,7 +294,9 @@ func (v *VHost) declareQueue(actor, name string, passive, durable, exclusive, au
 		name = randomQueueName()
 		generated = true
 	}
-	if strings.HasPrefix(name, "amq.") && !generated {
+	// Queues a protocol plugin declares are named by the server, which may
+	// use the reserved prefix (amq.dyn- queues of AMQP 1.0 dynamic links).
+	if strings.HasPrefix(name, "amq.") && !generated && typed {
 		if _, ok := v.Queue(name); !ok {
 			return nil, errf(CodeAccessRefused, "queue name %q is reserved", name)
 		}

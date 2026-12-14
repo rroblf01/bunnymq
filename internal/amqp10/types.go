@@ -422,6 +422,8 @@ func (e *encoder) descriptor(v any) {
 		e.value(uint64(x))
 	case string:
 		e.symbol(x)
+	case symbol:
+		e.symbol(string(x))
 	default:
 		e.value(fmt.Sprint(v))
 	}

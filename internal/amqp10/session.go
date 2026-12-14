@@ -65,6 +65,8 @@ type link struct {
 	serverDetached bool
 	registryID     string
 	tempQueue      string // a v1 exchange source's server-named queue
+	dynamicQueue   string // the queue of a temporary-queue terminus
+	replyPrefix    string // the direct reply-to prefix of a volatile source
 
 	// Incoming links (reader goroutine).
 	dest       destination
@@ -133,6 +135,12 @@ func (s *session) releaseLink(l *link) {
 	if l.tempQueue != "" {
 		_ = s.c.v.DeleteQueue(l.tempQueue, false, false)
 	}
+	if l.dynamicQueue != "" {
+		_ = s.c.v.As(s.c.user).DeleteQueue(l.dynamicQueue, false, false)
+	}
+	if l.replyPrefix != "" {
+		s.c.v.UnregisterReplyTo(l.replyPrefix)
+	}
 	if l.mgmt != nil {
 		if l.mgmt.in == l {
 			l.mgmt.in = nil
@@ -158,13 +166,15 @@ func (s *session) refuseAttach(f *frame, err *amqpError) {
 		source = field(f.Fields, 5)
 	}
 	fields := []any{name, handle, !role, field(f.Fields, 3), field(f.Fields, 4), source, target}
-	if !role {
-		// We would be the receiver: no initial delivery count.
-		_ = s.send(perfAttach, fields, nil)
-	} else {
-		_ = s.send(perfAttach, append(fields, nil, nil, uint32(0)), nil)
+	if role {
+		// We would be the sender: an initial delivery count.
+		fields = append(fields, nil, nil, uint32(0))
 	}
-	_ = s.send(perfDetach, []any{handle, true, err.value()}, nil)
+	// Both frames in one write, so the client sees the refusal with the
+	// attach.
+	out := encodeFrame(FrameAMQP, s.channel, perfAttach, trimList(fields), nil)
+	out = append(out, encodeFrame(FrameAMQP, s.channel, perfDetach, []any{handle, true, err.value()}, nil)...)
+	_ = s.c.writeRaw(out)
 	s.closing[handle] = true
 }
 
@@ -199,6 +209,13 @@ func (s *session) attachPublisher(f *frame, l *link) *amqpError {
 	addrVal := describedField(target, 0)
 	addr, isStr := addrVal.(string)
 	switch {
+	case asBool(describedField(target, 4)):
+		reply, err := s.dynamicTarget(l, target)
+		if err != nil {
+			s.refuseAttach(f, err)
+			return nil
+		}
+		target = reply
 	case target == nil || addrVal == nil:
 		l.anonymous = true
 	case isStr && isV2Target(addr):
@@ -340,7 +357,19 @@ func (s *session) attachConsumer(f *frame, l *link) *amqpError {
 	addrVal := describedField(source, 0)
 	addr, isStr := addrVal.(string)
 	var queueName string
+	replySource := source
 	switch {
+	case asBool(describedField(source, 4)):
+		name, reply, volatile, err := s.dynamicSource(f, l, source)
+		if err != nil {
+			s.refuseAttach(f, err)
+			return nil
+		}
+		if volatile {
+			return s.attachVolatile(f, l, reply)
+		}
+		queueName, replySource, l.dynamicQueue = name, reply, name
+		addr = "/queues/" + quoteURI(name)
 	case isStr && strings.HasPrefix(addr, "/queues/"):
 		q, err := urldecode(strings.TrimPrefix(addr, "/queues/"))
 		if err != nil {
@@ -417,7 +446,7 @@ func (s *session) attachConsumer(f *frame, l *link) *amqpError {
 		sndSettle = 1
 	}
 	_ = s.send(perfAttach, []any{
-		l.name, l.handle, false, sndSettle, uint8(0), source, field(f.Fields, 6),
+		l.name, l.handle, false, sndSettle, uint8(0), replySource, field(f.Fields, 6),
 		nil, false, uint32(0), field(f.Fields, 10),
 	}, nil)
 	reg := c.srv.Broker.RegisterSubscription(broker.SubscriptionInfo{
@@ -595,6 +624,14 @@ func (s *session) handleFlow(f *frame) *amqpError {
 		if drain {
 			l.maybeDrained()
 		}
+	} else if l.replyPrefix != "" && drain {
+		// A volatile source buffers nothing: a drain ends at once.
+		s.mu.Lock()
+		l.deliveryCount += l.credit
+		l.credit = 0
+		l.drain = false
+		s.sendLinkFlowLocked(l, l.deliveryCount, 0, true)
+		s.mu.Unlock()
 	}
 	if echo {
 		s.mu.Lock()
@@ -1049,4 +1086,16 @@ func nonNegative(v any) (int64, bool) {
 		return x, x >= 0
 	}
 	return 0, false
+}
+
+// attachVolatile attaches a link on a volatile source: it has no queue, the
+// messages sent to its direct reply-to address reach it while it has credit.
+func (s *session) attachVolatile(f *frame, l *link, source any) *amqpError {
+	l.settled = true
+	s.links[l.handle] = l
+	_ = s.send(perfAttach, []any{
+		l.name, l.handle, false, uint8(1), uint8(0), source, field(f.Fields, 6),
+		nil, false, uint32(0), field(f.Fields, 10),
+	}, nil)
+	return nil
 }

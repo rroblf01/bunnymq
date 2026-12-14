@@ -465,6 +465,129 @@ def scenario_anonymous(host):
     return out
 
 
+def terminus_info(t):
+    """A terminus as [address with its generated name masked, durability,
+    expiry policy, timeout, dynamic, distribution mode, capabilities, dynamic
+    node properties]."""
+    import re
+    addr = t.address
+    if addr:
+        addr = re.sub(r"amq\.dyn-.*", "amq.dyn-<name>", addr)
+        addr = re.sub(r"amq\.rabbitmq\.reply-to\..*", "amq.rabbitmq.reply-to.<name>", addr)
+    def obj(d):
+        d.rewind()
+        return norm(d.get_object()) if d.next() else None
+
+    return [addr, t.durability, str(t.expiry_policy), t.timeout, t.dynamic, str(t.distribution_mode),
+            obj(t.capabilities), obj(t.properties)]
+
+
+def scenario_dynamic(host):
+    """Dynamic sources and targets: temporary-queue and
+    rabbitmq:volatile-queue capabilities, the generated address, the queue
+    behind it and its deletion on detach."""
+    from rabbitmq_amqp_python_client.qpid.proton.reactor import LinkOption
+
+    from rabbitmq_amqp_python_client.qpid.proton import Terminus
+
+    class Caps(LinkOption):
+        def __init__(self, caps, settled=False, target=False, expiry=None):
+            self.caps, self.settled, self.target, self.expiry = caps, settled, target, expiry
+
+        def apply(self, link):
+            t = link.target if self.target else link.source
+            if self.target:
+                t.address = None
+                t.dynamic = True
+            if self.expiry is not None:
+                t.expiry_policy = self.expiry
+            t.capabilities.put_array(False, 21)  # symbol array
+            t.capabilities.enter()
+            for c in self.caps:
+                t.capabilities.put_symbol(c)
+            t.capabilities.exit()
+            if self.settled:
+                link.snd_settle_mode = 1  # settled
+
+    out = {}
+
+    def queues():
+        import base64, json, urllib.request
+        req = urllib.request.Request(f"http://{host}:15672/api/queues")
+        req.add_header("Authorization", "Basic " + base64.b64encode(b"guest:guest").decode())
+        time.sleep(6)  # the management API's statistics interval
+        return sorted([q["name"].split("-")[0], q.get("exclusive"), q.get("durable"), q.get("auto_delete")]
+                      for q in json.load(urllib.request.urlopen(req)) if q["name"].startswith("amq.dyn"))
+
+    c = blocking(host)
+    try:
+        r = c.create_receiver(None, credit=10, dynamic=True, options=Caps(["temporary-queue"]))
+        out["temporary_source"] = terminus_info(r.link.remote_source)
+        addr = r.link.remote_source.address
+        out["temporary_queues"] = queues()
+        s = c.create_sender(addr)
+        send(s, Message(body="to-temp"))
+        out["temporary_received"] = norm(r.receive(timeout=5).body)
+        r.accept()
+        s.close()
+        r.close()
+        time.sleep(0.5)
+        out["temporary_after_detach"] = queues()
+    except Exception as e:
+        out["temporary_error"] = norm(str(e))
+    c.close()
+
+    c = blocking(host)
+    try:
+        r = c.create_receiver(None, credit=10, dynamic=True, options=Caps(["rabbitmq:volatile-queue"], settled=True, expiry=Terminus.EXPIRE_WITH_LINK))
+        out["volatile_source"] = terminus_info(r.link.remote_source)
+        addr = r.link.remote_source.address
+        s = c.create_sender(None)
+        out["volatile_sent"] = send(s, Message(body="to-volatile", address=addr))
+        out["volatile_received"] = norm(r.receive(timeout=5).body)
+        try:
+            s2 = c.create_sender(addr)
+            out["volatile_attach_target"] = "attached"
+            s2.close()
+        except Exception as e:
+            import re
+            out["volatile_attach_target"] = re.sub(r"reply-to\.[^']*'", "reply-to.<name>'",
+                                                   norm(str(e.args[0]).split("closed due to: ")[-1]))
+        s.close()
+        r.close()
+    except Exception as e:
+        out["volatile_error"] = norm(str(e))
+    c.close()
+
+    for label, opts in [("volatile_unsettled", Caps(["rabbitmq:volatile-queue"], expiry=Terminus.EXPIRE_WITH_LINK)),
+                        ("volatile_session_end", Caps(["rabbitmq:volatile-queue"], settled=True)), ("no_caps", None)]:
+        c = blocking(host)
+        try:
+            r = c.create_receiver(None, credit=10, dynamic=True, options=opts)
+            out[label] = terminus_info(r.link.remote_source)
+        except Exception as e:
+            out[label] = ["refused", norm(str(e.args[0]).split("closed due to: ")[-1])]
+        c.close()
+
+    c = blocking(host)
+    try:
+        s = c.create_sender(None, options=Caps(["temporary-queue"], target=True))
+        out["temporary_target"] = terminus_info(s.link.remote_target)
+        addr = s.link.remote_target.address
+        send(s, Message(body="via-dynamic-target"))
+        r = c.create_receiver(addr, credit=10)
+        out["target_received"] = norm(r.receive(timeout=5).body)
+        r.accept()
+        r.close()
+        s.close()
+        time.sleep(0.5)
+        out["target_after_detach"] = queues()
+    except Exception as e:
+        out["target_error"] = norm(str(e))
+    c.close()
+    return out
+
+
 def scenario_stream(host):
     """Consuming a stream: rabbitmq:stream-* filters, settlement and the
     x-stream-offset annotation."""
