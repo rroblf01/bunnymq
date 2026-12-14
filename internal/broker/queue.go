@@ -95,6 +95,10 @@ type Queue struct {
 	// Kind is the type shown for queues a protocol plugin declares with a
 	// type of its own (rabbit_mqtt_qos0_queue); empty means Opts.QueueType.
 	Kind string
+	// softLimit, when positive, drops the oldest ready messages beyond it:
+	// RabbitMQ's MQTT QoS 0 queue drops messages for a client that does not
+	// keep up (mqtt.mailbox_soft_limit).
+	softLimit int
 
 	mu   sync.Mutex
 	cond *sync.Cond
@@ -417,6 +421,9 @@ func (q *Queue) offer(e model.Entry, d *durability) (bool, *Error) {
 		for q.Opts.MaxLengthBytes > 0 && q.bytes > q.Opts.MaxLengthBytes && q.headReadyLocked() {
 			dropped = append(dropped, q.popLocked())
 		}
+	}
+	for q.softLimit > 0 && q.readyLenLocked() > q.softLimit && q.headReadyLocked() {
+		dropped = append(dropped, q.popLocked())
 	}
 	q.scheduleExpiryLocked()
 	q.cond.Signal()
@@ -1424,4 +1431,12 @@ func (q *Queue) HasConsumers() bool {
 // protocol channel, so the management API can say where a consumer lives.
 type ChannelRef interface {
 	ChannelRef() (connID uint64, channel int)
+}
+
+// SetSoftLimit makes the queue drop its oldest ready messages beyond n (none
+// when n is not positive), like RabbitMQ's MQTT QoS 0 queue.
+func (q *Queue) SetSoftLimit(n int) {
+	q.mu.Lock()
+	q.softLimit = n
+	q.mu.Unlock()
 }

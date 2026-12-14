@@ -337,8 +337,11 @@ Known limitations:
 - All standard MQTT 5 property identifiers are parsed and user properties are
   preserved.
 - Retained messages are not replicated (there is no clustering).
-- The QoS 0 session queue reports RabbitMQ's type but is a classic queue: it
-  does not drop messages for slow clients (`mqtt.mailbox_soft_limit`).
+- The QoS 0 session queue reports RabbitMQ's type and, like RabbitMQ, drops
+  its oldest messages while more than `mqtt.mailbox_soft_limit` (200; 0
+  never drops) wait for a client that does not keep up. RabbitMQ counts the
+  messages in the connection's mailbox and also checks that the socket is
+  busy; BunnyMQ counts the messages waiting in the queue.
 - Subscription identifiers are taken from the subscriptions at delivery;
   RabbitMQ records them when the message is routed, which differs only for a
   message queued before a matching subscription was added.

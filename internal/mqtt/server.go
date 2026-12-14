@@ -35,6 +35,10 @@ type Server struct {
 	// IgnoreColonsInUsername is mqtt.ignore_colons_in_username: usernames
 	// do not select a vhost.
 	IgnoreColonsInUsername bool
+	// MailboxSoftLimit is mqtt.mailbox_soft_limit: a QoS 0 session queue
+	// drops its oldest messages beyond it while the client does not keep up
+	// (0 never drops).
+	MailboxSoftLimit int
 
 	// clients holds the connection of each vhost and client identifier, so
 	// a new connection takes the session over as in RabbitMQ.
@@ -843,6 +847,9 @@ func (c *conn) subscribe(filter string, opts subOptions) byte {
 				kind = "rabbit_mqtt_qos0_queue"
 			}
 			q, err = c.v.As(c.user).DeclarePluginQueue(name, true, !c.persistent, args, c.owner(), kind)
+			if q != nil && kind != "" {
+				q.SetSoftLimit(c.srv.MailboxSoftLimit)
+			}
 		}
 		if q == nil {
 			return c.declareFailure(err)

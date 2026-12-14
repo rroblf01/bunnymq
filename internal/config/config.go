@@ -63,7 +63,10 @@ type Config struct {
 	// MQTTMaxSessionExpiry the cap on session expiry intervals in seconds
 	// (mqtt.max_session_expiry_interval_seconds, a day; 0xFFFFFFFF for
 	// infinity).
-	MQTTPrefetch         int    `json:"mqtt_prefetch"`
+	MQTTPrefetch int `json:"mqtt_prefetch"`
+	// MQTTMailboxSoftLimit is mqtt.mailbox_soft_limit (200, as in RabbitMQ;
+	// 0 never drops QoS 0 messages).
+	MQTTMailboxSoftLimit int    `json:"mqtt_mailbox_soft_limit"`
 	MQTTMaxSessionExpiry uint32 `json:"mqtt_max_session_expiry_interval_seconds"`
 	// Stream protocol settings: the host and port Metadata advertises
 	// (stream.advertised_host and stream.advertised_port; the host name and
@@ -162,6 +165,7 @@ func Default() *Config {
 		AMQPTLSListen:        ":5671",
 		MQTTListen:           ":1883",
 		MQTTPrefetch:         10,
+		MQTTMailboxSoftLimit: 200,
 		MQTTMaxSessionExpiry: 86400,
 		MQTTTLSListen:        ":8883",
 		STOMPListen:          ":61613",

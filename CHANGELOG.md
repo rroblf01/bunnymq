@@ -11,6 +11,9 @@
 - STOMP clients choose the vhost with the CONNECT `host` header, as in
   RabbitMQ.
 - MQTT 3.1 (`MQIsdp`) clients are accepted, as in RabbitMQ.
+- `mqtt.mailbox_soft_limit`: the QoS 0 session queue drops its oldest
+  messages while more than the limit (200) wait for a slow client, as in
+  RabbitMQ.
 - The event exchange publishes authentication, connection, channel and
   consumer events for MQTT, STOMP, AMQP 1.0 and stream protocol clients, and
   events for operator policies, user limits and topic permissions, with

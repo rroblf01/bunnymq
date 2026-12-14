@@ -505,8 +505,8 @@ func runServe(cfgPath string) {
 		AnonymousUser: cfg.AnonymousLoginUser, AnonymousPass: cfg.AnonymousLoginPass,
 	}
 	mqttSrv := &mqtt.Server{Broker: b, VHost: vhostOr(cfg.MQTTVHost, cfg.DefaultVHost), Version: version, Log: logger,
-		IgnoreColonsInUsername: cfg.MQTTIgnoreColons,
-		MaxInflight:            cfg.MQTTPrefetch, MaxSessionExpiry: cfg.MQTTMaxSessionExpiry}
+		IgnoreColonsInUsername: cfg.MQTTIgnoreColons, MailboxSoftLimit: cfg.MQTTMailboxSoftLimit,
+		MaxInflight: cfg.MQTTPrefetch, MaxSessionExpiry: cfg.MQTTMaxSessionExpiry}
 	stompSrv := &stomp.Server{Broker: b, VHost: vhostOr(cfg.STOMPVHost, cfg.DefaultVHost), Version: version, Log: logger}
 	streamSrv := &stream.Server{
 		Broker: b, Log: logger, RabbitMQVersion: amqp10.RabbitMQVersion,

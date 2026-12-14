@@ -216,6 +216,12 @@ func applyRabbitKey(cfg *Config, key, value string, seen map[string]bool) error 
 		cfg.MQTTVHost = value
 	case key == "mqtt.ignore_colons_in_username":
 		cfg.MQTTIgnoreColons = value == "true"
+	case key == "mqtt.mailbox_soft_limit":
+		n, err := strconv.Atoi(value)
+		if err != nil || n < 0 {
+			return fmt.Errorf("invalid mqtt.mailbox_soft_limit %q", value)
+		}
+		cfg.MQTTMailboxSoftLimit = n
 	case key == "mqtt.prefetch":
 		n, err := strconv.Atoi(value)
 		if err != nil || n < 1 {
