@@ -451,6 +451,9 @@ func TestPublisherConfirms(t *testing.T) {
 	c := dialTest(t, srv)
 	c.openChannel(1)
 	c.declareQueue(1, "confirm.queue")
+	// Publishes before confirm.select are not numbered.
+	c.publish(1, "", "confirm.queue", []byte("unconfirmed"))
+	c.publish(1, "", "confirm.queue", []byte("unconfirmed"))
 	c.sendMethod(1, amqp.ClassConfirm, amqp.ConfirmSelect, func(w *amqp.Writer) { w.U8(0) })
 	classID, methodID, _ := c.readMethod(1)
 	if classID != amqp.ClassConfirm || methodID != amqp.ConfirmSelectOk {

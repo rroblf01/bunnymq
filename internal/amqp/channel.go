@@ -136,6 +136,11 @@ func (ch *channel) sendContent(prefix []byte, msg *model.Message) error {
 }
 
 func (ch *channel) fail(code uint16, text string) {
+	if code == ReplyInternalError {
+		// A hard error: RabbitMQ closes the connection, not the channel.
+		ch.conn.protocolError(code, text)
+		return
+	}
 	ch.mu.Lock()
 	if ch.closed {
 		ch.mu.Unlock()
@@ -1173,8 +1178,13 @@ func (ch *channel) routePublish(p *pendingPublish, durable *sync.WaitGroup) bool
 	}
 	ch.mu.Lock()
 	confirms := ch.confirms
-	ch.publishSeq++
-	seq := ch.publishSeq
+	var seq uint64
+	if confirms != nil {
+		// Publishes before confirm.select are not numbered: the first
+		// confirmed publish is delivery tag 1.
+		ch.publishSeq++
+		seq = ch.publishSeq
+	}
 	ch.mu.Unlock()
 
 	msg := &model.Message{Exchange: p.exchange, RoutingKey: p.routingKey, Properties: p.props, Body: p.body}
