@@ -521,6 +521,10 @@ func applyQueueDelete(b *Broker, c *command) error {
 	if err != nil {
 		return err
 	}
+	if q, ok := v.Queue(c.Name); ok && c.Inc != "" && q.Inc != c.Inc {
+		// A later queue of the same name.
+		return errf(CodeNotFound, "no queue '%s' in vhost '%s'", c.Name, v.Name)
+	}
 	if !v.removeQueue(c.Actor, c.Name) {
 		return errf(CodeNotFound, "no queue '%s' in vhost '%s'", c.Name, v.Name)
 	}

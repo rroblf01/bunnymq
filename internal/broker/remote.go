@@ -983,14 +983,25 @@ var LostNodeGrace = 5 * time.Second
 
 // DropQueuesOf deletes the exclusive and transient queues node held, as
 // RabbitMQ does when a node is lost (they died with it) or restarts.
+// The queues are those node holds when it is called; they are deleted in
+// the background.
 func (b *Broker) DropQueuesOf(node string) {
+	var cmds []*command
 	for _, v := range b.VHosts() {
 		for _, q := range v.Queues() {
 			if q.Home == node && (q.Exclusive || !q.Durable) {
-				_ = b.exec(&command{Op: opQueueDelete, Actor: InternalActor, VHost: v.Name, Name: q.Name})
+				cmds = append(cmds, &command{Op: opQueueDelete, Actor: InternalActor, VHost: v.Name, Name: q.Name, Inc: q.Inc})
 			}
 		}
 	}
+	if len(cmds) == 0 {
+		return
+	}
+	go func() {
+		for _, c := range cmds {
+			_ = b.exec(c)
+		}
+	}()
 }
 
 func (r *remote) peerChanged(node string, up bool) {

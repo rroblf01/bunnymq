@@ -463,6 +463,17 @@ func runServe(cfgPath string) {
 		logger.Error("cannot start", "error", err)
 		os.Exit(1)
 	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if clustered(cfg) {
+		node, tr, err := startCluster(ctx, cfg, b, logger)
+		if err != nil {
+			logger.Error("cannot join the cluster", "error", err)
+			os.Exit(1)
+		}
+		defer tr.Close()
+		defer node.Stop()
+	}
 	b.StartAlarms(memLimit, cfg.DiskFreeLimitBytes(total), cfg.DataDir)
 	if cfg.ClusterName != "" {
 		_ = b.SetClusterName(cfg.ClusterName)
@@ -506,9 +517,7 @@ func runServe(cfgPath string) {
 		logger.Info("definitions loaded", "path", cfg.LoadDefinitions)
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	go trimMemory(ctx, 10*time.Second, 32<<20)
-	defer stop()
 
 	tlsCfg, err := buildTLS(cfg)
 	if err != nil {
