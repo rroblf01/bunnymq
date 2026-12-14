@@ -14,6 +14,10 @@
   `rabbitmqctl trace_on` and `trace_off`, and the vhost `tracing` field of the
   management API. AMQP 0-9-1 publishes and deliveries are traced with
   RabbitMQ's routing keys and headers.
+- The event exchange: with `rabbitmq_event_exchange` enabled, the default
+  vhost's `amq.rabbitmq.event` exchange receives RabbitMQ's events
+  (connections, channels, consumers, queues, exchanges, bindings, users,
+  permissions, policies, limits and vhosts) with the same names and headers.
 - Sender-selected distribution: the `CC` and `BCC` headers add routing keys,
   and `BCC` is removed before delivery.
 

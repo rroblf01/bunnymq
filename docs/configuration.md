@@ -57,7 +57,10 @@ not started, and so on. When neither is present every implemented plugin is
 enabled: `rabbitmq_management`, `rabbitmq_prometheus`, `rabbitmq_mqtt`,
 `rabbitmq_stomp`, `rabbitmq_web_mqtt`, `rabbitmq_web_stomp` and `rabbitmq_stream`.
 `rabbitmq_management_agent`, `rabbitmq_amqp1_0` and `rabbitmq_web_dispatch` are
-built in. Other plugins are reported as unsupported and ignored.
+built in. `rabbitmq_consistent_hash_exchange` (the `x-consistent-hash` exchange
+type) and `rabbitmq_event_exchange` (the `amq.rabbitmq.event` exchange) are
+built in too but, as in RabbitMQ, only active when listed. Other plugins are
+reported as unsupported and ignored.
 
 ### RabbitMQ environment variables
 

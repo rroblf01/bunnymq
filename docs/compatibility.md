@@ -169,6 +169,19 @@ Implemented:
   the exchange as `publish.<exchange>` and `deliver.<queue>` messages with
   RabbitMQ's headers. Publishes and deliveries over MQTT, STOMP, AMQP 1.0 and
   the stream protocol are not traced.
+- The `amq.rabbitmq.event` exchange of the event exchange plugin, built in
+  and available in the default vhost when `rabbitmq_event_exchange` is in
+  `enabled_plugins`. Events have RabbitMQ 4.3's names and headers (an empty,
+  persistent body, the event in the routing key, `timestamp_in_ms` and
+  `user_who_performed_action` headers) and were checked against RabbitMQ:
+  authentication, connections, channels and consumers over AMQP 0-9-1;
+  exchanges, queues and bindings whatever the protocol; users, permissions,
+  policies, vhost limits and vhosts changed through the management API or
+  `rabbitmqctl`. Erlang-specific values (pids, addresses, client properties,
+  arguments) are rendered the same way. Connections over MQTT, STOMP, AMQP 1.0
+  and the stream protocol, operator policies, user limits and topic
+  permissions publish no events, and deleting a queue does not publish a
+  `binding.deleted` event for each of its bindings.
 
 Known limitations:
 
@@ -540,7 +553,8 @@ listed with the other connections in the management API.
 - Clustering, mirrors and quorum queues with Raft.
 - Federation and shovel.
 - OAuth, LDAP and external identity providers.
-- Arbitrary RabbitMQ plugins (the delayed message exchange is built in).
+- Arbitrary RabbitMQ plugins (the delayed message, consistent hash and event
+  exchanges are built in).
 - AMQP 0-10 and MQTT 3.1.
 - Erlang distribution: `rabbitmqctl` reaches only the local node, through a
   unix socket, and cluster commands report a standalone node.

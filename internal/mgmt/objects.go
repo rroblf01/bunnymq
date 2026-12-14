@@ -91,7 +91,7 @@ func (s *Server) handleVHostPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, existed := s.Broker.VHost(name)
-	if err := s.Broker.DeclareVHost(name); err != nil {
+	if err := s.Broker.DeclareVHostAs(actor(r), name); err != nil {
 		badRequest(w, err.Error())
 		return
 	}
@@ -105,13 +105,16 @@ func (s *Server) handleVHostPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if user := currentUser(r); user != "" && user != CLIUser {
-		_ = s.Broker.Auth().SetPermission(user, auth.Permission{VHost: name, Configure: ".*", Write: ".*", Read: ".*"})
+		p := auth.Permission{VHost: name, Configure: ".*", Write: ".*", Read: ".*"}
+		if s.Broker.Auth().SetPermission(user, p) == nil {
+			s.emitPermissionCreated(r, user, p)
+		}
 	}
 	w.WriteHeader(http.StatusCreated)
 }
 
 func (s *Server) handleVHostDelete(w http.ResponseWriter, r *http.Request) {
-	if err := s.Broker.DeleteVHost(r.PathValue("vhost")); err != nil {
+	if err := s.Broker.DeleteVHostAs(actor(r), r.PathValue("vhost")); err != nil {
 		notFound(w)
 		return
 	}
@@ -242,7 +245,7 @@ func (s *Server) handleExchangePut(w http.ResponseWriter, r *http.Request) {
 	}
 	name := exchangeName(r.PathValue("name"))
 	_, existed := v.Exchange(name)
-	if _, err := v.DeclareExchange(name, req.Type, false, req.Durable, req.AutoDelete, req.Internal, normalizeTable(req.Arguments)); err != nil {
+	if _, err := v.As(actor(r)).DeclareExchange(name, req.Type, false, req.Durable, req.AutoDelete, req.Internal, normalizeTable(req.Arguments)); err != nil {
 		brokerError(w, err)
 		return
 	}
@@ -259,7 +262,7 @@ func (s *Server) handleExchangeDelete(w http.ResponseWriter, r *http.Request) {
 		notFound(w)
 		return
 	}
-	if err := v.DeleteExchange(exchangeName(r.PathValue("name")), r.URL.Query().Get("if-unused") == "true"); err != nil {
+	if err := v.As(actor(r)).DeleteExchange(exchangeName(r.PathValue("name")), r.URL.Query().Get("if-unused") == "true"); err != nil {
 		brokerError(w, err)
 		return
 	}
@@ -464,7 +467,7 @@ func (s *Server) handleQueuePut(w http.ResponseWriter, r *http.Request) {
 	}
 	name := r.PathValue("name")
 	_, existed := v.Queue(name)
-	if _, err := v.DeclareQueue(name, false, req.Durable, false, req.AutoDelete, normalizeTable(req.Arguments), ""); err != nil {
+	if _, err := v.As(actor(r)).DeclareQueue(name, false, req.Durable, false, req.AutoDelete, normalizeTable(req.Arguments), ""); err != nil {
 		brokerError(w, err)
 		return
 	}
@@ -482,7 +485,7 @@ func (s *Server) handleQueueDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	query := r.URL.Query()
-	if err := v.DeleteQueue(q.Name, query.Get("if-unused") == "true", query.Get("if-empty") == "true"); err != nil {
+	if err := v.As(actor(r)).DeleteQueue(q.Name, query.Get("if-unused") == "true", query.Get("if-empty") == "true"); err != nil {
 		brokerError(w, err)
 		return
 	}
@@ -749,9 +752,9 @@ func (s *Server) handleBindingCreate(w http.ResponseWriter, r *http.Request) {
 	args := normalizeTable(req.Arguments)
 	var err *broker.Error
 	if destType == "queue" {
-		err = v.BindQueue(dest, source, req.RoutingKey, args)
+		err = v.As(actor(r)).BindQueue(dest, source, req.RoutingKey, args)
 	} else {
-		err = v.BindExchange(dest, source, req.RoutingKey, args)
+		err = v.As(actor(r)).BindExchange(dest, source, req.RoutingKey, args)
 	}
 	if err != nil {
 		brokerError(w, err)
@@ -796,9 +799,9 @@ func (s *Server) handleBindingDelete(w http.ResponseWriter, r *http.Request) {
 	dest, _ := b["destination"].(string)
 	var err *broker.Error
 	if b["destination_type"] == "queue" {
-		err = v.UnbindQueue(dest, source, key, args)
+		err = v.As(actor(r)).UnbindQueue(dest, source, key, args)
 	} else {
-		err = v.UnbindExchange(dest, source, key, args)
+		err = v.As(actor(r)).UnbindExchange(dest, source, key, args)
 	}
 	if err != nil {
 		brokerError(w, err)

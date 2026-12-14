@@ -12,6 +12,7 @@ import (
 
 	"github.com/rroblf01/bunnymq/internal/auth"
 	"github.com/rroblf01/bunnymq/internal/broker"
+	"github.com/rroblf01/bunnymq/internal/model"
 )
 
 // The vhost limits, user limits and topic permissions endpoints answer like
@@ -117,6 +118,7 @@ func (s *Server) handleVHostLimitPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	v.SetLimit(name, n)
+	s.emitVHostLimits(r, v)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -127,7 +129,20 @@ func (s *Server) handleVHostLimitDelete(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	v.ClearLimit(r.PathValue("name"))
+	s.emitVHostLimits(r, v)
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// emitVHostLimits publishes the events RabbitMQ publishes when the
+// vhost-limits runtime parameter changes.
+func (s *Server) emitVHostLimits(r *http.Request, v *broker.VHost) {
+	who := actor(r)
+	s.Broker.Emit("parameter.set", who, model.Table{"component": "vhost-limits", "name": "limits", "vhost": v.Name})
+	h := model.Table{"name": "limits", "vhost": v.Name}
+	for k, n := range v.Limits() {
+		h[k] = n
+	}
+	s.Broker.Emit("vhost.limits.set", who, h)
 }
 
 // ---- user limits ----

@@ -75,7 +75,8 @@ def norm(value, host):
         # runs without its plugin.
         value = dict(value, exchange_types=[t for t in value["exchange_types"] if t != "x-delayed-message"])
     if isinstance(value, dict):
-        return {k: norm(v, host) for k, v in sorted(value.items())}
+        volatile = ("timestamp_in_ms", "connected_at", "peer_port")
+        return {norm(k, host): ("<n>" if k in volatile else norm(v, host)) for k, v in sorted(value.items())}
     if isinstance(value, (list, tuple)):
         return [norm(v, host) for v in value]
     if isinstance(value, bytes):
@@ -86,9 +87,10 @@ def norm(value, host):
     if isinstance(value, datetime.datetime):
         return "<time>"
     if isinstance(value, str):
-        value = value.replace(f"rabbit@{host}", "rabbit@<node>")
         value = re.sub(r"<[\w@.-]*\.\d+\.\d+>", "<pid>", value)
+        value = value.replace(f"rabbit@{host}", "rabbit@<node>")
         value = re.sub(r"\d+\.\d+\.\d+\.\d+:\d+", "<addr>", value)
+        value = re.sub(r"^\{\d+(,\d+){7}\}$", "<ip>", value)
         value = re.sub(r"amq\.gen-[\w-]+", "amq.gen-<id>", value)
         value = re.sub(r"amq\.ctag-[\w-]+", "amq.ctag-<id>", value)
     return value

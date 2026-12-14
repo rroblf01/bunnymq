@@ -81,8 +81,9 @@ func newExchange(v *VHost, name, typ string, durable, autoDelete, internal bool,
 	}
 }
 
-func (e *Exchange) BindQueue(q *Queue, routingKey string, args model.Table) {
-	e.bind(&Binding{Queue: q, RoutingKey: routingKey, Args: args})
+// BindQueue binds a queue and reports whether the binding is new.
+func (e *Exchange) BindQueue(q *Queue, routingKey string, args model.Table) bool {
+	return e.bind(&Binding{Queue: q, RoutingKey: routingKey, Args: args})
 }
 
 func (e *Exchange) UnbindQueue(q *Queue, routingKey string, args model.Table) bool {
@@ -91,8 +92,9 @@ func (e *Exchange) UnbindQueue(q *Queue, routingKey string, args model.Table) bo
 	return e.unbind(bindingKey{queue: q, key: routingKey}, args)
 }
 
-func (e *Exchange) BindExchange(dst *Exchange, routingKey string, args model.Table) {
-	e.bind(&Binding{Exchange: dst, RoutingKey: routingKey, Args: args})
+// BindExchange binds an exchange and reports whether the binding is new.
+func (e *Exchange) BindExchange(dst *Exchange, routingKey string, args model.Table) bool {
+	return e.bind(&Binding{Exchange: dst, RoutingKey: routingKey, Args: args})
 }
 
 func (e *Exchange) UnbindExchange(dst *Exchange, routingKey string, args model.Table) bool {
@@ -101,15 +103,17 @@ func (e *Exchange) UnbindExchange(dst *Exchange, routingKey string, args model.T
 	return e.unbind(bindingKey{exchange: dst, key: routingKey}, args)
 }
 
-// bind adds b unless an identical binding exists.
-func (e *Exchange) bind(b *Binding) {
+// bind adds b unless an identical binding exists, and reports whether it
+// did.
+func (e *Exchange) bind(b *Binding) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.find(keyOf(b), b.Args) != nil {
-		return
+		return false
 	}
 	e.bindings = append(e.bindings, b)
 	e.index(b)
+	return true
 }
 
 // BindingInfo is a management-facing view of a binding.

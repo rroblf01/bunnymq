@@ -577,7 +577,7 @@ func (q *Queue) checkIdle() {
 		return
 	}
 	q.mu.Unlock()
-	_ = q.VHost.deleteQueue(q.Name, false, false)
+	_ = q.VHost.deleteQueue(InternalActor, q.Name, false, false)
 }
 
 // insertLocked appends an entry to the FIFO of its priority.
@@ -903,7 +903,7 @@ func (q *Queue) RemoveConsumer(c *Consumer) {
 		q.stream.stopConsumer(c)
 	}
 	if deleteNow {
-		q.VHost.deleteQueue(q.Name, false, false)
+		q.VHost.deleteQueue(InternalActor, q.Name, false, false)
 	}
 }
 

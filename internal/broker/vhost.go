@@ -70,6 +70,13 @@ func (v *VHost) ensureBuiltins() {
 		{"amq.match", "headers", false},
 		{TraceExchange, "topic", true},
 	}
+	if v.broker.cfg.EventExchange && v.Name == v.broker.cfg.DefaultVHost {
+		builtins = append(builtins, struct {
+			name     string
+			typ      string
+			internal bool
+		}{EventExchange, "topic", true})
+	}
 	for _, b := range builtins {
 		if _, ok := v.exchanges[b.name]; !ok {
 			v.exchanges[b.name] = newExchange(v, b.name, b.typ, true, false, b.internal, model.Table{})
@@ -136,6 +143,10 @@ func (v *VHost) QueueFor(name, owner string) (*Queue, *Error) {
 
 // DeclareExchange creates an exchange or validates an existing declaration.
 func (v *VHost) DeclareExchange(name, typ string, passive, durable, autoDelete, internal bool, args model.Table) (*Exchange, *Error) {
+	return v.declareExchange(InternalActor, name, typ, passive, durable, autoDelete, internal, args)
+}
+
+func (v *VHost) declareExchange(actor, name, typ string, passive, durable, autoDelete, internal bool, args model.Table) (*Exchange, *Error) {
 	if name == "" {
 		return nil, errf(CodeAccessRefused, "the default exchange cannot be declared")
 	}
@@ -199,11 +210,16 @@ func (v *VHost) DeclareExchange(name, typ string, passive, durable, autoDelete, 
 	v.exchanges[name] = e
 	v.mu.Unlock()
 	v.broker.save()
+	v.emitExchangeCreated(actor, e)
 	return e, nil
 }
 
 // DeleteExchange removes an exchange.
 func (v *VHost) DeleteExchange(name string, ifUnused bool) *Error {
+	return v.deleteExchange(InternalActor, name, ifUnused)
+}
+
+func (v *VHost) deleteExchange(actor, name string, ifUnused bool) *Error {
 	v.mu.Lock()
 	e, ok := v.exchanges[name]
 	if !ok {
@@ -234,6 +250,13 @@ func (v *VHost) DeleteExchange(name string, ifUnused bool) *Error {
 		}
 	}
 	v.broker.save()
+	// RabbitMQ 4.3 marks the deletion in progress with a runtime parameter.
+	mark := func() model.Table {
+		return model.Table{"component": "exchange-delete-in-progress", "name": name, "vhost": v.Name}
+	}
+	v.broker.Emit("parameter.set", actor, mark())
+	v.emitExchangeDeleted(actor, name)
+	v.broker.Emit("parameter.cleared", actor, mark())
 	return nil
 }
 
@@ -247,17 +270,17 @@ func (v *VHost) maybeAutoDeleteExchange(e *Exchange) {
 
 // DeclareQueue creates a queue or validates an existing declaration.
 func (v *VHost) DeclareQueue(name string, passive, durable, exclusive, autoDelete bool, args model.Table, owner string) (*Queue, *Error) {
-	return v.declareQueue(name, passive, durable, exclusive, autoDelete, args, owner, true, "")
+	return v.declareQueue(InternalActor, name, passive, durable, exclusive, autoDelete, args, owner, true, "")
 }
 
 // DeclarePluginQueue declares a queue for a protocol plugin as RabbitMQ's
 // MQTT plugin does: its arguments are kept as given, without x-queue-type,
 // and kind, when set, is the type it reports.
 func (v *VHost) DeclarePluginQueue(name string, durable, exclusive bool, args model.Table, owner, kind string) (*Queue, *Error) {
-	return v.declareQueue(name, false, durable, exclusive, false, args, owner, false, kind)
+	return v.declareQueue(InternalActor, name, false, durable, exclusive, false, args, owner, false, kind)
 }
 
-func (v *VHost) declareQueue(name string, passive, durable, exclusive, autoDelete bool, args model.Table, owner string, typed bool, kind string) (*Queue, *Error) {
+func (v *VHost) declareQueue(actor, name string, passive, durable, exclusive, autoDelete bool, args model.Table, owner string, typed bool, kind string) (*Queue, *Error) {
 	generated := false
 	if name == "" {
 		// Server-named queues keep the flags the client asked for.
@@ -328,15 +351,16 @@ func (v *VHost) declareQueue(name string, passive, durable, exclusive, autoDelet
 	v.broker.stats.QueuesDeclared.Add(1)
 	v.broker.stats.QueuesCreated.Add(1)
 	v.broker.save()
+	v.emitQueueCreated(actor, q)
 	return q, nil
 }
 
 // DeleteQueue removes a queue and all of its bindings.
 func (v *VHost) DeleteQueue(name string, ifUnused, ifEmpty bool) *Error {
-	return v.deleteQueue(name, ifUnused, ifEmpty)
+	return v.deleteQueue(InternalActor, name, ifUnused, ifEmpty)
 }
 
-func (v *VHost) deleteQueue(name string, ifUnused, ifEmpty bool) *Error {
+func (v *VHost) deleteQueue(actor, name string, ifUnused, ifEmpty bool) *Error {
 	v.mu.Lock()
 	q, ok := v.queues[name]
 	if !ok {
@@ -376,6 +400,7 @@ func (v *VHost) deleteQueue(name string, ifUnused, ifEmpty bool) *Error {
 		_ = v.broker.store.DeleteQueue(v.Name, name)
 	}
 	v.broker.save()
+	v.emitQueueDeleted(actor, q)
 	return nil
 }
 
@@ -396,7 +421,7 @@ func (v *VHost) DeleteExclusive(owner string) {
 	}
 	v.mu.RUnlock()
 	for _, name := range names {
-		_ = v.deleteQueue(name, false, false)
+		_ = v.deleteQueue(InternalActor, name, false, false)
 	}
 }
 
@@ -411,6 +436,10 @@ func (v *VHost) PurgeQueue(name string) (int, *Error) {
 
 // BindQueue creates a queue binding.
 func (v *VHost) BindQueue(queueName, exchangeName, routingKey string, args model.Table) *Error {
+	return v.bindQueue(InternalActor, queueName, exchangeName, routingKey, args)
+}
+
+func (v *VHost) bindQueue(actor, queueName, exchangeName, routingKey string, args model.Table) *Error {
 	q, ok := v.Queue(queueName)
 	if !ok {
 		return errf(CodeNotFound, "queue %q not found", queueName)
@@ -425,13 +454,19 @@ func (v *VHost) BindQueue(queueName, exchangeName, routingKey string, args model
 	if err := ex.validateBinding(q, routingKey); err != nil {
 		return err
 	}
-	ex.BindQueue(q, routingKey, args)
+	if ex.BindQueue(q, routingKey, args) {
+		v.emitBinding("binding.created", actor, ex, &Binding{Queue: q, RoutingKey: routingKey, Args: args})
+	}
 	v.broker.save()
 	return nil
 }
 
 // UnbindQueue removes a queue binding.
 func (v *VHost) UnbindQueue(queueName, exchangeName, routingKey string, args model.Table) *Error {
+	return v.unbindQueue(InternalActor, queueName, exchangeName, routingKey, args)
+}
+
+func (v *VHost) unbindQueue(actor, queueName, exchangeName, routingKey string, args model.Table) *Error {
 	q, ok := v.Queue(queueName)
 	if !ok {
 		return errf(CodeNotFound, "queue %q not found", queueName)
@@ -446,6 +481,7 @@ func (v *VHost) UnbindQueue(queueName, exchangeName, routingKey string, args mod
 	if !ex.UnbindQueue(q, routingKey, args) {
 		return errf(CodeNotFound, "binding not found")
 	}
+	v.emitBinding("binding.deleted", actor, ex, &Binding{Queue: q, RoutingKey: routingKey, Args: args})
 	v.broker.save()
 	v.maybeAutoDeleteExchange(ex)
 	return nil
@@ -453,6 +489,10 @@ func (v *VHost) UnbindQueue(queueName, exchangeName, routingKey string, args mod
 
 // BindExchange creates an exchange-to-exchange binding.
 func (v *VHost) BindExchange(destination, source, routingKey string, args model.Table) *Error {
+	return v.bindExchange(InternalActor, destination, source, routingKey, args)
+}
+
+func (v *VHost) bindExchange(actor, destination, source, routingKey string, args model.Table) *Error {
 	if destination == "" || source == "" {
 		return errDefaultExchange()
 	}
@@ -467,13 +507,19 @@ func (v *VHost) BindExchange(destination, source, routingKey string, args model.
 	if err := src.validateBinding(nil, routingKey); err != nil {
 		return err
 	}
-	src.BindExchange(dst, routingKey, args)
+	if src.BindExchange(dst, routingKey, args) {
+		v.emitBinding("binding.created", actor, src, &Binding{Exchange: dst, RoutingKey: routingKey, Args: args})
+	}
 	v.broker.save()
 	return nil
 }
 
 // UnbindExchange removes an exchange-to-exchange binding.
 func (v *VHost) UnbindExchange(destination, source, routingKey string, args model.Table) *Error {
+	return v.unbindExchange(InternalActor, destination, source, routingKey, args)
+}
+
+func (v *VHost) unbindExchange(actor, destination, source, routingKey string, args model.Table) *Error {
 	if destination == "" || source == "" {
 		return errDefaultExchange()
 	}
@@ -488,6 +534,7 @@ func (v *VHost) UnbindExchange(destination, source, routingKey string, args mode
 	if !src.UnbindExchange(dst, routingKey, args) {
 		return errf(CodeNotFound, "binding not found")
 	}
+	v.emitBinding("binding.deleted", actor, src, &Binding{Exchange: dst, RoutingKey: routingKey, Args: args})
 	v.broker.save()
 	v.maybeAutoDeleteExchange(src)
 	return nil
@@ -511,6 +558,7 @@ func (v *VHost) deleteExchangeIfAuto(e *Exchange) {
 		}
 	}
 	v.broker.save()
+	v.emitExchangeDeleted(InternalActor, e.Name)
 }
 
 // PublishResult describes the outcome of routing a message.

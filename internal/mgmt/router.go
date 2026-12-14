@@ -127,6 +127,16 @@ func currentUser(r *http.Request) string {
 	return u
 }
 
+// actor names the request's user in the event exchange's
+// user_who_performed_action, as RabbitMQ does: the command line tools are
+// rmq-cli.
+func actor(r *http.Request) string {
+	if u := currentUser(r); u != CLIUser {
+		return u
+	}
+	return "rmq-cli"
+}
+
 // allowed applies the route's tag requirement and, for routes scoped to a
 // vhost, RabbitMQ's vhost access rule: monitoring users may read every vhost,
 // other users need permissions on it.

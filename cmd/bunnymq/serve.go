@@ -98,6 +98,7 @@ func openBroker(cfg *config.Config) (*broker.Broker, error) {
 		DefaultVHost: cfg.DefaultVHost, SyncWrites: cfg.SyncWrites, NodeName: cfg.NodeName,
 		ConsumerTimeout: timeout, ConsumerTimeoutClose: cfg.ConsumerTimeoutResponse == "close_channel",
 		ConsistentHashExchange: slices.Contains(cfg.EnabledPlugins, config.PluginConsistentHash),
+		EventExchange:          slices.Contains(cfg.EnabledPlugins, config.PluginEventExchange),
 	}, st, au)
 }
 

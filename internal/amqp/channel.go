@@ -41,8 +41,12 @@ type txSettle struct {
 }
 
 type channel struct {
-	id   uint16
-	conn *amqpConn
+	// pid names the channel in the event exchange's events; closedEvent is
+	// set once channel.closed is published.
+	pid         string
+	closedEvent atomic.Bool
+	id          uint16
+	conn        *amqpConn
 
 	mu         sync.Mutex
 	closed     bool
@@ -202,6 +206,7 @@ func (ch *channel) cleanup() {
 	for _, c := range consumers {
 		if c.Queue != nil {
 			c.Queue.RemoveConsumer(c)
+			ch.emitConsumerDeleted(c)
 		}
 	}
 }
@@ -415,7 +420,7 @@ func (ch *channel) handleExchange(methodID uint16, r *Reader) bool {
 			ch.fail(ReplyAccessRefused, "access refused to exchange "+name)
 			return false
 		}
-		_, err := v.DeclareExchange(name, typ, passive, durable, autoDelete, internal, args)
+		_, err := v.As(ch.conn.user).DeclareExchange(name, typ, passive, durable, autoDelete, internal, args)
 		if err != nil {
 			ch.fail(err.Code, err.Text)
 			return false
@@ -446,7 +451,7 @@ func (ch *channel) handleExchange(methodID uint16, r *Reader) bool {
 			return false
 		}
 		// Deleting a missing exchange succeeds, as in RabbitMQ.
-		if err := v.DeleteExchange(name, ifUnused); err != nil && err.Code != ReplyNotFound {
+		if err := v.As(ch.conn.user).DeleteExchange(name, ifUnused); err != nil && err.Code != ReplyNotFound {
 			ch.fail(err.Code, err.Text)
 			return false
 		}
@@ -472,7 +477,7 @@ func (ch *channel) handleExchange(methodID uint16, r *Reader) bool {
 		if !ch.topicAllowed(source, key, "read") {
 			return false
 		}
-		if err := v.BindExchange(destination, source, key, args); err != nil {
+		if err := v.As(ch.conn.user).BindExchange(destination, source, key, args); err != nil {
 			ch.fail(err.Code, err.Text)
 			return false
 		}
@@ -498,7 +503,7 @@ func (ch *channel) handleExchange(methodID uint16, r *Reader) bool {
 		if !ch.topicAllowed(source, key, "read") {
 			return false
 		}
-		if err := v.UnbindExchange(destination, source, key, args); err != nil {
+		if err := v.As(ch.conn.user).UnbindExchange(destination, source, key, args); err != nil {
 			ch.fail(err.Code, err.Text)
 			return false
 		}
@@ -547,7 +552,7 @@ func (ch *channel) handleQueue(methodID uint16, r *Reader) bool {
 			ch.fail(ReplyAccessRefused, "access refused to queue "+resource)
 			return false
 		}
-		q, err := v.DeclareQueue(name, passive, durable, exclusive, autoDelete, args, ch.conn.baseCtx)
+		q, err := v.As(ch.conn.user).DeclareQueue(name, passive, durable, exclusive, autoDelete, args, ch.conn.baseCtx)
 		if err != nil {
 			ch.fail(err.Code, err.Text)
 			return false
@@ -586,7 +591,7 @@ func (ch *channel) handleQueue(methodID uint16, r *Reader) bool {
 			ch.fail(err.Code, err.Text)
 			return false
 		}
-		if err := v.BindQueue(queue, exchange, key, args); err != nil {
+		if err := v.As(ch.conn.user).BindQueue(queue, exchange, key, args); err != nil {
 			ch.fail(err.Code, err.Text)
 			return false
 		}
@@ -615,7 +620,7 @@ func (ch *channel) handleQueue(methodID uint16, r *Reader) bool {
 			ch.fail(err.Code, err.Text)
 			return false
 		}
-		if err := v.UnbindQueue(queue, exchange, key, args); err != nil {
+		if err := v.As(ch.conn.user).UnbindQueue(queue, exchange, key, args); err != nil {
 			ch.fail(err.Code, err.Text)
 			return false
 		}
@@ -680,7 +685,7 @@ func (ch *channel) handleQueue(methodID uint16, r *Reader) bool {
 			if !q.IsStream() { // RabbitMQ reports 0 for streams
 				count, _ = q.Depth()
 			}
-			if err := v.DeleteQueue(queue, ifUnused, ifEmpty); err != nil && err.Code != ReplyNotFound {
+			if err := v.As(ch.conn.user).DeleteQueue(queue, ifUnused, ifEmpty); err != nil && err.Code != ReplyNotFound {
 				ch.fail(err.Code, err.Text)
 				return false
 			}
@@ -815,6 +820,7 @@ func (ch *channel) handleBasic(methodID uint16, r *Reader) bool {
 			}
 		}
 		c.Ready.Store(true)
+		ch.emitConsumerCreated(c, args)
 		q.Notify()
 		return true
 
@@ -850,6 +856,7 @@ func (ch *channel) handleBasic(methodID uint16, r *Reader) bool {
 		// Outstanding deliveries stay unacked: after basic.cancel the client
 		// may still acknowledge them, as in RabbitMQ.
 		c.Queue.RemoveConsumer(c)
+		ch.emitConsumerDeleted(c)
 		if !noWait {
 			w := NewWriter()
 			w.ShortStr(tag)

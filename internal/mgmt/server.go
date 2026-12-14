@@ -704,6 +704,18 @@ func (s *Server) handleUserPut(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, err.Error())
 		return
 	}
+	who := actor(r)
+	switch {
+	case !existed:
+		s.Broker.Emit("user.created", who, model.Table{"name": name})
+	case req.Password != nil || req.PasswordHash != nil:
+		s.Broker.Emit("user.password.changed", who, model.Table{"name": name})
+	}
+	tags := make([]any, len(req.Tags))
+	for i, t := range req.Tags {
+		tags[i] = t
+	}
+	s.Broker.Emit("user.tags.set", who, model.Table{"name": name, "tags": tags})
 	if existed {
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -716,7 +728,14 @@ func (s *Server) handleUserDelete(w http.ResponseWriter, r *http.Request) {
 		notFound(w)
 		return
 	}
+	s.Broker.Emit("user.deleted", actor(r), model.Table{"name": r.PathValue("name")})
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) emitPermissionCreated(r *http.Request, user string, p auth.Permission) {
+	s.Broker.Emit("permission.created", actor(r), model.Table{
+		"user": user, "vhost": p.VHost, "configure": p.Configure, "write": p.Write, "read": p.Read,
+	})
 }
 
 func (s *Server) handleUserPermissions(w http.ResponseWriter, r *http.Request) {
@@ -776,10 +795,12 @@ func (s *Server) handlePermissionPut(w http.ResponseWriter, r *http.Request) {
 			existed = existed || p.VHost == vhost
 		}
 	}
-	if err := s.Broker.Auth().SetPermission(user, auth.Permission{VHost: vhost, Configure: req.Configure, Write: req.Write, Read: req.Read}); err != nil {
+	perm := auth.Permission{VHost: vhost, Configure: req.Configure, Write: req.Write, Read: req.Read}
+	if err := s.Broker.Auth().SetPermission(user, perm); err != nil {
 		badRequest(w, err.Error())
 		return
 	}
+	s.emitPermissionCreated(r, user, perm)
 	if existed {
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -792,6 +813,7 @@ func (s *Server) handlePermissionDelete(w http.ResponseWriter, r *http.Request) 
 		notFound(w)
 		return
 	}
+	s.Broker.Emit("permission.deleted", actor(r), model.Table{"user": r.PathValue("user"), "vhost": r.PathValue("vhost")})
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -890,6 +912,16 @@ func (s *Server) putPolicy(w http.ResponseWriter, r *http.Request, operator bool
 		brokerError(w, err)
 		return
 	}
+	if !operator {
+		applyTo := p.ApplyTo
+		if applyTo == "" {
+			applyTo = "all"
+		}
+		s.Broker.Emit("policy.set", actor(r), model.Table{
+			"name": p.Name, "vhost": v.Name, "pattern": p.Pattern, "apply-to": applyTo,
+			"priority": int32(p.Priority), "definition": p.Definition,
+		})
+	}
 	if existed {
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -910,6 +942,9 @@ func (s *Server) deletePolicy(w http.ResponseWriter, r *http.Request, operator b
 	if err := del(r.PathValue("name")); err != nil {
 		notFound(w)
 		return
+	}
+	if !operator {
+		s.Broker.Emit("policy.cleared", actor(r), model.Table{"name": r.PathValue("name"), "vhost": v.Name})
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

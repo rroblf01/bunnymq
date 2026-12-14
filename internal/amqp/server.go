@@ -84,6 +84,11 @@ func (s *Server) Serve(nc net.Conn, br *bufio.Reader) {
 	}
 	if err := c.handshake(); err != nil {
 		c.handshakeFailure(err)
+		if c.mechanism != "" {
+			// RabbitMQ reports the end of any connection that got as far as
+			// authenticating.
+			c.emitConnectionClosed()
+		}
 		return
 	}
 	_ = nc.SetDeadline(time.Time{})
@@ -132,6 +137,11 @@ type amqpConn struct {
 	id          uint64
 	lastRead    atomic.Int64
 	clientProps model.Table
+	// clientPropKeys, mechanism and pid describe the connection in the
+	// event exchange's events.
+	clientPropKeys []string
+	mechanism      string
+	pid            string
 }
 
 // forceClose closes the connection from the server side, as the management
@@ -198,7 +208,7 @@ func (c *amqpConn) handshake() error {
 	if classID != ClassConnection || methodID != ConnectionStartOk {
 		return fmt.Errorf("amqp: unexpected method %d.%d", classID, methodID)
 	}
-	c.clientProps = r.Table()
+	c.clientProps, c.clientPropKeys = r.TableKeys()
 	mechanism := r.ShortStr()
 	response := r.LongStr()
 	_ = r.ShortStr() // locale
@@ -209,10 +219,14 @@ func (c *amqpConn) handshake() error {
 	if err != nil {
 		return err
 	}
+	c.mechanism = mechanism
+	c.pid = c.newPid()
 	if !c.srv.Broker.Auth().Authenticate(username, password, c.nc.RemoteAddr()) {
+		c.emitAuthentication(false, username)
 		return &authError{text: "ACCESS_REFUSED - Login was refused using authentication mechanism " + mechanism}
 	}
 	c.user = username
+	c.emitAuthentication(true, username)
 
 	if err := c.sendTune(); err != nil {
 		return err
@@ -312,6 +326,7 @@ func (c *amqpConn) handshake() error {
 		return &authError{code: ReplyNotAllowed, text: "NOT_ALLOWED - " + lerr.Error()}
 	}
 	c.id = id
+	c.emitConnectionCreated()
 
 	// connection.open-ok
 	w := NewWriter()
@@ -649,10 +664,12 @@ func (c *amqpConn) openChannel(id uint16, r *Reader) *channel {
 		return nil
 	}
 	ch := newChannel(c, id)
+	ch.pid = c.newPid()
 	c.chMu.Lock()
 	c.channels[id] = ch
 	c.chMu.Unlock()
 	c.srv.Broker.Stats().ChannelsOpened.Add(1)
+	ch.emitCreated()
 	w := NewWriter()
 	w.LongStr(nil)
 	if err := c.send([][]byte{EncodeFrame(FrameMethod, id, EncodeMethod(ClassChannel, ChannelOpenOk, w.Bytes()))}); err != nil {
@@ -670,8 +687,9 @@ func (c *amqpConn) channel(id uint16) (*channel, bool) {
 
 func (c *amqpConn) removeChannel(id uint16) {
 	c.chMu.Lock()
-	if _, ok := c.channels[id]; ok {
+	if ch, ok := c.channels[id]; ok {
 		delete(c.channels, id)
+		ch.emitClosed()
 		c.srv.Broker.Stats().ChannelsClosed.Add(1)
 		c.srv.Broker.UpdateConnection(c.id, func(ci *broker.ConnectionInfo) {
 			if ci.Channels > 0 {
@@ -714,11 +732,13 @@ func (c *amqpConn) close() {
 		c.srv.Broker.Stats().ChannelsClosed.Add(uint64(len(chs)))
 		for _, ch := range chs {
 			ch.cleanup()
+			ch.emitClosed()
 		}
 		if c.vhost != nil {
 			c.vhost.DeleteExclusive(c.baseCtx)
 		}
 		c.srv.Broker.UnregisterConnection(c.id)
+		c.emitConnectionClosed()
 		_ = c.nc.Close()
 	})
 }

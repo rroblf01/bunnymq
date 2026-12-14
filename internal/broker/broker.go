@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -30,6 +32,8 @@ type Config struct {
 	// ConsistentHashExchange enables the x-consistent-hash exchange type
 	// (rabbitmq_consistent_hash_exchange).
 	ConsistentHashExchange bool
+	// EventExchange enables the rabbitmq_event_exchange plugin's exchange.
+	EventExchange bool
 }
 
 // Stats holds broker-wide counters.
@@ -200,6 +204,12 @@ type Broker struct {
 
 	stats Stats
 
+	// events publishes to the event exchange; nil without the plugin.
+	// eventsReady is set once the state on disk is restored, which emits no
+	// events.
+	events      *eventQueue
+	eventsReady atomic.Bool
+
 	alarms    *Alarms
 	alarmStop chan struct{}
 
@@ -269,6 +279,11 @@ func New(cfg Config, st *store.Store, au *auth.Store) (*Broker, error) {
 	for _, v := range b.vhosts {
 		v.ensureBuiltins()
 	}
+	if cfg.EventExchange {
+		b.events = newEventQueue()
+		go b.events.run(b)
+		b.eventsReady.Store(true)
+	}
 	return b, nil
 }
 
@@ -307,7 +322,11 @@ func (b *Broker) VHosts() []*VHost {
 }
 
 // DeclareVHost creates a virtual host.
-func (b *Broker) DeclareVHost(name string) error {
+func (b *Broker) DeclareVHost(name string) error { return b.DeclareVHostAs(InternalActor, name) }
+
+// DeclareVHostAs creates a virtual host on behalf of a user, who is named in
+// the events.
+func (b *Broker) DeclareVHostAs(actor, name string) error {
 	if name == "" {
 		return errors.New("broker: empty vhost name")
 	}
@@ -316,9 +335,39 @@ func (b *Broker) DeclareVHost(name string) error {
 		b.mu.Unlock()
 		return nil
 	}
-	b.vhosts[name] = newVHost(b, name)
+	v := newVHost(b, name)
+	b.vhosts[name] = v
 	b.mu.Unlock()
-	return b.save()
+	err := b.save()
+	if b.EventsEnabled() {
+		// In the order RabbitMQ 4.3 creates them.
+		for _, n := range []string{"", "amq.direct", "amq.topic", "amq.match", "amq.headers", "amq.fanout", TraceExchange} {
+			if e, ok := v.Exchange(n); ok {
+				v.emitExchangeCreated(actor, e)
+			}
+		}
+		b.emitVHostCreated(actor, v)
+	}
+	return err
+}
+
+func (b *Broker) emitVHostCreated(actor string, v *VHost) {
+	m := v.Metadata()
+	dqt := m.DefaultQueueType
+	if dqt == "" {
+		dqt = "classic"
+	}
+	tags := make([]any, len(m.Tags))
+	for i, t := range m.Tags {
+		tags[i] = t
+	}
+	b.Emit("vhost.created", actor, model.Table{
+		"name": v.Name, "description": m.Description, "tags": tags,
+		"default_queue_type": dqt, "tracing": v.Tracing(), "protected_from_deletion": false,
+		"cluster_state": model.Table{b.cfg.NodeName: "running"},
+		"metadata": fmt.Sprintf("#{description => %s,tags => [%s],default_queue_type => %s}",
+			erlangBinary(m.Description), strings.Join(m.Tags, ","), erlangBinary(dqt)),
+	})
 }
 
 // ErrVHostNotFound is returned for operations on a missing virtual host.
@@ -326,7 +375,11 @@ var ErrVHostNotFound = errors.New("broker: vhost not found")
 
 // DeleteVHost removes a virtual host, its queues (including their durable
 // message logs) and every permission granted on it.
-func (b *Broker) DeleteVHost(name string) error {
+func (b *Broker) DeleteVHost(name string) error { return b.DeleteVHostAs(InternalActor, name) }
+
+// DeleteVHostAs deletes a virtual host on behalf of a user, who is named in
+// the events.
+func (b *Broker) DeleteVHostAs(actor, name string) error {
 	b.mu.Lock()
 	v, ok := b.vhosts[name]
 	if !ok {
@@ -336,13 +389,31 @@ func (b *Broker) DeleteVHost(name string) error {
 	delete(b.vhosts, name)
 	b.mu.Unlock()
 	for _, q := range v.Queues() {
-		_ = v.deleteQueue(q.Name, false, false)
+		_ = v.deleteQueue(actor, q.Name, false, false)
 	}
 	v.delayed.close(true)
 	v.retained.close(true)
 	v.Close()
 	if b.auth != nil {
+		if b.EventsEnabled() {
+			for _, u := range b.auth.List() {
+				for _, p := range u.Permissions {
+					if p.VHost == name {
+						b.Emit("permission.deleted", actor, model.Table{"user": u.Name, "vhost": name})
+					}
+				}
+			}
+		}
 		b.auth.DeleteVHostPermissions(name)
+	}
+	if b.EventsEnabled() {
+		exchanges := v.Exchanges()
+		slices.SortFunc(exchanges, func(x, y *Exchange) int { return strings.Compare(x.Name, y.Name) })
+		for _, e := range exchanges {
+			v.emitExchangeDeleted(actor, e.Name)
+		}
+		b.Emit("vhost.deleted", actor, model.Table{"name": name})
+		b.Emit("vhost.down", InternalActor, model.Table{"name": name, "node": b.cfg.NodeName})
 	}
 	return b.save()
 }
@@ -473,6 +544,9 @@ func (b *Broker) Close() {
 	}
 	b.closed = true
 	close(b.alarmStop)
+	if b.events != nil {
+		close(b.events.stop)
+	}
 	vhosts := make([]*VHost, 0, len(b.vhosts))
 	for _, v := range b.vhosts {
 		vhosts = append(vhosts, v)
@@ -515,8 +589,12 @@ func (b *Broker) Import(snap Snapshot) error {
 				return err
 			}
 		}
+		missing := func(name string) bool {
+			_, ok := v.Exchange(name)
+			return strings.HasPrefix(name, "amq.") && !ok
+		}
 		for _, es := range vs.Exchanges {
-			if es.Name == "" {
+			if es.Name == "" || missing(es.Name) {
 				continue
 			}
 			if _, err := v.DeclareExchange(es.Name, es.Type, false, es.Durable, es.AutoDelete, es.Internal, es.Args); err != nil {
@@ -529,6 +607,9 @@ func (b *Broker) Import(snap Snapshot) error {
 			}
 		}
 		for _, es := range vs.Exchanges {
+			if missing(es.Name) {
+				continue
+			}
 			for _, bs := range es.Bindings {
 				switch {
 				case len(bs.Destination) > 6 && bs.Destination[:6] == "queue:":
@@ -675,6 +756,11 @@ func (b *Broker) restore(snap Snapshot) error {
 		// Exchanges first.
 		for _, es := range vs.Exchanges {
 			if es.Name == "" || !es.Durable {
+				continue
+			}
+			if _, builtin := v.exchanges[es.Name]; strings.HasPrefix(es.Name, "amq.") && !builtin {
+				// The exchange of a plugin that is now disabled, such as
+				// amq.rabbitmq.event: it is dropped with its bindings.
 				continue
 			}
 			e := newExchange(v, es.Name, es.Type, es.Durable, es.AutoDelete, es.Internal, model.TableFromJSON(es.Args))

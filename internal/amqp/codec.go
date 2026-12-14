@@ -99,27 +99,38 @@ func (r *Reader) LongStr() []byte {
 }
 
 func (r *Reader) Table() model.Table {
+	t, _ := r.TableKeys()
+	return t
+}
+
+// TableKeys reads a table and also returns its keys in the order they were
+// sent.
+func (r *Reader) TableKeys() (model.Table, []string) {
 	n := int(r.U32())
 	if n < 0 || n > 64<<20 {
 		r.fail(fmt.Errorf("amqp: invalid table length %d", n))
-		return nil
+		return nil, nil
 	}
 	b := r.take(n)
 	if b == nil {
-		return nil
+		return nil, nil
 	}
 	sub := NewReader(b)
 	t := make(model.Table)
+	var keys []string
 	for sub.Remaining() > 0 && sub.err == nil {
 		key := sub.ShortStr()
 		val := sub.FieldValue()
 		if sub.err != nil {
 			r.fail(sub.err)
-			return nil
+			return nil, nil
+		}
+		if _, dup := t[key]; !dup {
+			keys = append(keys, key)
 		}
 		t[key] = val
 	}
-	return t
+	return t, keys
 }
 
 func (r *Reader) Array() []any {
