@@ -167,8 +167,10 @@ Implemented:
   API's vhost `tracing` field) turn tracing on and off; the setting survives a
   restart. While it is on, AMQP 0-9-1 publishes and deliveries are copied to
   the exchange as `publish.<exchange>` and `deliver.<queue>` messages with
-  RabbitMQ's headers. Publishes and deliveries over MQTT, STOMP, AMQP 1.0 and
-  the stream protocol are not traced.
+  RabbitMQ's headers. As in RabbitMQ, MQTT (channel 0), STOMP (channel 1) and
+  AMQP 1.0 (the session's channel) are traced too, with the message's AMQP
+  0-9-1 properties; the stream protocol is not. Like RabbitMQ, a vhost deleted
+  while traced is traced again when it is recreated under the same name.
 - The `amq.rabbitmq.event` exchange of the event exchange plugin, built in
   and available in the default vhost when `rabbitmq_event_exchange` is in
   `enabled_plugins`. Events have RabbitMQ 4.3's names and headers (an empty,
@@ -323,6 +325,11 @@ with "no matching subscribers" (`0x10`).
 Known limitations:
 
 - MQTT 3.1 (`MQIsdp`) is not accepted.
+- The vhost is chosen as RabbitMQ does: a `vhost:user` username (split at the
+  last colon, unless `mqtt.ignore_colons_in_username` is set), then
+  `mqtt.vhost`. The `mqtt_port_to_vhost_mapping` and `mqtt_default_vhosts`
+  global parameters are not supported. A missing vhost or refused credentials
+  are answered after RabbitMQ's 3 second delay, with the same return codes.
 - All standard MQTT 5 property identifiers are parsed and user properties are
   preserved.
 - Retained messages are not replicated (there is no clustering).
@@ -345,6 +352,14 @@ Implemented:
 
 STOMP topic destinations are mapped to AMQP routing keys by replacing `/` with
 `.`.
+
+The CONNECT `host` header names the vhost, as in RabbitMQ (the configured
+default vhost without it); a missing or forbidden vhost, or an empty header,
+is refused with `Bad CONNECT` and "Virtual host '...' access denied". SEND and
+SUBSCRIBE to a `/queue/...` destination declare the queue as RabbitMQ does:
+durable unless `durable` or `persistent` is `false`, with the `auto-delete`
+and `exclusive` headers and the `x-` argument headers (`x-max-length`,
+`x-message-ttl`, `x-queue-type`, `x-dead-letter-exchange`, ...).
 
 Frames are converted to and from AMQP 0-9-1 like RabbitMQ: on SEND,
 `content-type`, `content-encoding`, `persistent` (`true`), `priority`,

@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- The firehose tracer also traces MQTT, STOMP and AMQP 1.0 publishes and
+  deliveries, as RabbitMQ does.
+- MQTT clients choose the vhost with a `vhost:user` username, as in RabbitMQ,
+  and `mqtt.ignore_colons_in_username` turns it off.
+- STOMP clients choose the vhost with the CONNECT `host` header, as in
+  RabbitMQ.
+
+### Fixed
+
+- SEND to a STOMP `/queue/...` destination declares the queue, and such
+  queues are durable by default and take the `x-` argument headers, as in
+  RabbitMQ.
+- Refused MQTT logins are answered after RabbitMQ's 3 second delay, a
+  missing vhost is refused before the login as bad credentials, and MQTT 5
+  clients refused a vhost get "not authorized" (`0x87`).
+- A vhost deleted while traced is traced again when it is recreated, as in
+  RabbitMQ.
+- Firehose trace messages include an empty `headers` table when the message
+  has one.
+
 ## v1.4.0
 
 ### Added

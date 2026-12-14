@@ -663,6 +663,9 @@ func (l *link) Deliver(consumer *broker.Consumer, e model.Entry) error {
 	}
 	drain := l.drain && l.credit > 0
 	s.mu.Unlock()
+	if s.c.v.Tracing() {
+		s.c.v.TraceDeliver(s.traceSource(), consumer.Queue.Name, e.Message, e.Redelivered)
+	}
 	s.c.srv.Broker.Stats().Delivered.Add(1)
 	if drain {
 		l.maybeDrained()
@@ -934,13 +937,17 @@ func (s *session) publish(l *link, id uint32, settled bool, payload []byte) *amq
 	}
 	msg.Exchange, msg.RoutingKey = dest.exchange, key
 	if settled {
-		if _, err := c.v.PublishAsync(dest.exchange, key, msg, nil); err != nil && l.anonymous {
-			return nil
+		res, err := c.v.PublishAsync(dest.exchange, key, msg, nil)
+		if err == nil {
+			s.tracePublish(dest.exchange, key, msg, res)
 		}
 		return nil
 	}
 	p := &pubOutcome{s: s, id: id}
 	res, err := c.v.PublishAsync(dest.exchange, key, msg, p.step)
+	if err == nil {
+		s.tracePublish(dest.exchange, key, msg, res)
+	}
 	switch {
 	case err != nil:
 		s.sendDisposition(id, id, brokerError(err))
@@ -955,6 +962,18 @@ func (s *session) publish(l *link, id uint32, settled bool, payload []byte) *amq
 	p.step()
 	c.flushPending()
 	return nil
+}
+
+// traceSource identifies the session in firehose trace messages.
+func (s *session) traceSource() broker.TraceSource {
+	return broker.TraceSource{Connection: s.c.nc.RemoteAddr().String() + " -> " + s.c.nc.LocalAddr().String(),
+		User: s.c.user, Channel: int(s.channel)}
+}
+
+func (s *session) tracePublish(exchange, key string, msg *model.Message, res broker.PublishResult) {
+	if s.c.v.Tracing() {
+		s.c.v.TracePublish(s.traceSource(), exchange, key, msg, res.Queues)
+	}
 }
 
 func (s *Server) maxMessageSize() int { return 128 << 20 }

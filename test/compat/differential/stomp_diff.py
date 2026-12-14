@@ -7,6 +7,10 @@ import datetime
 import decimal
 import os
 import re
+import base64
+import json
+import urllib.request
+import urllib.error
 import socket
 import sys
 import time
@@ -202,6 +206,54 @@ def scenario_destinations(host):
     ch.exchange_delete("diff.dest.x")
     c.close()
     return norm(out)
+
+
+def mgmt(host, method, path, body=None):
+    r = urllib.request.Request(f"http://{host}:15672/api{path}", method=method,
+                               data=json.dumps(body).encode() if body is not None else None)
+    r.add_header("Authorization", "Basic " + base64.b64encode(b"guest:guest").decode())
+    r.add_header("content-type", "application/json")
+    try:
+        with urllib.request.urlopen(r) as res:
+            data = res.read()
+            return json.loads(data) if data else res.status
+    except urllib.error.HTTPError as e:
+        return e.code
+
+
+def scenario_vhost_host_header(host):
+    """The host header names the vhost; a missing or forbidden one, or an
+    empty header, is refused."""
+    mgmt(host, "PUT", "/vhosts/stomp-vh", {})
+    mgmt(host, "PUT", "/vhosts/stomp-noperm", {})
+    mgmt(host, "DELETE", "/permissions/stomp-noperm/guest")
+    out = {}
+    for vh in ("stomp-vh", "missing", "stomp-noperm", "", None):
+        s = socket.create_connection((host, 61613))
+        hdr = f"host:{vh}\n" if vh is not None else ""
+        s.sendall(f"CONNECT\naccept-version:1.2\n{hdr}login:guest\npasscode:guest\n\n\0".encode())
+        got = read_frames(s, 1)
+        if got and got[0][0] == "CONNECTED":
+            s.sendall(frame("SEND", [("destination", "/queue/vhq"), ("receipt", "r1")], "in vhost"))
+            s.sendall(frame("SEND", [("destination", "/queue/vhargs"), ("x-max-length", "5"), ("x-message-ttl", " 60000"),
+                                     ("x-queue-type", "classic"), ("receipt", "r2")], "args"))
+            got += read_frames(s, 1)
+        out[str(vh)] = got
+        s.close()
+    c = pika.BlockingConnection(pika.ConnectionParameters(host, virtual_host="stomp-vh"))
+    try:
+        m = c.channel().basic_get("vhq", auto_ack=True)
+        out["received"] = m[2].decode() if m[0] else None
+        c.close()
+    except pika.exceptions.ChannelClosedByBroker as e:
+        out["received"] = str(e)
+    for q in ("vhq", "vhargs"):
+        info = mgmt(host, "GET", f"/queues/stomp-vh/{q}")
+        out[q] = {k: info.get(k) for k in ("durable", "auto_delete", "exclusive", "arguments", "type")} if isinstance(info, dict) else info
+    mgmt(host, "DELETE", "/vhosts/stomp-vh")
+    mgmt(host, "DELETE", "/vhosts/stomp-noperm")
+    mgmt(host, "DELETE", "/queues/%2F/vhq")
+    return out
 
 
 SCENARIOS = [v for k, v in sorted(globals().items()) if k.startswith("scenario_")]

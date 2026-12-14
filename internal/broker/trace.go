@@ -89,7 +89,7 @@ func traceProperties(p model.Properties) model.Table {
 			t[k] = s
 		}
 	}
-	if len(p.Headers) > 0 {
+	if p.Headers != nil { // an empty table is reported, as by RabbitMQ
 		t["headers"] = p.Headers
 	}
 	if p.DeliveryMode != 0 {

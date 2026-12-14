@@ -139,9 +139,13 @@ func (c *conn) connect(f *frame) bool {
 	if passcode == "" {
 		passcode = "guest"
 	}
-	vhost := c.srv.VHost
-	if vhost == "" {
-		vhost = "/"
+	// As RabbitMQ, the host header names the vhost (even when empty).
+	vhost, ok := f.headers["host"]
+	if !ok {
+		vhost = c.srv.VHost
+		if vhost == "" {
+			vhost = "/"
+		}
 	}
 	name, authOK := c.srv.Broker.Auth().Login(auth.LoginRequest{Username: login, Password: passcode, Remote: c.nc.RemoteAddr(),
 		Extra: [][2]string{{"vhost", vhost}}})
@@ -154,7 +158,8 @@ func (c *conn) connect(f *frame) bool {
 	login = name
 	v, ok := c.srv.Broker.VHost(vhost)
 	if !ok || !c.srv.Broker.Auth().HasVHostFrom(login, vhost, c.nc.RemoteAddr(), nil) {
-		c.sendError("virtual host not found")
+		c.writeFrame("ERROR", map[string]string{"message": "Bad CONNECT", "content-type": "text/plain", "version": "1.0,1.1,1.2"},
+			[]byte("Virtual host '"+vhost+"' access denied"))
 		return false
 	}
 	c.v = v
@@ -278,6 +283,12 @@ func (c *conn) handleSend(f *frame) {
 		c.sendError(err.Text)
 		return
 	}
+	if dest := f.headers["destination"]; strings.HasPrefix(dest, "/queue/") {
+		if _, err := c.declareQueueEndpoint(f, key); err != nil {
+			c.sendError(err.Text)
+			return
+		}
+	}
 	msg, ferr := c.sendMessage(f, exchange, key)
 	if ferr != nil {
 		c.sendNamedError(ferr.message, ferr.body)
@@ -287,11 +298,27 @@ func (c *conn) handleSend(f *frame) {
 		c.tx[tx] = append(c.tx[tx], txOp{kind: "send", frame: *f})
 		return
 	}
-	if _, err := c.v.Publish(exchange, key, msg); err != nil {
+	if err := c.publish(exchange, key, msg); err != nil {
 		c.sendError(err.Text)
 		return
 	}
 	c.receipt(f)
+}
+
+// publish routes a message, traced by the firehose tracer.
+func (c *conn) publish(exchange, key string, msg *model.Message) *broker.Error {
+	res, err := c.v.PublishMessage(exchange, key, msg)
+	if err == nil && c.v.Tracing() {
+		c.v.TracePublish(c.traceSource(), exchange, key, msg, res.Queues)
+	}
+	return err
+}
+
+// traceSource identifies the connection in trace messages. RabbitMQ's
+// STOMP adapter publishes on channel 1 of an internal AMQP connection.
+func (c *conn) traceSource() broker.TraceSource {
+	return broker.TraceSource{Connection: c.nc.RemoteAddr().String() + " -> " + c.nc.LocalAddr().String(),
+		User: c.user, Channel: 1}
 }
 
 func (c *conn) handleSubscribe(f *frame) {
@@ -387,15 +414,12 @@ func (c *conn) ensureQueue(f *frame, dest string) (*broker.Queue, *broker.Error)
 		}
 		return q, nil
 	}
-	durable := f.headers["durable"] == "true"
-	autoDelete := f.headers["auto-delete"] == "true"
-	exclusive := f.headers["exclusive"] == "true"
-	switch {
-	case strings.HasPrefix(dest, "/topic/"), strings.HasPrefix(dest, "/exchange/"):
-		autoDelete = true
-	case strings.HasPrefix(dest, "/queue/"):
-		// respect headers
+	if strings.HasPrefix(dest, "/queue/") {
+		return c.declareQueueEndpoint(f, name)
 	}
+	durable := f.headers["durable"] == "true"
+	autoDelete := true
+	exclusive := f.headers["exclusive"] == "true"
 	q, err := c.v.DeclareQueue(name, false, durable, exclusive, autoDelete, nil, fmt.Sprintf("stomp-%d", c.connID))
 	if err != nil {
 		return nil, err
@@ -406,6 +430,56 @@ func (c *conn) ensureQueue(f *frame, dest string) (*broker.Queue, *broker.Error)
 		}
 	}
 	return q, nil
+}
+
+// declareQueueEndpoint declares the queue of a /queue/ destination, on SEND
+// as on SUBSCRIBE, as RabbitMQ's STOMP plugin does: durable unless the
+// durable or persistent header says otherwise, with the auto-delete and
+// exclusive headers and the x- argument headers. An existing queue is used
+// as it is.
+func (c *conn) declareQueueEndpoint(f *frame, name string) (*broker.Queue, *broker.Error) {
+	if q, ok := c.v.Queue(name); ok {
+		return q, nil
+	}
+	durable := true
+	for _, h := range []string{"persistent", "durable"} {
+		if v, ok := f.headers[h]; ok {
+			durable = v == "true"
+		}
+	}
+	args, err := queueArguments(f.headers)
+	if err != nil {
+		return nil, err
+	}
+	return c.v.DeclareQueue(name, false, durable, f.headers["exclusive"] == "true", f.headers["auto-delete"] == "true",
+		args, fmt.Sprintf("stomp-%d", c.connID))
+}
+
+// queueArguments are the queue arguments given as STOMP headers.
+func queueArguments(h map[string]string) (model.Table, *broker.Error) {
+	var args model.Table
+	for _, k := range []string{"x-dead-letter-exchange", "x-dead-letter-routing-key", "x-max-age", "x-queue-type"} {
+		if v, ok := h[k]; ok {
+			if args == nil {
+				args = model.Table{}
+			}
+			args[k] = strings.TrimSpace(v)
+		}
+	}
+	for _, k := range []string{"x-expires", "x-max-length", "x-max-length-bytes", "x-max-priority", "x-message-ttl",
+		"x-stream-max-segment-size-bytes", "x-stream-filter-size-bytes"} {
+		if v, ok := h[k]; ok {
+			n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+			if err != nil {
+				return nil, &broker.Error{Code: 406, Text: "invalid " + k + " header"}
+			}
+			if args == nil {
+				args = model.Table{}
+			}
+			args[k] = n
+		}
+	}
+	return args, nil
 }
 
 func stompTopicKey(s string) string {
@@ -535,7 +609,7 @@ func (c *conn) handleCommit(f *frame) {
 				c.sendNamedError(ferr.message, ferr.body)
 				return
 			}
-			if _, err := c.v.Publish(exchange, key, msg); err != nil {
+			if err := c.publish(exchange, key, msg); err != nil {
 				c.sendError(err.Text)
 				return
 			}
@@ -663,6 +737,9 @@ func (c *conn) Deliver(consumer *broker.Consumer, e model.Entry) error {
 	}
 	if err := c.writeFrame("MESSAGE", headers, e.Message.Body); err != nil {
 		return err
+	}
+	if c.v.Tracing() {
+		c.v.TraceDeliver(c.traceSource(), sub.queue.Name, e.Message, e.Redelivered)
 	}
 	if sub.ackMode == "auto" {
 		sub.queue.Ack(consumer, e.ID)

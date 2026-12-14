@@ -201,6 +201,9 @@ type Broker struct {
 	nextConn atomic.Uint64
 	subs     map[string]SubscriptionInfo
 	nextSub  atomic.Uint64
+	// tracedGone names deleted vhosts that were traced: RabbitMQ keeps
+	// tracing on for a name, so a vhost recreated under it is traced.
+	tracedGone map[string]bool
 
 	stats Stats
 
@@ -336,6 +339,10 @@ func (b *Broker) DeclareVHostAs(actor, name string) error {
 		return nil
 	}
 	v := newVHost(b, name)
+	if b.tracedGone[name] {
+		v.tracing.Store(true)
+		delete(b.tracedGone, name)
+	}
 	b.vhosts[name] = v
 	b.mu.Unlock()
 	err := b.save()
@@ -387,6 +394,12 @@ func (b *Broker) DeleteVHostAs(actor, name string) error {
 		return ErrVHostNotFound
 	}
 	delete(b.vhosts, name)
+	if v.Tracing() {
+		if b.tracedGone == nil {
+			b.tracedGone = map[string]bool{}
+		}
+		b.tracedGone[name] = true
+	}
 	b.mu.Unlock()
 	for _, q := range v.Queues() {
 		_ = v.deleteQueue(actor, q.Name, false, false)

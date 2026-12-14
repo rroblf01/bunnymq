@@ -214,6 +214,8 @@ func applyRabbitKey(cfg *Config, key, value string, seen map[string]bool) error 
 		return listener(&cfg.MQTTTLSListen, "mqtts")
 	case key == "mqtt.vhost":
 		cfg.MQTTVHost = value
+	case key == "mqtt.ignore_colons_in_username":
+		cfg.MQTTIgnoreColons = value == "true"
 	case key == "mqtt.prefetch":
 		n, err := strconv.Atoi(value)
 		if err != nil || n < 1 {

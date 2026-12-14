@@ -54,8 +54,10 @@ type Config struct {
 	// MQTTVHost and STOMPVHost are the vhosts used by MQTT and STOMP
 	// connections (mqtt.vhost and stomp.default_vhost); empty means the
 	// default vhost.
-	MQTTVHost  string `json:"mqtt_vhost"`
-	STOMPVHost string `json:"stomp_vhost"`
+	MQTTVHost string `json:"mqtt_vhost"`
+	// MQTTIgnoreColons is mqtt.ignore_colons_in_username.
+	MQTTIgnoreColons bool   `json:"mqtt_ignore_colons_in_username,omitempty"`
+	STOMPVHost       string `json:"stomp_vhost"`
 	// MQTTPrefetch is the number of unacknowledged QoS 1 deliveries per
 	// MQTT connection (mqtt.prefetch, 10 as in RabbitMQ), and
 	// MQTTMaxSessionExpiry the cap on session expiry intervals in seconds

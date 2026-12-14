@@ -32,6 +32,9 @@ type Server struct {
 	// MaxSessionExpiry caps session expiry intervals in seconds (a day
 	// when zero).
 	MaxSessionExpiry uint32
+	// IgnoreColonsInUsername is mqtt.ignore_colons_in_username: usernames
+	// do not select a vhost.
+	IgnoreColonsInUsername bool
 
 	// clients holds the connection of each vhost and client identifier, so
 	// a new connection takes the session over as in RabbitMQ.
@@ -286,21 +289,25 @@ func (c *conn) connect() bool {
 	if vhost == "" {
 		vhost = "/"
 	}
+	// As RabbitMQ, "vhost:user" selects the vhost, split at the last colon
+	// unless mqtt.ignore_colons_in_username is set.
+	if i := strings.LastIndexByte(username, ':'); i >= 0 && !c.srv.IgnoreColonsInUsername {
+		vhost, username = username[:i], username[i+1:]
+	}
+	// As RabbitMQ, a missing vhost is refused before the login, as bad
+	// credentials.
+	v, ok := c.srv.Broker.VHost(vhost)
+	if !ok {
+		return c.refuseConnect(4, 0x86)
+	}
 	name, authOK := c.srv.Broker.Auth().Login(auth.LoginRequest{Username: username, Password: password, Remote: c.nc.RemoteAddr(),
 		Extra: [][2]string{{"vhost", vhost}, {"client_id", c.clientID}, {"password", ""}}})
 	if !authOK {
-		if level == 5 {
-			c.sendConnack(0, 0x86)
-		} else {
-			c.sendConnack(0, 4)
-		}
-		return false
+		return c.refuseConnect(4, 0x86)
 	}
 	username = name
-	v, ok := c.srv.Broker.VHost(vhost)
-	if !ok || !c.srv.Broker.Auth().HasVHostFrom(username, vhost, c.nc.RemoteAddr(), [][2]string{{"client_id", c.clientID}}) {
-		c.sendConnack(0, 5)
-		return false
+	if !c.srv.Broker.Auth().HasVHostFrom(username, vhost, c.nc.RemoteAddr(), [][2]string{{"client_id", c.clientID}}) {
+		return c.refuseConnect(5, 0x87)
 	}
 	c.v = v
 	c.user = username
@@ -537,7 +544,7 @@ func (c *conn) handlePublish(h byte, payload []byte) {
 	}
 	routed := 0
 	if c.v != nil {
-		routed, _ = c.v.Publish("amq.topic", amqpTopic(topic), msg)
+		routed = c.publish(amqpTopic(topic), msg)
 	}
 	switch qos {
 	case 1:
@@ -549,6 +556,38 @@ func (c *conn) handlePublish(h byte, payload []byte) {
 		}
 		c.sendAck(PUBACK, packetID, reason)
 	}
+}
+
+// publish routes a message through amq.topic, traced by the firehose
+// tracer, and returns the number of queues it was routed to.
+func (c *conn) publish(key string, msg *model.Message) int {
+	res, _ := c.v.PublishMessage("amq.topic", key, msg)
+	if c.v.Tracing() {
+		c.v.TracePublish(c.traceSource(), "amq.topic", key, msg, res.Queues)
+	}
+	return res.Routed
+}
+
+// traceSource identifies the connection in trace messages: MQTT has no
+// channels, so RabbitMQ reports channel 0.
+func (c *conn) traceSource() broker.TraceSource {
+	return broker.TraceSource{Connection: c.nc.RemoteAddr().String() + " -> " + c.nc.LocalAddr().String(), User: c.user}
+}
+
+// SilentCloseDelay is how long a refused login waits before its CONNACK,
+// as RabbitMQ's MQTT plugin does to slow down credential guessing.
+var SilentCloseDelay = 3 * time.Second
+
+// refuseConnect answers a refused login after SilentCloseDelay with the
+// MQTT 3 or MQTT 5 return code.
+func (c *conn) refuseConnect(v3, v5 byte) bool {
+	time.Sleep(SilentCloseDelay)
+	if c.level >= 5 {
+		c.sendConnack(0, v5)
+	} else {
+		c.sendConnack(0, v3)
+	}
+	return false
 }
 
 func (c *conn) sendAck(typ byte, packetID uint16, reason byte) {
@@ -1098,6 +1137,9 @@ func (c *conn) Deliver(consumer *broker.Consumer, e model.Entry) error {
 	if err := c.writePacket(header, w.b); err != nil {
 		return err
 	}
+	if c.v != nil && c.v.Tracing() {
+		c.v.TraceDeliver(c.traceSource(), consumer.Queue.Name, e.Message, e.Redelivered)
+	}
 	if qos == 0 {
 		consumer.Queue.Ack(consumer, e.ID)
 		c.srv.Broker.Stats().Acked.Add(1)
@@ -1219,7 +1261,7 @@ func (c *conn) cleanup(graceful bool) {
 		if c.willRetain {
 			c.retain(c.willTopic, c.will, c.willQoS)
 		}
-		_, _ = c.v.Publish("amq.topic", amqpTopic(c.willTopic), c.will)
+		c.publish(amqpTopic(c.willTopic), c.will)
 	}
 	c.srv.Broker.UnregisterConnection(c.connID)
 	_ = c.nc.Close()

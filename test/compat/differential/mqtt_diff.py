@@ -276,7 +276,7 @@ def raw_read(sock, wait=1.5):
     return out + tail
 
 
-def raw_connect(host, v=5, cid=None, clean=True, user="guest", pw="guest", props=b"", will_qos=None):
+def raw_connect(host, v=5, cid=None, clean=True, user="guest", pw="guest", props=b"", will_qos=None, wait=1.5):
     sock = socket.create_connection((host, 1883))
     flags = 0xC0 | (0x02 if clean else 0)
     will = b""
@@ -285,7 +285,7 @@ def raw_connect(host, v=5, cid=None, clean=True, user="guest", pw="guest", props
         will = (b"\x00" if v == 5 else b"") + _str("will/t") + _str(b"bye")
     head = _str("MQTT") + bytes([v, flags]) + struct.pack(">H", 60) + ((_varint(len(props)) + props) if v == 5 else b"")
     sock.sendall(_packet(1, 0, head + _str(cid if cid is not None else "c" + uuid.uuid4().hex[:8]) + will + _str(user) + _str(pw)))
-    return sock, raw_read(sock)
+    return sock, raw_read(sock, wait)
 
 
 def raw_sub(sock, topic, qos, v=5):
@@ -539,6 +539,30 @@ def scenario_session_resume_redelivery(host):
     for s in (b, p):
         s.close()
     raw_connect(host, 5, cid=cid)[0].close()
+    return out
+
+
+def scenario_vhost_in_username(host):
+    """"vhost:user" selects the vhost, split at the last colon."""
+    mgmt(host, "DELETE", "/vhosts/mqtt-vh")
+    mgmt(host, "PUT", "/vhosts/mqtt-vh", {})
+    mgmt(host, "PUT", "/permissions/mqtt-vh/guest", {"configure": ".*", "write": ".*", "read": ".*"})
+    mgmt(host, "PUT", "/vhosts/mqtt-noperm", {})
+    mgmt(host, "DELETE", "/permissions/mqtt-noperm/guest")
+    out = {}
+    for v in (4, 5):
+        for user in ("mqtt-vh:guest", "missing:guest", "mqtt-noperm:guest", "a:b:guest", ":guest", "mqtt-vh:guest:x"):
+            sock, pk = raw_connect(host, v=v, cid=f"vh-{v}", user=user, wait=4)
+            out[f"{v} {user}"] = connack_props(pk)
+            sock.close()
+    sock, pk = raw_connect(host, v=4, cid="vh-sub", user="mqtt-vh:guest", clean=False)
+    raw_sub(sock, "vh/t", 1, v=4)
+    sock.close()
+    time.sleep(0.3)
+    qs = mgmt(host, "GET", "/queues/mqtt-vh")
+    out["queues"] = sorted(q["name"] for q in qs) if isinstance(qs, list) else qs
+    mgmt(host, "DELETE", "/vhosts/mqtt-vh")
+    mgmt(host, "DELETE", "/vhosts/mqtt-noperm")
     return out
 
 

@@ -7,12 +7,16 @@ import datetime
 import json
 import os
 import re
+import socket
 import sys
 import time
 import urllib.error
 import urllib.request
 
+import paho.mqtt.client as mqtt
 import pika
+from rabbitmq_amqp_python_client.qpid.proton import Message
+from rabbitmq_amqp_python_client.qpid.proton.utils import BlockingConnection
 from pika.exceptions import ChannelClosedByBroker, ConnectionClosedByBroker, UnroutableError
 
 VH = "exchanges-diff"
@@ -418,6 +422,88 @@ def scenario_firehose(host):
     time.sleep(0.3)
     out["after_off"] = len(drain(ch, tq))
     c.close()
+    return out
+
+
+def stomp_frames(sock):
+    """Reads frames until the socket is quiet."""
+    sock.settimeout(1)
+    data = b""
+    try:
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+    except socket.timeout:
+        pass
+    return [f.decode() for f in data.split(b"\0") if f.strip(b"\n")]
+
+
+def scenario_firehose_protocols(host):
+    """Publishes and deliveries over MQTT, STOMP and AMQP 1.0 are traced too."""
+    setup(host)
+    api(host, "PUT", f"/api/vhosts/{VH}", {"tracing": True})
+    c = connect(host, name="tracer")
+    ch = c.channel()
+    tq = ch.queue_declare("", exclusive=True).method.queue
+    ch.queue_bind(tq, "amq.rabbitmq.trace", "#")
+    ch.queue_declare("mq", durable=True)
+    ch.queue_bind("mq", "amq.topic", "m.in")
+    ch.queue_declare("sq", durable=True)
+    ch.queue_declare("aq", durable=True)
+
+    # MQTT: a QoS 1 publish and a delivery to a QoS 1 subscription.
+    got = []
+    m = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="fh-client", protocol=mqtt.MQTTv311)
+    m.username_pw_set(f"{VH}:guest", "guest")
+    m.on_message = lambda cl, u, msg: got.append(msg.payload)
+    m.connect(host, 1883)
+    m.loop_start()
+    m.subscribe("m/out", qos=1)[1]
+    time.sleep(0.5)
+    m.publish("m/in", b"from mqtt", qos=1).wait_for_publish(5)
+    ch.basic_publish("amq.topic", "m.out", b"to mqtt")
+    deadline = time.time() + 5
+    while not got and time.time() < deadline:
+        time.sleep(0.1)
+    m.loop_stop()
+    m.disconnect()
+
+    # STOMP: a SEND and a MESSAGE.
+    s = socket.create_connection((host, 61613))
+    s.sendall(f"CONNECT\naccept-version:1.2\nhost:{VH}\nlogin:guest\npasscode:guest\n\n\0".encode())
+    stomp_frames(s)
+    s.sendall(b"SEND\ndestination:/amq/queue/sq\ncontent-type:text/plain\n\nfrom stomp\0")
+    s.sendall(b"SUBSCRIBE\nid:0\ndestination:/amq/queue/sq\nack:auto\n\n\0")
+    stomp_frames(s)
+    s.sendall(b"DISCONNECT\n\n\0")
+    s.close()
+
+    # AMQP 1.0: a transfer in and a transfer out.
+    a = BlockingConnection(f"amqp://guest:guest@{host}:5672/{VH}")
+    snd = a.create_sender("/queues/aq")
+    snd.send(Message(body="from amqp 1.0", durable=False, subject="s1"))
+    snd.close()
+    rcv = a.create_receiver("/queues/aq", credit=1)
+    rcv.receive(timeout=5)
+    rcv.accept()
+    rcv.close()
+    a.close()
+
+    time.sleep(0.5)
+    traces = []
+    for mth, p, b in drain(ch, tq):
+        traces.append({"key": mth.routing_key, "headers": norm(p.headers or {}, host), "body": b.decode(errors="replace"),
+                       "props": norm({k: v for k, v in vars(p).items() if v is not None and k != "headers"}, host)})
+    c.close()
+    out = {"traces": sorted(traces, key=lambda t: (t["key"], t["body"]))}
+    # RabbitMQ remembers tracing by vhost name: a vhost deleted while traced
+    # comes back traced.
+    api(host, "DELETE", f"/api/vhosts/{VH}")
+    api(host, "PUT", f"/api/vhosts/{VH}", {})
+    out["recreated_tracing"] = api(host, "GET", f"/api/vhosts/{VH}")[1].get("tracing")
+    api(host, "PUT", f"/api/vhosts/{VH}", {"tracing": False})
     return out
 
 

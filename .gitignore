@@ -7,3 +7,4 @@ profiles/
 data/
 .DS_Store
 *.log
+__pycache__/
