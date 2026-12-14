@@ -362,6 +362,25 @@ func (g *Group) failAll(err error) {
 func (g *Group) process() error {
 	for g.r.HasReady() {
 		rd := g.r.Ready()
+		// A leader's appends go out while it writes its own copy, as in
+		// etcd and Ra: an entry is committed once a majority has written
+		// it, whether or not the leader is among them. Everything else
+		// (votes, acknowledgements) waits for the write.
+		msgs := rd.Messages
+		if g.cfg.Send != nil && len(msgs) > 0 {
+			var early, late []Message
+			for _, m := range msgs {
+				if m.Type == MsgApp {
+					early = append(early, m)
+				} else {
+					late = append(late, m)
+				}
+			}
+			if len(early) > 0 {
+				g.cfg.Send(g.cfg.Group, early)
+			}
+			msgs = late
+		}
 		if rd.HardState != nil || rd.Snapshot != nil || len(rd.Entries) > 0 {
 			if err := g.cfg.Storage.Save(g.cfg.Group, rd.HardState, rd.Snapshot, rd.Entries); err != nil {
 				return err
@@ -379,8 +398,8 @@ func (g *Group) process() error {
 			}
 			g.applied = s.Index
 		}
-		if len(rd.Messages) > 0 && g.cfg.Send != nil {
-			g.cfg.Send(g.cfg.Group, rd.Messages)
+		if len(msgs) > 0 && g.cfg.Send != nil {
+			g.cfg.Send(g.cfg.Group, msgs)
 		}
 		for _, e := range rd.Committed {
 			v := g.cfg.StateMachine.Apply(e)

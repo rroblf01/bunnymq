@@ -296,12 +296,19 @@ func (s *Storage) Save(id string, hs *HardState, snap *Snapshot, ents []Entry) e
 		})
 		s.noteSeg(s.seg, id, ents[len(ents)-1].Index)
 	}
+	// A hard state that only moves the commit index need not be synced
+	// before the entries are applied: after a crash the index is learned
+	// again. It goes out with the next sync.
+	lazy := snap == nil && len(ents) == 0 && hs != nil && hs.Term == g.hs.Term && hs.Vote == g.hs.Vote
 	if hs != nil {
 		g.hs = *hs
 		s.record(recHardState, id, func(b []byte) []byte { return appendHardState(b, *hs) })
 	}
 	target := s.seq
 	s.mu.Unlock()
+	if lazy {
+		return nil
+	}
 	return s.flush(target)
 }
 

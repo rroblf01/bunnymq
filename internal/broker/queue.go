@@ -1400,7 +1400,7 @@ func (q *Queue) Close() error {
 		q.mu.Lock()
 		q.closed = true
 		q.mu.Unlock()
-		q.qq.close()
+		q.qq.close(false)
 		return nil
 	}
 	if q.remote != nil {

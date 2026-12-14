@@ -662,9 +662,10 @@ func (qf *quorum) localConsumers() []*Consumer {
 	return slices.Clone(qf.consumers)
 }
 
-// close stops the front as the queue is deleted: consumers are cancelled
-// and the member's state is removed.
-func (qf *quorum) close() {
+// close stops the front: consumers are cancelled. With remove, as the
+// queue is deleted, the member's state is deleted too; otherwise, as the
+// node shuts down, it is kept for the next start.
+func (qf *quorum) close(remove bool) {
 	qf.amu.Lock()
 	qf.mu.Lock()
 	if qf.closed {
@@ -695,7 +696,11 @@ func (qf *quorum) close() {
 	}
 	if qf.group != nil {
 		if h := qf.b.groupHost(); h != nil {
-			go h.StopGroup(qf.id, true)
+			if remove {
+				go h.StopGroup(qf.id, true)
+			} else {
+				h.StopGroup(qf.id, false)
+			}
 		}
 	}
 }

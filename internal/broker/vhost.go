@@ -561,7 +561,15 @@ func (v *VHost) removeQueue(actor, name string) bool {
 	}
 	v.mu.Unlock()
 
-	q.Close()
+	if q.qq != nil {
+		// Its replicated state goes with it.
+		q.mu.Lock()
+		q.closed = true
+		q.mu.Unlock()
+		q.qq.close(true)
+	} else {
+		q.Close()
+	}
 	v.mu.RLock()
 	exchanges := make([]*Exchange, 0, len(v.exchanges))
 	for _, e := range v.exchanges {
