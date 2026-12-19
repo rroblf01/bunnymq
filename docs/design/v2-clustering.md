@@ -292,8 +292,41 @@ v2.0 implements sections 3 to 6 for metadata and classic queues:
 - `test/cluster`: the differential suite against RabbitMQ 4.3.8.
 
 Left for later: `reset`/`force_reset`, remote stream consumers, queue
-leader locators and rebalancing, then quorum queues (v2.1) and streams
-(v2.2).
+leader locators, then quorum queues (v2.1) and streams (v2.2).
+
+## 9. Implementation notes (v2.1)
+
+v2.1 replicates quorum queues:
+
+- `internal/raft`: `GroupConfig.SnapshotAfter` and `OnStatus` (role, leader
+  and term changes), `ProposeAsync` with a completion callback, the
+  snapshot index in `Status`. The leader sends `MsgApp` before its own
+  write, and a hard state that only moves the commit index is not synced,
+  which brings a confirmed publish to about RabbitMQ's latency.
+- `internal/cluster`: `Node.StartGroup` and `StopGroup` run any number of
+  groups over the same transport and WAL.
+- `internal/broker/quorum.go`: each quorum queue is the group
+  `qq/vhost/name/incarnation` on its members. The state machine on every
+  member holds the messages by id (`index<<16 | position`), and the log
+  carries enqueues, settles, returns and delivery marks; snapshots hold the
+  messages. On the leader an ordinary queue, the engine, is built from that
+  state and every change it makes is proposed (settles, returns and
+  deliveries in batches); a publish is confirmed when its entry is
+  applied. Other nodes reach the leader through the classic queue
+  forwarding of v2.0, and the front of the queue moves local consumers
+  between the engine and that stand-in as the leadership moves. A fresh
+  group hands the leadership to the declaring node.
+- `internal/broker/quorum_admin.go`: members are part of the replicated
+  queue definition. Adding a member writes the definition, then changes
+  the group on its leader; removing one does the reverse, and a leader that
+  is removed hands over first. Members added later start empty and catch
+  up from the leader. `rabbitmq-queues` and the health checks use these.
+- `test/cluster` compares quorum queue behaviour (failover, a lost
+  majority, a returning member) and `rabbitmq-queues` output with
+  RabbitMQ 4.3.8.
+
+Left for later: non-voting members that are promoted once caught up, and
+paging of a quorum queue's backlog out of memory.
 
 ## Appendix: RabbitMQ 4.3.8 cluster behaviour observed
 

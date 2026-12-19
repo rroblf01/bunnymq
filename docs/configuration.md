@@ -254,8 +254,12 @@ node join a cluster and `forget_cluster_node` removes a node.
 Vhosts, exchanges, bindings, queue definitions, users, permissions, policies,
 parameters and limits are replicated with Raft: a change needs a majority of
 the nodes, and waits 30 seconds for one before failing as RabbitMQ does.
-Messages are not replicated: a classic queue lives on the node that declared
-it and the other nodes forward publishes, deliveries, acknowledgements and
+A quorum queue is replicated too: it is a Raft group on
+`x-quorum-initial-group-size` nodes (default 3), keeps working while a
+majority of its members runs, and its members are managed with
+`rabbitmq-queues` (`add_member`, `delete_member`, `grow`, `shrink`,
+`rebalance`). Other messages are not replicated: a classic queue lives on
+the node that declared it and the other nodes forward publishes, deliveries, acknowledgements and
 `basic.get` to it. When that node is down its queues are reported `down`,
 consuming from them fails with `404 NOT_FOUND`, publishes to them are nacked,
 and its exclusive queues are deleted (its transient queues when it

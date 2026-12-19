@@ -52,7 +52,10 @@ internal error, 75 temporary failure). `cluster_status`, `join_cluster` and
 [Clustering](configuration.md#clustering)); `stop_app` and `start_app` are
 accepted so RabbitMQ's join procedure works unchanged; `reset`,
 `force_reset`, `update_cluster_nodes`, `change_cluster_node_type` and
-`rename_cluster_node` are not supported.
+`rename_cluster_node` are not supported. `rabbitmq-queues` shows and
+changes quorum queue members (`quorum_status`, `add_member`,
+`delete_member`, `grow`, `shrink`, `rebalance`,
+`check_if_node_is_quorum_critical`).
 
 `rabbitmq-plugins` edits `enabled_plugins`; changes apply on restart.
 

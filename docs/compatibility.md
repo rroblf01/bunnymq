@@ -24,7 +24,7 @@ Dynamic shovels and federation are built in.
 | Prometheus `rabbitmq_*` metrics on port 15692 | Implemented |
 | `rabbitmq.conf`, `conf.d`, `enabled_plugins`, `RABBITMQ_*` | Implemented |
 | `rabbitmqctl`, `rabbitmq-diagnostics`, `rabbitmq-plugins`, `rabbitmq-queues`, `rabbitmq-upgrade` | Implemented |
-| Clustering (BunnyMQ nodes, replicated metadata, classic queues on every node) | Implemented; quorum queue and stream replication not yet |
+| Clustering (BunnyMQ nodes, replicated metadata and quorum queues, classic queues on every node) | Implemented; stream replication not yet |
 | Official image layout (`/etc/rabbitmq`, `/var/lib/rabbitmq`, uid 999) | Implemented |
 
 ## AMQP 0-9-1
@@ -250,9 +250,9 @@ Known limitations:
   `NOT_IMPLEMENTED`, matching RabbitMQ.
 - `immediate` publishes are rejected with `NOT_IMPLEMENTED`, matching modern
   RabbitMQ.
-- Quorum queues run on a single node: they follow RabbitMQ's quorum queue
-  semantics (delivery limits, consumer timeouts) but there is no Raft
-  replication.
+- Quorum queues follow RabbitMQ's quorum queue semantics (delivery limits,
+  consumer timeouts). On a single node they are not replicated; in a
+  cluster each one is a Raft group (see [Clustering](#clustering)).
 - `channel.flow` pauses/resumes delivery but is otherwise a compatibility shim.
 - Stream queues are reachable over AMQP 0-9-1, AMQP 1.0, STOMP and the
   stream protocol (port 5552), and run on a single node.
@@ -717,17 +717,35 @@ operator observe follows RabbitMQ 4.3.8:
   JSON formats.
 - Dynamic shovels and federation links run on one node and move to another
   when it goes down.
+- A quorum queue is a Raft group of its own on `x-quorum-initial-group-size`
+  nodes (default 3, the declaring node first; never more than the running
+  nodes). Its leader is the declaring node; publishes are confirmed once a
+  majority of members has written them, and consumers, gets and
+  acknowledgements on any node go to the leader. When the leader is lost,
+  another member is elected and serves the same messages: those delivered
+  but not acknowledged are requeued and redelivered with `redelivered` set.
+  Without a majority, publishes are nacked after 60 seconds and passive
+  declares report the member's own copy. Members keep their messages across
+  restarts.
+- `rabbitmq-queues quorum_status`, `add_member`, `delete_member`, `grow`,
+  `shrink`, `rebalance` and `check_if_node_is_quorum_critical` (and the
+  `node-is-quorum-critical` health check, and `POST /api/rebalance/queues`)
+  work as in RabbitMQ, with its table, TSV and JSON output and exit codes.
+  Queue objects carry `leader`, `members` and `online`.
 
 Not supported yet in a cluster: consuming a stream that lives on another
-node (`540 NOT_IMPLEMENTED`), quorum queue and stream replication,
-`x-queue-leader-locator` (queues are always local to the declaring node),
-`rabbitmq-queues rebalance`, `reset` and `force_reset`, and aggregated
-shovel and federation status (each node reports the links it runs).
+node (`540 NOT_IMPLEMENTED`), stream replication, `x-queue-leader-locator`
+(classic queues are always local to the declaring node, quorum queue
+leaders start on it), non-voting (`promotable`) quorum queue members,
+`reset` and `force_reset`, and aggregated shovel and federation status
+(each node reports the links it runs). Every quorum queue member keeps its
+messages in memory as well as on disk: a quorum queue does not page its
+backlog the way a classic queue does.
 
 ## Not implemented
 
-- Quorum queue and stream replication (planned for v2.1 and v2.2), classic
-  queue mirroring, and clusters with RabbitMQ nodes.
+- Stream replication (planned for v2.2), classic queue mirroring, and
+  clusters with RabbitMQ nodes.
 - Static shovels and AMQP 1.0 shovels.
 - Arbitrary RabbitMQ plugins (the delayed message, consistent hash and event
   exchanges, the tracing plugin, dynamic shovels and federation are built
