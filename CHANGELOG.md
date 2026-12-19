@@ -1,5 +1,27 @@
 # Changelog
 
+## v2.1.2
+
+### Fixed
+
+- A queue whose backlog was paged out of memory could deliver the wrong
+  message: reading messages back from the segment being written could take
+  an earlier message's record for the one asked for. Present since v1.1.0
+  in classic queues with more than 2048 messages (or 8 MiB) ready; found by
+  a test that failed intermittently in CI.
+
+### Changed
+
+- The Raft storage no longer keeps a second in-memory copy of each running
+  group's log; a group restarted in the same process reads its log back
+  from the WAL.
+
+### Added
+
+- `test/chaos`: a 3-node cluster under partitions, frozen and killed nodes
+  and a lost majority, checking that no confirmed message is lost and that
+  the nodes agree once healed.
+
 ## v2.1.1
 
 ### Fixed
