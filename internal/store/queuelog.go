@@ -625,19 +625,28 @@ func (l *QueueLog) Read(locs []uint64) ([]*model.Message, error) {
 				if n < headerLen {
 					return nil, errCorrupt
 				}
+				if seg == l.active && off+n > l.bufStart {
+					// The rest of the active segment is still in buf.
+					n = l.bufStart - off
+				}
 				if int64(cap(scratch)) < n {
 					scratch = make([]byte, n)
 				}
-				chunk = scratch[:n]
-				if _, err := seg.f.ReadAt(chunk, off); err != nil && !errors.Is(err, io.EOF) {
+				// Only the bytes read count: the rest of scratch holds an
+				// earlier chunk, whose records would pass for these.
+				m, err := seg.f.ReadAt(scratch[:n], off)
+				if err != nil && !errors.Is(err, io.EOF) {
 					return nil, err
 				}
+				chunk = scratch[:m]
 				if need := recordLen(chunk); need > len(chunk) && int64(need) <= seg.size-off {
 					// A message larger than the chunk.
 					chunk = make([]byte, need)
-					if _, err := seg.f.ReadAt(chunk, off); err != nil && !errors.Is(err, io.EOF) {
+					m, err := seg.f.ReadAt(chunk, off)
+					if err != nil && !errors.Is(err, io.EOF) {
 						return nil, err
 					}
+					chunk = chunk[:m]
 				}
 			}
 			chunkSeg, chunkStart = num, off

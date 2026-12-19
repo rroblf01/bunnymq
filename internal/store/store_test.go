@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"os"
 	"path/filepath"
@@ -527,5 +528,61 @@ func TestQueueLogRecoversFromFullDisk(t *testing.T) {
 	}
 	if strings.Join(bodies, ",") != "accepted,after" {
 		t.Fatalf("recovered %v", bodies)
+	}
+}
+
+// TestReadActiveSegmentTail reads, in one call, a rotated segment and then
+// the active one, part of which is still unwritten: the bytes of the first
+// chunk left in the read buffer must not be taken for the second's records.
+func TestReadActiveSegmentTail(t *testing.T) {
+	s, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	l, err := s.OpenPaging()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Destroy()
+	body := func(i int) string { return fmt.Sprintf("%06d", i) + strings.Repeat("x", 2000) }
+	var locs []uint64
+	for i := 0; ; i++ {
+		loc, err := l.AppendPaged(entry(uint64(i+1), body(i)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		locs = append(locs, loc)
+		if seg, _ := splitLoc(loc); seg == 2 {
+			break // the first record of a new segment
+		}
+	}
+	firstOfSeg2 := len(locs) - 1
+	for i := 0; i < 20; i++ {
+		loc, _ := l.AppendPaged(entry(uint64(len(locs)+1), body(len(locs))))
+		locs = append(locs, loc)
+	}
+	l.mu.Lock()
+	if err := l.writeBufferLocked(); err != nil { // these reach the file
+		t.Fatal(err)
+	}
+	l.mu.Unlock()
+	for i := 0; i < 20; i++ { // and these stay buffered
+		loc, _ := l.AppendPaged(entry(uint64(len(locs)+1), body(len(locs))))
+		locs = append(locs, loc)
+	}
+	want := []int{0, firstOfSeg2, firstOfSeg2 + 1, len(locs) - 5, len(locs) - 1}
+	var read []uint64
+	for _, i := range want {
+		read = append(read, locs[i])
+	}
+	msgs, err := l.Read(read)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for k, i := range want {
+		if string(msgs[k].Body) != body(i) {
+			t.Fatalf("message %d read back as %q", i, msgs[k].Body[:6])
+		}
 	}
 }
