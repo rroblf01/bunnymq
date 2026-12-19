@@ -1,5 +1,13 @@
 # Changelog
 
+## v2.1.1
+
+### Fixed
+
+- A data race between AMQP 0-9-1 connections starting at the same time
+  (each wrote the server's configuration defaults), which failed the race
+  detector in CI.
+
 ## v2.1.0
 
 ### Added
