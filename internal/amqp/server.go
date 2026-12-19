@@ -52,7 +52,11 @@ func (c *ServerConfig) defaults() {
 // Server accepts AMQP 0-9-1 connections.
 type Server struct {
 	Broker *broker.Broker
+	// Config must be set before the first connection, which fills in its
+	// defaults.
 	Config ServerConfig
+
+	defaultsOnce sync.Once
 }
 
 // Serve performs the AMQP 0-9-1 handshake and serves the connection until it
@@ -74,9 +78,8 @@ func (s *Server) ServeDirectNamed(nc net.Conn, user string, named func(string)) 
 }
 
 func (s *Server) serve(nc net.Conn, br *bufio.Reader, direct string, named func(string)) {
+	s.defaultsOnce.Do(s.Config.defaults)
 	cfg := s.Config
-	cfg.defaults()
-	s.Config = cfg
 	c := &amqpConn{
 		srv:        s,
 		nc:         nc,
