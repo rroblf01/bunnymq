@@ -43,6 +43,7 @@ type Storage struct {
 	flushMu sync.Mutex
 	synced  uint64
 	err     error
+	reading *walGroup // the group readEntries replays into; flushMu is held
 }
 
 type walGroup struct {
@@ -54,6 +55,10 @@ type walGroup struct {
 	// never written (a crash in between).
 	resetAt uint64
 	stash   []Entry
+	// live is set once the group has been loaded: from then on its
+	// entries are kept by the running group, not here, and a new Load
+	// reads them back from the WAL.
+	live bool
 }
 
 const (
@@ -82,18 +87,12 @@ func OpenStorage(dir string, syncWrites bool) (*Storage, error) {
 		return nil, err
 	}
 	for i, seg := range segs {
-		if err := s.replay(seg, i == len(segs)-1); err != nil {
+		if err := s.replay(seg, i == len(segs)-1, ""); err != nil {
 			return nil, err
 		}
 	}
 	for _, g := range s.groups {
-		if g.resetAt > 0 && (g.snap == nil || g.snap.Index < g.resetAt) {
-			g.ents = append(g.stash, g.ents...)
-		}
-		g.resetAt, g.stash = 0, nil
-		if g.snap != nil {
-			g.ents = trimTo(g.ents, g.snap.Index)
-		}
+		g.settle()
 	}
 	next := uint64(1)
 	if len(segs) > 0 {
@@ -135,9 +134,29 @@ func (s *Storage) group(id string) *walGroup {
 	return g
 }
 
-// replay applies a segment's records; a torn record ends the last segment.
-func (s *Storage) replay(seg uint64, last bool) error {
-	f, err := os.OpenFile(s.segPath(seg), os.O_RDWR, 0)
+// settle ends a replay: it undoes a reset whose snapshot was never written
+// and drops the entries the snapshot covers.
+func (g *walGroup) settle() {
+	if g.resetAt > 0 && (g.snap == nil || g.snap.Index < g.resetAt) {
+		g.ents = append(g.stash, g.ents...)
+	}
+	g.resetAt, g.stash = 0, nil
+	if g.snap != nil {
+		g.ents = trimTo(g.ents, g.snap.Index)
+	}
+}
+
+// replay applies a segment's records, or with only set those of that group
+// alone; a torn record ends the last segment.
+func (s *Storage) replay(seg uint64, last bool, only string) error {
+	flag := os.O_RDWR
+	if only != "" {
+		flag = os.O_RDONLY
+	}
+	f, err := os.OpenFile(s.segPath(seg), flag, 0)
+	if only != "" && errors.Is(err, os.ErrNotExist) {
+		return nil // collected: it held only entries a snapshot covers
+	}
 	if err != nil {
 		return err
 	}
@@ -160,7 +179,7 @@ func (s *Storage) replay(seg uint64, last bool) error {
 		if crc32.Checksum(body, crcTable) != binary.LittleEndian.Uint32(hdr[4:]) {
 			return s.torn(f, seg, off, last, errors.New("checksum mismatch"))
 		}
-		if err := s.apply(seg, body); err != nil {
+		if err := s.apply(seg, body, only); err != nil {
 			return fmt.Errorf("raft wal %s: %w", s.segPath(seg), err)
 		}
 		off += 8 + int64(n)
@@ -174,14 +193,22 @@ func (s *Storage) torn(f *os.File, seg uint64, off int64, last bool, err error) 
 	return f.Truncate(off)
 }
 
-func (s *Storage) apply(seg uint64, body []byte) error {
+func (s *Storage) apply(seg uint64, body []byte, only string) error {
 	d := decoder{b: body}
 	typ := d.byte()
 	id := d.str()
 	if d.err != nil {
 		return d.err
 	}
-	g := s.group(id)
+	var g *walGroup
+	switch {
+	case only == "":
+		g = s.group(id)
+	case id == only:
+		g = s.reading
+	default:
+		return nil
+	}
 	switch typ {
 	case recEntries:
 		n := d.uvarint()
@@ -197,7 +224,9 @@ func (s *Storage) apply(seg uint64, body []byte) error {
 		}
 		g.deleted = false
 		g.ents = appendEntries(g.ents, ents)
-		s.noteSeg(seg, id, ents[len(ents)-1].Index)
+		if only == "" {
+			s.noteSeg(seg, id, ents[len(ents)-1].Index)
+		}
 	case recHardState:
 		g.hs = HardState{Term: d.uvarint(), Vote: d.str(), Commit: d.uvarint()}
 		g.deleted = false
@@ -247,15 +276,57 @@ func (s *Storage) Groups() []string {
 	return ids
 }
 
-// Load returns what a group persisted, to restart it.
-func (s *Storage) Load(id string) (HardState, *Snapshot, []Entry) {
+// Load returns what a group persisted, to restart it. The storage keeps the
+// entries in memory only until then.
+func (s *Storage) Load(id string) (HardState, *Snapshot, []Entry, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	g := s.groups[id]
 	if g == nil || g.deleted {
-		return HardState{}, nil, nil
+		s.mu.Unlock()
+		return HardState{}, nil, nil, nil
 	}
-	return g.hs, g.snap, slices.Clone(g.ents)
+	if !g.live {
+		hs, snap, ents := g.hs, g.snap, g.ents
+		g.ents, g.live = nil, true
+		s.mu.Unlock()
+		return hs, snap, ents, nil
+	}
+	target := s.seq
+	s.mu.Unlock()
+	ents, err := s.readEntries(id, target)
+	if err != nil {
+		return HardState{}, nil, nil, fmt.Errorf("reading group %q back from the wal: %w", id, err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return g.hs, g.snap, ents, nil
+}
+
+// readEntries reads a group's entries back from the WAL, once the records
+// up to target are written.
+func (s *Storage) readEntries(id string, target uint64) ([]Entry, error) {
+	if err := s.flush(target); err != nil {
+		return nil, err
+	}
+	// flushMu keeps segments from being rotated away while they are read.
+	s.flushMu.Lock()
+	defer s.flushMu.Unlock()
+	s.mu.Lock()
+	snap := s.groups[id].snap
+	s.mu.Unlock()
+	segs, err := s.segments()
+	if err != nil {
+		return nil, err
+	}
+	s.reading = &walGroup{snap: snap}
+	defer func() { s.reading = nil }()
+	for _, seg := range segs {
+		if err := s.replay(seg, false, id); err != nil {
+			return nil, err
+		}
+	}
+	s.reading.settle()
+	return s.reading.ents, nil
 }
 
 // Save persists a Ready's hard state, snapshot and entries for a group and
@@ -282,7 +353,9 @@ func (s *Storage) Save(id string, hs *HardState, snap *Snapshot, ents []Entry) e
 		g.snap, g.ents = snap, nil
 	}
 	if len(ents) > 0 {
-		g.ents = appendEntries(g.ents, ents)
+		if !g.live {
+			g.ents = appendEntries(g.ents, ents)
+		}
 		s.record(recEntries, id, func(b []byte) []byte {
 			b = binary.AppendUvarint(b, uint64(len(ents)))
 			for _, e := range ents {

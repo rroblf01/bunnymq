@@ -132,7 +132,10 @@ func StartGroup(cfg GroupConfig) (*Group, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
-	hs, snap, ents := cfg.Storage.Load(cfg.Group)
+	hs, snap, ents, err := cfg.Storage.Load(cfg.Group)
+	if err != nil {
+		return nil, fmt.Errorf("raft group %s: %w", cfg.Group, err)
+	}
 	if snap != nil {
 		if err := cfg.StateMachine.Restore(snap); err != nil {
 			return nil, fmt.Errorf("raft group %s: restoring the snapshot: %w", cfg.Group, err)

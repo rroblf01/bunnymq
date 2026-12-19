@@ -53,7 +53,7 @@ func TestStorageRecovery(t *testing.T) {
 
 	s = mustOpen(t, dir)
 	defer s.Close()
-	gotHS, snap, es := s.Load("g1")
+	gotHS, snap, es, _ := s.Load("g1")
 	if gotHS != hs || snap != nil || !slices.Equal(indexes(es), []uint64{1, 2, 3, 4}) || es[3].Term != 3 || string(es[3].Data) != "e3-4" {
 		t.Fatalf("g1: %v %v %v", gotHS, snap, es)
 	}
@@ -73,7 +73,7 @@ func TestStorageTornTail(t *testing.T) {
 	_, _ = f.Write([]byte{200, 0, 0, 0, 1, 2, 3, 4, 5})
 	f.Close()
 	s = mustOpen(t, dir)
-	_, _, es := s.Load("g")
+	_, _, es, _ := s.Load("g")
 	if len(es) != 3 {
 		t.Fatalf("lost entries: %v", es)
 	}
@@ -82,7 +82,7 @@ func TestStorageTornTail(t *testing.T) {
 	s.Close()
 	s = mustOpen(t, dir)
 	defer s.Close()
-	if _, _, es := s.Load("g"); len(es) != 4 {
+	if _, _, es, _ := s.Load("g"); len(es) != 4 {
 		t.Fatalf("after the torn tail: %v", es)
 	}
 }
@@ -117,12 +117,12 @@ func TestStorageRotationAndCompaction(t *testing.T) {
 	s.Close()
 	s = mustOpen(t, dir)
 	defer s.Close()
-	hs, snap, es := s.Load("big")
+	hs, snap, es, _ := s.Load("big")
 	if hs.Commit != last || snap == nil || snap.Index != 110 || string(snap.Data) != "state" ||
 		!slices.Equal(snap.Membership.Voters, []string{"a"}) || len(es) != 10 || es[0].Index != 111 {
 		t.Fatalf("big: %v %v %d entries", hs, snap, len(es))
 	}
-	if hs, _, _ := s.Load("quiet"); hs.Term != 7 || hs.Vote != "x" {
+	if hs, _, _, _ := s.Load("quiet"); hs.Term != 7 || hs.Vote != "x" {
 		t.Fatalf("quiet: %v", hs)
 	}
 }
@@ -138,7 +138,7 @@ func TestStorageSnapshotInstall(t *testing.T) {
 	}
 	s.Close()
 	s = mustOpen(t, dir)
-	hs, got, es := s.Load("g")
+	hs, got, es, _ := s.Load("g")
 	if got == nil || got.Index != 8 || !slices.Equal(indexes(es), []uint64{9, 10}) || hs.Commit != 8 {
 		t.Fatalf("%v %v %v", hs, got, es)
 	}
@@ -152,7 +152,7 @@ func TestStorageSnapshotInstall(t *testing.T) {
 	s.Close()
 	s = mustOpen(t, dir)
 	defer s.Close()
-	if _, got, es := s.Load("g"); got.Index != 8 || !slices.Equal(indexes(es), []uint64{9, 10}) {
+	if _, got, es, _ := s.Load("g"); got.Index != 8 || !slices.Equal(indexes(es), []uint64{9, 10}) {
 		t.Fatalf("after an interrupted install: %v %v", got, es)
 	}
 }
@@ -171,7 +171,7 @@ func TestStorageDelete(t *testing.T) {
 	if len(s.Groups()) != 0 {
 		t.Fatal(s.Groups())
 	}
-	if hs, snap, es := s.Load("q"); hs.Term != 0 || snap != nil || es != nil {
+	if hs, snap, es, _ := s.Load("q"); hs.Term != 0 || snap != nil || es != nil {
 		t.Fatal("deleted group came back")
 	}
 }
@@ -199,9 +199,44 @@ func TestStorageConcurrentSaves(t *testing.T) {
 	s = mustOpen(t, dir)
 	defer s.Close()
 	for g := 0; g < 8; g++ {
-		hs, _, es := s.Load(fmt.Sprintf("g%d", g))
+		hs, _, es, _ := s.Load(fmt.Sprintf("g%d", g))
 		if hs.Commit != 200 || len(es) != 200 || es[199].Index != 200 {
 			t.Fatalf("g%d: %v %d entries", g, hs, len(es))
 		}
+	}
+}
+
+// TestStorageReload loads a group twice in one process: the storage keeps
+// no entries once a group is loaded, and reads them back from the WAL.
+func TestStorageReload(t *testing.T) {
+	s := mustOpen(t, t.TempDir())
+	defer s.Close()
+	s.maxSize = 200 // rotate often
+	if err := s.Save("g", &HardState{Term: 1}, nil, ents(1, 1, 5)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, es, err := s.Load("g"); err != nil || len(es) != 5 {
+		t.Fatalf("first load: %v %v", es, err)
+	}
+	if n := len(s.groups["g"].ents); n != 0 {
+		t.Fatalf("the storage still holds %d entries", n)
+	}
+	_ = s.Save("other", &HardState{Term: 1}, nil, ents(1, 1, 20))
+	_ = s.Save("g", nil, nil, ents(1, 6, 10))
+	// A new leader overwrites 9 and 10.
+	_ = s.Save("g", &HardState{Term: 2}, nil, ents(2, 9, 10))
+	if err := s.Compact("g", &Snapshot{Index: 3, Term: 1, Data: []byte("s")}); err != nil {
+		t.Fatal(err)
+	}
+	hs, snap, es, err := s.Load("g")
+	if err != nil || hs.Term != 2 || snap.Index != 3 || !slices.Equal(indexes(es), []uint64{4, 5, 6, 7, 8, 9, 10}) ||
+		es[5].Term != 2 || string(es[5].Data) != "e2-9" {
+		t.Fatalf("reload: %v %v %v %v", hs, snap, es, err)
+	}
+	// A snapshot received from the leader replaces the log.
+	_ = s.Save("g", nil, &Snapshot{Index: 12, Term: 2, Data: []byte("t")}, nil)
+	_ = s.Save("g", nil, nil, ents(2, 13, 14))
+	if _, snap, es, err := s.Load("g"); err != nil || snap.Index != 12 || !slices.Equal(indexes(es), []uint64{13, 14}) {
+		t.Fatalf("after a received snapshot: %v %v %v", snap, es, err)
 	}
 }
