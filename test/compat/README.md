@@ -121,3 +121,21 @@ majority. It compares what the clients and the management API observed.
 test/cluster/run.sh                               # builds bunnymq:cluster-test
 BUNNYMQ_IMAGE=my:tag test/cluster/run.sh          # an existing image
 ```
+
+## Chaos test
+
+`../chaos/run.sh` runs a 3-node BunnyMQ cluster under a workload of six
+publishers with confirms (a quorum queue and a durable classic queue),
+consumers that acknowledge, and exchange declares through random nodes.
+Meanwhile it cuts nodes off from their peers while they keep serving their
+clients, freezes one (`docker pause`), kills nodes with `SIGKILL`, one and
+then two at once, and combines a partition with a kill. Once the cluster is
+healed it checks that every confirmed message was consumed, that nothing was
+consumed that was never published, and that every node lists the same
+exchanges, queues and quorum queue members. It takes about ten minutes.
+
+```sh
+test/chaos/run.sh                        # builds bunnymq:chaos-test
+KEEP=1 test/chaos/run.sh                 # leaves the cluster up if a check fails
+BUNNYMQ_IMAGE=my:tag test/chaos/run.sh   # an existing image
+```

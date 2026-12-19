@@ -1,0 +1,29 @@
+# A 3-node BunnyMQ cluster for run.sh. The nodes reach each other on pnet,
+# where they are n1, n2 and n3; clients reach them on cnet as c1, c2 and c3,
+# so a node can be cut off from its peers and still serve its clients.
+x-bunnymq: &bunnymq
+  image: ${BUNNYMQ_IMAGE:-bunnymq:chaos-test}
+  environment:
+    RABBITMQ_ERLANG_COOKIE: chaostestcookie
+  volumes:
+    - ./rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+  healthcheck:
+    test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+    interval: 3s
+    timeout: 10s
+    retries: 60
+
+services:
+  b1: {<<: *bunnymq, hostname: n1, networks: {pnet: {aliases: [n1]}, cnet: {aliases: [c1]}}}
+  b2: {<<: *bunnymq, hostname: n2, networks: {pnet: {aliases: [n2]}, cnet: {aliases: [c2]}}}
+  b3: {<<: *bunnymq, hostname: n3, networks: {pnet: {aliases: [n3]}, cnet: {aliases: [c3]}}}
+  driver:
+    build: {context: ., dockerfile: driver.Dockerfile}
+    image: bunnymq-chaos-driver
+    networks: [cnet]
+    volumes: ["./out:/out"]
+    profiles: [driver]
+
+networks:
+  pnet: {}
+  cnet: {}
