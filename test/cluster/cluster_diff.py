@@ -167,7 +167,9 @@ def run(target):
     while True:
         time.sleep(1)
         res["p1_queues"] = queues()
-        if time.time() > deadline or any(q[0] == "cq" and q[3] == depth for q in res["p1_queues"]):
+        _, conns = api("n1", "GET", "/connections")
+        if time.time() > deadline or (any(q[0] == "cq" and q[3] == depth for q in res["p1_queues"])
+                                      and all(q[3] is not None for q in res["p1_queues"]) and len(conns) == 2):
             break
     res["p1_queues"] = [q for q in res["p1_queues"] if q[0] != "qq"]
     res["p1_qq"] = wait_qq(lambda v: isinstance(v, list) and len(v[3]) == 3)
@@ -250,11 +252,41 @@ def run(target):
     open(f"{OUT}/{target}.ready-4", "w").close()
 
 
+def cli_outputs(target):
+    """The rabbitmq-queues outputs run.sh kept, without what differs from one
+    run to the next: log indexes, terms, the order of unordered lists."""
+    out = {}
+    prefix = f"{target}.cli."
+    for name in os.listdir(OUT):
+        if not name.startswith(prefix):
+            continue
+        with open(f"{OUT}/{name}") as f:
+            text = f.read()
+        key = "cli_" + name[len(prefix):]
+        if "_status" in key and text.startswith("["):
+            body, _, code = text.rpartition("]")
+            rows = [json.loads(l.lstrip(",")) for l in body.splitlines()[1:]]
+            # Which member wins an election varies: keep how many lead.
+            out[key] = ([[r["Node Name"], r["Membership"], r["Raft State"] == "noconnection"] for r in rows]
+                        + [sorted(r["Raft State"] for r in rows), code.strip()])
+        elif "_critical_json" in key:
+            res, _, code = text.partition("\n")
+            res = json.loads(res)
+            res["queues"] = sorted(res.get("queues", []), key=lambda q: q["name"])
+            out[key] = [res, code.strip()]
+        elif "_critical" in key:
+            lines = text.splitlines()
+            out[key] = lines[:1] + sorted(lines[1:-1]) + lines[-1:]
+        else:
+            out[key] = text
+    return out
+
+
 def compare():
     with open(f"{OUT}/rabbitmq.json") as f:
-        want = json.load(f)
+        want = json.load(f) | cli_outputs("rabbitmq")
     with open(f"{OUT}/bunnymq.json") as f:
-        got = json.load(f)
+        got = json.load(f) | cli_outputs("bunnymq")
     failed = 0
     for key in sorted(set(want) | set(got)):
         if want.get(key) != got.get(key):

@@ -28,16 +28,38 @@ wait_for() { # file: waits for the driver to write it, unless it failed
     done
 }
 
+queues_cli() { # name args...: runs rabbitmq-queues on n1, keeping its output
+    name=$1
+    shift
+    status=0
+    $C --profile "$target" exec -T "${p}1" rabbitmq-queues "$@" >"out/$target.cli.$name" 2>&1 || status=$?
+    echo "exit $status" >>"out/$target.cli.$name"
+}
+
 play() { # target profile prefix
     target=$1 p=$2 driver=driver-$2
     echo "== $target"
     $C --profile "$target" up -d --wait "${p}1" "${p}2" "${p}3" >/dev/null 2>&1
     $C --profile "$target" up -d "$driver" >/dev/null 2>&1
     wait_for "$target.ready-1"
+    echo "   rabbitmq-queues"
+    queues_cli p1_status quorum_status qq --formatter json
+    queues_cli p1_status_missing quorum_status nope
+    queues_cli p1_critical check_if_node_is_quorum_critical
+    queues_cli p1_add_unknown add_member qq rabbit@n9
+    queues_cli p1_delete_member delete_member qq rabbit@n3
+    queues_cli p1_status_2 quorum_status qq --formatter json
+    queues_cli p1_grow grow rabbit@n3 all
+    queues_cli p1_status_3 quorum_status qq --formatter json
+    queues_cli p1_rebalance rebalance quorum --formatter json
     echo "   stopping n2"
     $C --profile "$target" stop "${p}2" >/dev/null
     touch "out/$target.go-2"
     wait_for "$target.ready-2"
+    queues_cli p2_critical check_if_node_is_quorum_critical
+    queues_cli p2_critical_json check_if_node_is_quorum_critical --formatter json
+    queues_cli p2_status quorum_status qq --formatter json
+    queues_cli p2_shrink shrink rabbit@n2
     echo "   starting n2"
     $C --profile "$target" up -d --wait "${p}2" >/dev/null
     touch "out/$target.go-3"
