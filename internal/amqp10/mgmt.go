@@ -336,7 +336,7 @@ func (s *session) getQueue(name string) (string, any, *httpError, *amqpError) {
 	if !ok {
 		return "", nil, httpErr("404", "queue '%s' in vhost '%s' not found", name, s.c.vhost), nil
 	}
-	ready, _ := q.Depth()
+	ready, _ := q.DepthNow()
 	return "200", s.encodeQueue(q, ready, len(q.Consumers())), nil, nil
 }
 
@@ -396,7 +396,7 @@ func (s *session) putQueue(name string, body any) (string, any, *httpError, *amq
 	if !existed {
 		return "201", s.encodeQueue(q, 0, 0), nil, nil
 	}
-	ready, _ := q.Depth()
+	ready, _ := q.DepthNow()
 	return "200", s.encodeQueue(q, ready, len(q.Consumers())), nil, nil
 }
 
@@ -420,7 +420,7 @@ func (s *session) deleteQueue(name string) (string, any, *httpError, *amqpError)
 		if q.Exclusive && q.Owner != s.c.owner() {
 			return "", nil, httpErr("400", "cannot obtain exclusive access to locked queue '%s' in vhost '%s'. It could be originally declared on another connection or the exclusive property value does not match that of the original declaration.", name, s.c.vhost), nil
 		}
-		n, _ = q.Depth()
+		n, _ = q.DepthNow()
 		if err := s.c.v.DeleteQueue(name, false, false); err != nil && err.Code != broker.CodeNotFound {
 			return "", nil, httpErr("400", "%s", err.Text), nil
 		}

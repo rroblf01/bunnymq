@@ -676,7 +676,7 @@ func (ch *channel) handleQueue(methodID uint16, r *Reader) bool {
 			return false
 		}
 		if !noWait {
-			ready, _ := q.Depth()
+			ready, _ := q.DepthNow()
 			consumers := len(q.Consumers())
 			w := NewWriter()
 			w.ShortStr(q.Name)
@@ -797,7 +797,7 @@ func (ch *channel) handleQueue(methodID uint16, r *Reader) bool {
 			return false
 		default:
 			if !q.IsStream() { // RabbitMQ reports 0 for streams
-				count, _ = q.Depth()
+				count, _ = q.DepthNow()
 			}
 			if err := v.As(ch.conn.user).DeleteQueue(queue, ifUnused, ifEmpty); err != nil && err.Code != ReplyNotFound {
 				ch.fail(err.Code, err.Text)

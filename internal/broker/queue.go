@@ -1667,6 +1667,29 @@ func (q *Queue) Stats() QueueStats {
 	return q.stats
 }
 
+// DepthNow is Depth for a declare or a delete, which reports what the queue
+// holds now: it asks another node holding the queue again rather than use
+// its last answer, and a quorum queue member without a leader counts its
+// own copy, as RabbitMQ does.
+func (q *Queue) DepthNow() (ready, unacked int) {
+	if q.qq != nil {
+		if t := q.qq.target(); t != nil {
+			return t.DepthNow()
+		}
+		if _, sm := q.qq.member(); sm != nil {
+			sm.mu.Lock()
+			defer sm.mu.Unlock()
+			return len(sm.msgs), 0
+		}
+		return 0, 0
+	}
+	if q.remote != nil {
+		st, _ := q.remote.status(q, 0)
+		return st.Ready, st.Unacked
+	}
+	return q.Depth()
+}
+
 // Depth returns ready and unacknowledged message counts.
 func (q *Queue) Depth() (ready, unacked int) {
 	if q.qq != nil {
