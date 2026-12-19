@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math/rand"
 	"sync"
@@ -22,6 +23,14 @@ type StateMachine interface {
 	Snapshot() ([]byte, error)
 	// Restore replaces the state with a snapshot's.
 	Restore(s *Snapshot) error
+}
+
+// SnapshotWriter is a state machine whose snapshots are too large to hold
+// in memory: they are written to a file as a stream, sent to other members
+// in chunks, and its Restore reads Snapshot.File. Its Snapshot method is not
+// used.
+type SnapshotWriter interface {
+	WriteSnapshot(w io.Writer) error
 }
 
 // GroupConfig configures a running group member.
@@ -475,6 +484,16 @@ func (g *Group) TakeSnapshot(ctx context.Context) error {
 }
 
 func (g *Group) snapshot() error {
+	if w, ok := g.cfg.StateMachine.(SnapshotWriter); ok {
+		path, err := g.cfg.Storage.WriteSnapshotFile(g.cfg.Group, g.applied, w.WriteSnapshot)
+		if err != nil {
+			return fmt.Errorf("taking a snapshot: %w", err)
+		}
+		if err := g.r.CompactFile(g.applied, path); err != nil {
+			return err
+		}
+		return g.cfg.Storage.Compact(g.cfg.Group, g.r.LastSnapshot())
+	}
 	data, err := g.cfg.StateMachine.Snapshot()
 	if err != nil {
 		return fmt.Errorf("taking a snapshot: %w", err)

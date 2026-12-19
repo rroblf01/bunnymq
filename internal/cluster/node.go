@@ -2,10 +2,13 @@ package cluster
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"os"
 	"slices"
 	"sync"
 	"time"
@@ -55,6 +58,8 @@ type Node struct {
 	// groups are the other groups this node is a member of: one per
 	// quorum queue.
 	groups map[string]*raft.Group
+	// streams are the snapshot images being sent, by group and member.
+	streams map[string]uint64
 
 	stop   chan struct{}
 	formed chan struct{}
@@ -93,6 +98,7 @@ func NewNode(cfg NodeConfig) *Node {
 			g.Step(m)
 		}
 	})
+	n.tr.HandleCall(mSnapChunk, n.onSnapChunk)
 	n.tr.HandleCall("cluster.info", func(string, []byte) ([]byte, error) { return json.Marshal(n.Info()) })
 	n.tr.HandleCall("cluster.join", func(_ string, req []byte) ([]byte, error) {
 		return nil, n.addMember(context.Background(), string(req))
@@ -160,7 +166,7 @@ func (n *Node) StartGroup(spec GroupSpec) (*raft.Group, error) {
 		boot = &raft.Membership{Voters: spec.Members}
 	}
 	g, err := raft.StartGroup(raft.GroupConfig{Group: spec.ID, Member: n.self, Storage: n.cfg.Storage,
-		StateMachine: spec.StateMachine, Send: n.tr.SendRaft, Tick: n.cfg.Tick, ElectionTicks: n.cfg.ElectionTicks,
+		StateMachine: spec.StateMachine, Send: n.sendRaft, Tick: n.cfg.Tick, ElectionTicks: n.cfg.ElectionTicks,
 		SnapshotAfter: spec.SnapshotAfter, OnStatus: spec.OnStatus, Bootstrap: boot, Logger: n.cfg.Logger})
 	if err != nil {
 		return nil, err
@@ -196,7 +202,7 @@ func (n *Node) StopGroup(id string, remove bool) {
 
 func (n *Node) startMeta(bootstrap *raft.Membership) error {
 	g, err := raft.StartGroup(raft.GroupConfig{Group: MetaGroup, Member: n.self, Storage: n.cfg.Storage,
-		StateMachine: n.cfg.Metadata, Send: n.tr.SendRaft, Tick: n.cfg.Tick, ElectionTicks: n.cfg.ElectionTicks,
+		StateMachine: n.cfg.Metadata, Send: n.sendRaft, Tick: n.cfg.Tick, ElectionTicks: n.cfg.ElectionTicks,
 		SnapshotEvery: 1024, Bootstrap: bootstrap, Logger: n.cfg.Logger})
 	if err != nil {
 		return err
@@ -564,4 +570,153 @@ func (n *Node) Stop() {
 	for _, g := range groups {
 		g.Stop()
 	}
+}
+
+// Snapshot images too large for one message are sent in chunks of
+// snapChunk bytes, by calls, ahead of the MsgSnap that announces them.
+const (
+	mSnapChunk = "raft.snapchunk"
+	snapChunk  = 1 << 20
+)
+
+// sendRaft sends a group's messages; a snapshot whose image is a file goes
+// in chunks.
+func (n *Node) sendRaft(group string, msgs []raft.Message) {
+	var kept []raft.Message
+	for _, m := range msgs {
+		if m.Type == raft.MsgSnap && m.Snapshot != nil && m.Snapshot.File != "" {
+			n.streamSnapshot(group, m)
+			continue
+		}
+		kept = append(kept, m)
+	}
+	if len(kept) > 0 {
+		n.tr.SendRaft(group, kept)
+	}
+}
+
+// streamSnapshot sends a snapshot image to a member, unless it is already
+// on its way: the leader asks again while a long transfer runs.
+func (n *Node) streamSnapshot(group string, m raft.Message) {
+	key := group + "\x00" + m.To
+	index := m.Snapshot.Index
+	n.mu.Lock()
+	if n.streams == nil {
+		n.streams = map[string]uint64{}
+	}
+	if n.streams[key] == index {
+		n.mu.Unlock()
+		return
+	}
+	n.streams[key] = index
+	n.mu.Unlock()
+	go func() {
+		current := func() bool {
+			n.mu.Lock()
+			defer n.mu.Unlock()
+			return n.streams[key] == index
+		}
+		err := n.sendSnapshotFile(group, m, current)
+		n.mu.Lock()
+		if n.streams[key] == index {
+			delete(n.streams, key)
+		}
+		n.mu.Unlock()
+		if err != nil {
+			n.cfg.Logger.Debug("snapshot transfer failed", "group", group, "to", m.To, "index", index, "error", err)
+		}
+	}()
+}
+
+func (n *Node) sendSnapshotFile(group string, m raft.Message, current func() bool) error {
+	f, err := os.Open(m.Snapshot.File)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	head := m
+	snap := *m.Snapshot
+	snap.File, snap.Data = "", nil
+	head.Snapshot = &snap
+	hdr := raft.AppendMessage(nil, head)
+	buf := make([]byte, snapChunk)
+	var off uint64
+	for {
+		k, rerr := io.ReadFull(f, buf)
+		last := rerr == io.EOF || rerr == io.ErrUnexpectedEOF
+		if rerr != nil && !last {
+			return rerr
+		}
+		req := binary.AppendUvarint(nil, uint64(len(group)))
+		req = append(req, group...)
+		req = binary.AppendUvarint(req, uint64(len(hdr)))
+		req = append(req, hdr...)
+		req = binary.AppendUvarint(req, off)
+		if last {
+			req = append(req, 1)
+		} else {
+			req = append(req, 0)
+		}
+		req = append(req, buf[:k]...)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		_, err := n.tr.Call(ctx, m.To, mSnapChunk, req)
+		cancel()
+		if err != nil {
+			return err
+		}
+		if last {
+			return nil
+		}
+		off += uint64(k)
+		if !current() {
+			return errors.New("superseded by a newer snapshot")
+		}
+	}
+}
+
+// onSnapChunk writes a chunk of a snapshot image; with the last one, the
+// MsgSnap goes to the group with the received file.
+func (n *Node) onSnapChunk(_ string, req []byte) ([]byte, error) {
+	d := decoder{b: req}
+	group := d.str()
+	hdr := []byte(d.str())
+	off := d.uvarint()
+	last := d.byte() == 1
+	if d.err != nil {
+		return nil, d.err
+	}
+	data := d.b
+	g := n.group(group)
+	if g == nil {
+		return nil, fmt.Errorf("not a member of group %q", group)
+	}
+	m, err := raft.DecodeMessage(hdr)
+	if err != nil || m.Snapshot == nil {
+		return nil, fmt.Errorf("bad snapshot header: %v", err)
+	}
+	path := n.cfg.Storage.IncomingSnapshotPath(group, m.Snapshot.Index)
+	flag := os.O_WRONLY
+	if off == 0 {
+		flag |= os.O_CREATE | os.O_TRUNC
+	}
+	f, err := os.OpenFile(path, flag, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if st, err := f.Stat(); err != nil || uint64(st.Size()) != off {
+		f.Close()
+		return nil, fmt.Errorf("snapshot chunk at %d does not follow what was received", off)
+	}
+	_, err = f.WriteAt(data, int64(off))
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return nil, err
+	}
+	if last {
+		m.Snapshot.File = path
+		g.Step(m)
+	}
+	return nil, nil
 }

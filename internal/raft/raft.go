@@ -894,6 +894,15 @@ func (r *Raft) trimData() {
 // Compact records a snapshot of the state machine at index (at most the
 // applied index) and drops the log entries it covers.
 func (r *Raft) Compact(index uint64, data []byte) error {
+	return r.compact(index, data, "")
+}
+
+// CompactFile is Compact for a snapshot whose image is the file at path.
+func (r *Raft) CompactFile(index uint64, path string) error {
+	return r.compact(index, nil, path)
+}
+
+func (r *Raft) compact(index uint64, data []byte, file string) error {
 	if index > r.log.applied {
 		return fmt.Errorf("raft: snapshot %d beyond the applied index %d", index, r.log.applied)
 	}
@@ -901,7 +910,7 @@ func (r *Raft) Compact(index uint64, data []byte) error {
 		return nil
 	}
 	t, _ := r.log.term(index)
-	s := &Snapshot{Index: index, Term: t, Membership: r.membershipAt(index), Data: data}
+	s := &Snapshot{Index: index, Term: t, Membership: r.membershipAt(index), Data: data, File: file}
 	r.log.compact(s)
 	i := 0
 	for i < len(r.memberships) && r.memberships[i].index <= index {

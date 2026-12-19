@@ -688,6 +688,7 @@ func (s *Storage) Delete(id string) error {
 	target := s.seq
 	s.mu.Unlock()
 	_ = os.Remove(s.snapPath(id))
+	s.dropOldSnapshotFiles(id, "")
 	if err := s.flush(target); err != nil {
 		return err
 	}
@@ -721,7 +722,105 @@ func (s *Storage) snapPath(id string) string {
 	return filepath.Join(s.dir, "snap", hex.EncodeToString(h[:12])+".snap")
 }
 
+// snapDataPath is where the image of a group's snapshot at index is kept
+// when it is a file.
+func (s *Storage) snapDataPath(id string, index uint64) string {
+	return strings.TrimSuffix(s.snapPath(id), ".snap") + fmt.Sprintf(".%016x.data", index)
+}
+
+// WriteSnapshotFile writes the image of a group's snapshot at index with
+// write and returns its path once it is durable.
+func (s *Storage) WriteSnapshotFile(id string, index uint64, write func(io.Writer) error) (string, error) {
+	path := s.snapDataPath(id, index)
+	tmp := path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return "", err
+	}
+	bw := bufio.NewWriterSize(f, 1<<20)
+	err = write(bw)
+	if err == nil {
+		err = bw.Flush()
+	}
+	if err == nil && s.sync {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp, path)
+	}
+	if err != nil {
+		_ = os.Remove(tmp)
+		return "", err
+	}
+	return path, nil
+}
+
+// IncomingSnapshotPath is where a snapshot image received in chunks from
+// another member is written; Save adopts it.
+func (s *Storage) IncomingSnapshotPath(id string, index uint64) string {
+	return s.snapDataPath(id, index) + ".in"
+}
+
+// adoptSnapshotFile makes snap's image file the group's own: a file of this
+// storage is renamed into place, any other (another member's, in tests)
+// copied.
+func (s *Storage) adoptSnapshotFile(id string, snap *Snapshot) error {
+	final := s.snapDataPath(id, snap.Index)
+	if snap.File == final {
+		return nil
+	}
+	if filepath.Dir(snap.File) == filepath.Join(s.dir, "snap") {
+		if s.sync {
+			f, err := os.Open(snap.File)
+			if err != nil {
+				return err
+			}
+			err = f.Sync()
+			f.Close()
+			if err != nil {
+				return err
+			}
+		}
+		if err := os.Rename(snap.File, final); err != nil {
+			return err
+		}
+	} else {
+		src, err := os.Open(snap.File)
+		if err != nil {
+			return err
+		}
+		defer src.Close()
+		if _, err := s.WriteSnapshotFile(id, snap.Index, func(w io.Writer) error {
+			_, err := io.Copy(w, src)
+			return err
+		}); err != nil {
+			return err
+		}
+	}
+	snap.File = final
+	return nil
+}
+
+// dropOldSnapshotFiles deletes a group's snapshot images other than keep
+// (all of them when keep is empty).
+func (s *Storage) dropOldSnapshotFiles(id, keep string) {
+	files, _ := filepath.Glob(strings.TrimSuffix(s.snapPath(id), ".snap") + ".*.data")
+	for _, f := range files {
+		if f != keep {
+			_ = os.Remove(f)
+		}
+	}
+}
+
 func (s *Storage) writeSnapshot(id string, snap *Snapshot) error {
+	if snap.File != "" {
+		if err := s.adoptSnapshotFile(id, snap); err != nil {
+			return err
+		}
+	}
 	b := []byte("BMQS")
 	b = binary.AppendUvarint(b, uint64(len(id)))
 	b = append(b, id...)
@@ -732,6 +831,12 @@ func (s *Storage) writeSnapshot(id string, snap *Snapshot) error {
 	b = append(b, m...)
 	b = binary.AppendUvarint(b, uint64(len(snap.Data)))
 	b = append(b, snap.Data...)
+	if snap.File != "" {
+		// Older snapshots end after Data; this one names its image.
+		name := filepath.Base(snap.File)
+		b = binary.AppendUvarint(b, uint64(len(name)))
+		b = append(b, name...)
+	}
 	b = binary.LittleEndian.AppendUint32(b, crc32.Checksum(b, crcTable))
 	path := s.snapPath(id)
 	tmp := path + ".tmp"
@@ -753,6 +858,7 @@ func (s *Storage) writeSnapshot(id string, snap *Snapshot) error {
 		return err
 	}
 	syncDir(filepath.Join(s.dir, "snap"))
+	s.dropOldSnapshotFiles(id, snap.File)
 	return nil
 }
 
@@ -762,9 +868,15 @@ func (s *Storage) loadSnapshots() error {
 	if err != nil {
 		return err
 	}
+	var images []string
+	used := map[string]bool{}
 	for _, n := range names {
+		if strings.HasSuffix(n.Name(), ".data") {
+			images = append(images, n.Name())
+			continue
+		}
 		if !strings.HasSuffix(n.Name(), ".snap") {
-			_ = os.Remove(filepath.Join(dir, n.Name()))
+			_ = os.Remove(filepath.Join(dir, n.Name())) // unfinished writes and transfers
 			continue
 		}
 		b, err := os.ReadFile(filepath.Join(dir, n.Name()))
@@ -780,6 +892,11 @@ func (s *Storage) loadSnapshots() error {
 		snap := &Snapshot{Index: d.uvarint(), Term: d.uvarint()}
 		mb := d.bytes()
 		snap.Data = d.bytes()
+		if len(d.b) > 0 {
+			name := d.str()
+			snap.File = filepath.Join(dir, name)
+			used[name] = true
+		}
 		if d.err != nil {
 			return fmt.Errorf("raft: corrupt snapshot %s: %v", n.Name(), d.err)
 		}
@@ -788,6 +905,11 @@ func (s *Storage) loadSnapshots() error {
 		}
 		g := s.group(id)
 		g.snap = snap
+	}
+	for _, name := range images {
+		if !used[name] {
+			_ = os.Remove(filepath.Join(dir, name))
+		}
 	}
 	return nil
 }

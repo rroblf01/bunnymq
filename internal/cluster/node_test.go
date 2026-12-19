@@ -1,9 +1,14 @@
 package cluster
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"os"
 	"slices"
 	"sync"
 	"testing"
@@ -241,5 +246,115 @@ func TestLateJoiner(t *testing.T) {
 	}
 	if tn.sm.get("x") != "1" {
 		t.Fatal("the joiner did not get the data")
+	}
+}
+
+// blobSM keeps every entry it applies; its snapshots are files.
+type blobSM struct {
+	mu    sync.Mutex
+	blobs [][]byte
+}
+
+func (s *blobSM) Apply(e raft.Entry) any {
+	if e.Type == raft.EntryNormal {
+		s.mu.Lock()
+		s.blobs = append(s.blobs, e.Data)
+		s.mu.Unlock()
+	}
+	return nil
+}
+
+func (s *blobSM) Snapshot() ([]byte, error) { return nil, errors.New("snapshots are files") }
+
+func (s *blobSM) WriteSnapshot(w io.Writer) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, b := range s.blobs {
+		if _, err := w.Write(binary.AppendUvarint(nil, uint64(len(b)))); err != nil {
+			return err
+		}
+		if _, err := w.Write(b); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *blobSM) Restore(sn *raft.Snapshot) error {
+	data, err := os.ReadFile(sn.File)
+	if err != nil {
+		return err
+	}
+	var blobs [][]byte
+	for len(data) > 0 {
+		n, k := binary.Uvarint(data)
+		if k <= 0 || uint64(len(data)-k) < n {
+			return errors.New("corrupt snapshot")
+		}
+		blobs = append(blobs, data[k:k+int(n)])
+		data = data[k+int(n):]
+	}
+	s.mu.Lock()
+	s.blobs = blobs
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *blobSM) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.blobs)
+}
+
+// TestSnapshotInChunks has a member that starts late receive a snapshot of
+// several megabytes, written to a file and sent in chunks.
+func TestSnapshotInChunks(t *testing.T) {
+	c := newTestCluster(t, "rabbit@n1", "rabbit@n2", "rabbit@n3")
+	c.startAll()
+	c.waitMembers(3)
+	members := c.names
+	sms := map[string]*blobSM{}
+	start := func(name string) *raft.Group {
+		sms[name] = &blobSM{}
+		g, err := c.nodes[name].n.StartGroup(GroupSpec{ID: "big", StateMachine: sms[name], Members: members,
+			SnapshotAfter: func() uint64 { return 10 }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return g
+	}
+	start("rabbit@n1")
+	start("rabbit@n2")
+	blob := bytes.Repeat([]byte("x"), 64<<10)
+	const n = 100 // 6.4 MB
+	for i := 0; i < n; {
+		var leader *raft.Group
+		for _, name := range []string{"rabbit@n1", "rabbit@n2"} {
+			if g := c.nodes[name].n.group("big"); g != nil && g.Status().Role == raft.Leader {
+				leader = g
+			}
+		}
+		if leader == nil {
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, err := leader.Propose(ctx, blob)
+		cancel()
+		if err == nil {
+			i++
+		}
+	}
+	// n3 bootstraps from the same members but the log it needs is gone.
+	g3 := start("rabbit@n3")
+	deadline := time.Now().Add(30 * time.Second)
+	for sms["rabbit@n3"].count() < n && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got := sms["rabbit@n3"].count(); got < n {
+		t.Fatalf("n3 has %d of %d entries", got, n)
+	}
+	if g3.Status().Snapshot == 0 {
+		t.Fatal("n3 caught up without a snapshot")
 	}
 }

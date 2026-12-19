@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -47,6 +50,29 @@ func (s *listSM) list() []string {
 	return slices.Clone(s.cmds)
 }
 
+// fileSM is a listSM whose snapshots are files.
+type fileSM struct{ *listSM }
+
+func (s *fileSM) WriteSnapshot(w io.Writer) error {
+	data, err := s.listSM.Snapshot()
+	if err != nil {
+		return err
+	}
+	_, err = w.Write(data)
+	return err
+}
+
+func (s *fileSM) Restore(sn *Snapshot) error {
+	if sn.File == "" {
+		return errors.New("a snapshot without its file")
+	}
+	data, err := os.ReadFile(sn.File)
+	if err != nil {
+		return err
+	}
+	return s.listSM.Restore(&Snapshot{Data: data})
+}
+
 // cluster runs groups in one process, with a switchable network.
 type cluster struct {
 	t      *testing.T
@@ -56,9 +82,11 @@ type cluster struct {
 	dirs   map[string]string
 	stores map[string]*Storage
 	cut    map[string]bool
-	// snapEvery and maxLogBytes configure the members started next.
+	// snapEvery, maxLogBytes and fileSnaps configure the members started
+	// next.
 	snapEvery   uint64
 	maxLogBytes int
+	fileSnaps   bool
 }
 
 func newCluster(t *testing.T, ids ...string) *cluster {
@@ -95,7 +123,11 @@ func (c *cluster) start(id string, bootstrap *Membership) {
 		c.t.Fatal(err)
 	}
 	sm := &listSM{}
-	g, err := StartGroup(GroupConfig{Group: "meta", Member: id, Storage: st, StateMachine: sm, Send: c.send,
+	var machine StateMachine = sm
+	if c.fileSnaps {
+		machine = &fileSM{sm}
+	}
+	g, err := StartGroup(GroupConfig{Group: "meta", Member: id, Storage: st, StateMachine: machine, Send: c.send,
 		Tick: 5 * time.Millisecond, SnapshotEvery: c.snapEvery, MaxLogBytes: c.maxLogBytes, Bootstrap: bootstrap})
 	if err != nil {
 		c.t.Fatal(err)
@@ -329,5 +361,50 @@ func TestGroupLogDataBounded(t *testing.T) {
 	c.waitSame(n)
 	if b := held("c"); b > 4*c.maxLogBytes+8192 {
 		t.Fatalf("c holds %d bytes of entries", b)
+	}
+}
+
+// TestGroupFileSnapshots runs a state machine whose snapshots are files: a
+// member cut off catches up from one, members restart from theirs, and
+// each keeps only its latest image.
+func TestGroupFileSnapshots(t *testing.T) {
+	c := newCluster(t)
+	c.fileSnaps = true
+	ids := []string{"a", "b", "c"}
+	for _, id := range ids {
+		c.start(id, &Membership{Voters: ids})
+	}
+	t.Cleanup(func() {
+		for _, id := range ids {
+			c.stop(id)
+		}
+	})
+	c.mu.Lock()
+	c.cut["c"] = true
+	c.mu.Unlock()
+	for i := 0; i < 100; i++ {
+		c.propose(fmt.Sprintf("c%d", i))
+	}
+	c.mu.Lock()
+	c.cut["c"] = false
+	c.mu.Unlock()
+	c.waitSame(100)
+	if s := c.groups["c"].Status(); s.Snapshot == 0 {
+		t.Fatal("c caught up without a snapshot")
+	}
+	for _, id := range ids {
+		c.stop(id)
+	}
+	for _, id := range ids {
+		c.start(id, nil)
+	}
+	c.waitSame(100)
+	c.propose("after")
+	c.waitSame(101)
+	for _, id := range ids {
+		images, _ := filepath.Glob(filepath.Join(c.dirs[id], "snap", "*.data"))
+		if len(images) != 1 {
+			t.Fatalf("%s keeps %d snapshot images", id, len(images))
+		}
 	}
 }

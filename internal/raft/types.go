@@ -154,11 +154,14 @@ type Message struct {
 }
 
 // Snapshot is a state machine image at Index, with the membership then.
+// The image is Data, or for a state machine that writes its snapshots as a
+// stream (SnapshotWriter) the file File, a path on this node.
 type Snapshot struct {
 	Index      uint64
 	Term       uint64
 	Membership Membership
 	Data       []byte
+	File       string
 }
 
 // HardState is what must be persisted before sending messages.
