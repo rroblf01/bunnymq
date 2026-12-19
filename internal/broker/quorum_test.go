@@ -1,9 +1,13 @@
 package broker
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -117,22 +121,30 @@ func quorumArgs() model.Table { return model.Table{"x-queue-type": "quorum"} }
 
 func publishConfirmed(t *testing.T, b *Broker, queue, body string) {
 	t.Helper()
+	if err := publishOne(b, queue, body); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// publishOne publishes with a confirm and waits for it.
+func publishOne(b *Broker, queue, body string) error {
 	v, _ := b.VHost("/")
 	done := make(chan bool, 1)
 	var rejected atomic.Bool
 	res, err := v.PublishConfirmed("", queue, &model.Message{RoutingKey: queue, Body: []byte(body)},
 		func() { done <- !rejected.Load() }, func() { rejected.Store(true) })
 	if err != nil || res.Routed == 0 || res.Rejected != 0 {
-		t.Fatalf("publish %q: %v %+v", body, err, res)
+		return fmt.Errorf("publish %.10q: %v %+v", body, err, res)
 	}
 	select {
 	case ok := <-done:
 		if !ok {
-			t.Fatalf("publish %q rejected", body)
+			return fmt.Errorf("publish %.10q rejected", body)
 		}
 	case <-time.After(10 * time.Second):
-		t.Fatalf("publish %q not confirmed", body)
+		return fmt.Errorf("publish %.10q not confirmed", body)
 	}
+	return nil
 }
 
 func machineLen(q *Queue) int {
@@ -354,4 +366,92 @@ func TestQuorumMembers(t *testing.T) {
 	if got := bs[1].QuorumCritical("rabbit@n0"); len(got) != 0 {
 		t.Fatalf("n0 critical: %d", len(got))
 	}
+}
+
+// TestQuorumQueueBacklogPaged fills a quorum queue beyond its memory window:
+// every member pages the bodies out, snapshots are files, and after the
+// leader is lost the new one delivers the whole backlog in order.
+func TestQuorumQueueBacklogPaged(t *testing.T) {
+	net, bs := newLinkedCluster(t, 3)
+	v0, _ := bs[0].VHost("/")
+	q0, err := v0.DeclareQueue("qq", false, true, false, false, quorumArgs(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "n0 leads", func() bool { return q0.qq.engineQueue() != nil })
+	body := func(i int) string { return fmt.Sprintf("%06d", i) + strings.Repeat("x", 8<<10) }
+	const n = 1500 // 12 MB, beyond the 8 MiB window
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 32)
+	errs := make(chan error, n)
+	for i := range n {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if err := publishOne(bs[0], "qq", body(i)); err != nil {
+				errs <- err
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	for i, b := range bs {
+		q, _ := mustVHost(b).Queue("qq")
+		eventually(t, "replicated", func() bool { return machineLen(q) == n })
+		g, sm := q.qq.member()
+		sm.mu.Lock()
+		resident, bytes, paged := sm.resident, sm.residentBytes, sm.page != nil
+		sm.mu.Unlock()
+		if resident > pageWindow || bytes > pageWindowBytes || !paged {
+			t.Fatalf("n%d keeps %d messages, %d bytes in memory (paging store: %v)", i, resident, bytes, paged)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		if err := g.TakeSnapshot(ctx); err != nil {
+			t.Fatal(err)
+		}
+		cancel()
+		if st := g.Status(); st.Snapshot == 0 {
+			t.Fatalf("n%d took no snapshot", i)
+		}
+	}
+	if info := q0.qq.engineQueue().Info(); info.Paged == 0 {
+		t.Fatalf("the engine pages nothing out: %+v", info)
+	}
+	// Publishes in parallel do not keep their order: note the one each
+	// member applied, then lose the leader.
+	q1, _ := mustVHost(bs[1]).Queue("qq")
+	_, sm1 := q1.qq.member()
+	sm1.mu.Lock()
+	order := sm1.sortedLocked()
+	sm1.mu.Unlock()
+	net.cut("rabbit@n0")
+	eventually(t, "a new leader", func() bool { return q1.qq.target() != nil && q1.qq.leaderNode() != "rabbit@n0" })
+	for k, want := range order {
+		var e model.Entry
+		eventually(t, "a message", func() bool {
+			var ok bool
+			e, _, ok = q1.Get(true)
+			return ok
+		})
+		if e.ID != want.ID || e.Message == nil || len(e.Message.Body) != 6+8<<10 {
+			t.Fatalf("message %d: id %d, want %d", k, e.ID, want.ID)
+		}
+		i, _ := strconv.Atoi(string(e.Message.Body[:6]))
+		if string(e.Message.Body) != body(i) {
+			t.Fatalf("message %d has a wrong body", k)
+		}
+	}
+	if _, _, ok := q1.Get(true); ok {
+		t.Fatal("more messages than published")
+	}
+}
+
+func mustVHost(b *Broker) *VHost {
+	v, _ := b.VHost("/")
+	return v
 }

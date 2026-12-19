@@ -1,10 +1,15 @@
 package broker
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
+	"io"
 	"log/slog"
+	"os"
 	"slices"
 	"sync"
 	"time"
@@ -96,9 +101,84 @@ type qqMachine struct {
 	mu     sync.Mutex
 	msgs   map[uint64]*model.Entry
 	engine *Queue
+	// Like a classic queue, the state keeps the bodies of a window of
+	// messages in memory and pages the others out to page, a store that
+	// only frees memory: after a restart the state is rebuilt from the
+	// snapshot and the log.
+	st            *store.Store
+	page          *store.QueueLog
+	resident      int
+	residentBytes int64
 }
 
-func newQQMachine() *qqMachine { return &qqMachine{msgs: map[uint64]*model.Entry{}} }
+func newQQMachine(st *store.Store) *qqMachine {
+	return &qqMachine{msgs: map[uint64]*model.Entry{}, st: st}
+}
+
+// keepLocked stores an entry, paging its body out beyond the window.
+func (m *qqMachine) keepLocked(e model.Entry) {
+	e.Loc = 0
+	if m.resident >= pageWindow || m.residentBytes+int64(e.Size) > pageWindowBytes {
+		if m.page == nil && m.st != nil {
+			if log, err := m.st.OpenPaging(); err == nil {
+				m.page = log
+			} else {
+				slog.Warn("cannot create a paging store; keeping quorum queue messages in memory", "error", err)
+			}
+		}
+		if m.page != nil {
+			if loc, err := m.page.AppendPaged(e); err == nil {
+				e.Loc, e.Message = loc, nil
+			}
+		}
+	}
+	if e.Message != nil {
+		m.resident++
+		m.residentBytes += int64(e.Size)
+	}
+	m.msgs[e.ID] = &e
+}
+
+// dropLocked forgets a settled message.
+func (m *qqMachine) dropLocked(id uint64) {
+	e := m.msgs[id]
+	if e == nil {
+		return
+	}
+	delete(m.msgs, id)
+	if e.Message != nil {
+		m.resident--
+		m.residentBytes -= int64(e.Size)
+	} else if m.page != nil {
+		m.page.Ack(e.Loc)
+	}
+}
+
+// bodiesLocked fills in the bodies of paged entries.
+func (m *qqMachine) bodiesLocked(entries []model.Entry) error {
+	var locs []uint64
+	var idx []int
+	for i := range entries {
+		if entries[i].Message == nil {
+			locs = append(locs, entries[i].Loc)
+			idx = append(idx, i)
+		}
+	}
+	if len(locs) == 0 {
+		return nil
+	}
+	if m.page == nil {
+		return errors.New("quorum queue: paged messages without their store")
+	}
+	msgs, err := m.page.Read(locs)
+	if err != nil {
+		return err
+	}
+	for k, i := range idx {
+		entries[i].Message, entries[i].Loc = msgs[k], 0
+	}
+	return nil
+}
 
 func (m *qqMachine) Apply(e raft.Entry) any {
 	if e.Type != raft.EntryNormal || len(e.Data) == 0 {
@@ -124,13 +204,13 @@ func (m *qqMachine) Apply(e raft.Entry) any {
 				continue
 			}
 			ent.ID, ent.Loc = id, 0
-			m.msgs[id] = &ent
 			if m.engine != nil {
 				inserts = append(inserts, ent)
 			}
+			m.keepLocked(ent)
 		case qqSettle:
 			for n := rd.uint(); n > 0 && !rd.bad; n-- {
-				delete(m.msgs, rd.uint())
+				m.dropLocked(rd.uint())
 			}
 		case qqDelivered:
 			for n := rd.uint(); n > 0 && !rd.bad; n-- {
@@ -155,34 +235,106 @@ func (m *qqMachine) Apply(e raft.Entry) any {
 	return nil
 }
 
-func (m *qqMachine) Snapshot() ([]byte, error) {
+// qqSnapshotBatch is how many messages a snapshot or a new engine reads
+// back from the paging store at once.
+const qqSnapshotBatch = 1024
+
+// WriteSnapshot writes the state as a stream: the number of messages, then
+// each one, length-prefixed. It runs on the group's goroutine, between
+// applies, so no message leaves the paging store meanwhile.
+func (m *qqMachine) WriteSnapshot(w io.Writer) error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	buf := binary.AppendUvarint(nil, uint64(len(m.msgs)))
-	for _, e := range m.sortedLocked() {
-		rec := store.AppendEntry(nil, e)
-		buf = append(binary.AppendUvarint(buf, uint64(len(rec))), rec...)
+	entries := m.sortedLocked()
+	m.mu.Unlock()
+	if _, err := w.Write(binary.AppendUvarint(nil, uint64(len(entries)))); err != nil {
+		return err
 	}
-	return buf, nil
+	var rec []byte
+	for i := 0; i < len(entries); i += qqSnapshotBatch {
+		batch := entries[i:min(i+qqSnapshotBatch, len(entries))]
+		m.mu.Lock()
+		err := m.bodiesLocked(batch)
+		m.mu.Unlock()
+		if err != nil {
+			return err
+		}
+		for j := range batch {
+			rec = store.AppendEntry(rec[:0], batch[j])
+			if _, err := w.Write(binary.AppendUvarint(nil, uint64(len(rec)))); err != nil {
+				return err
+			}
+			if _, err := w.Write(rec); err != nil {
+				return err
+			}
+			batch[j].Message = nil
+		}
+	}
+	return nil
 }
 
+// Snapshot is unused: the group writes snapshots with WriteSnapshot.
+func (m *qqMachine) Snapshot() ([]byte, error) {
+	var buf bytes.Buffer
+	err := m.WriteSnapshot(&buf)
+	return buf.Bytes(), err
+}
+
+// Restore replaces the state with a snapshot's: its file, or the data of a
+// snapshot taken before they were files.
 func (m *qqMachine) Restore(s *raft.Snapshot) error {
-	msgs := map[uint64]*model.Entry{}
-	rd := &reader{b: s.Data}
-	for n := rd.uint(); n > 0 && !rd.bad; n-- {
-		l := rd.uint()
-		if rd.bad || l > uint64(len(rd.b)) {
-			break
+	var r *bufio.Reader
+	if s.File != "" {
+		f, err := os.Open(s.File)
+		if err != nil {
+			return err
 		}
-		if e, ok := store.DecodeEntry(rd.b[:l]); ok {
-			msgs[e.ID] = &e
-		}
-		rd.b = rd.b[l:]
+		defer f.Close()
+		r = bufio.NewReaderSize(f, 1<<20)
+	} else {
+		r = bufio.NewReader(bytes.NewReader(s.Data))
 	}
 	m.mu.Lock()
-	m.msgs = msgs
-	m.mu.Unlock()
+	defer m.mu.Unlock()
+	if m.page != nil {
+		_ = m.page.Destroy()
+		m.page = nil
+	}
+	m.msgs, m.resident, m.residentBytes = map[uint64]*model.Entry{}, 0, 0
+	n, err := binary.ReadUvarint(r)
+	if err == io.EOF {
+		return nil // an empty snapshot
+	}
+	if err != nil {
+		return err
+	}
+	var rec []byte
+	for ; n > 0; n-- {
+		l, err := binary.ReadUvarint(r)
+		if err != nil {
+			return fmt.Errorf("quorum queue snapshot: %w", err)
+		}
+		if uint64(cap(rec)) < l {
+			rec = make([]byte, l)
+		}
+		rec = rec[:l]
+		if _, err := io.ReadFull(r, rec); err != nil {
+			return fmt.Errorf("quorum queue snapshot: %w", err)
+		}
+		if e, ok := store.DecodeEntry(rec); ok {
+			m.keepLocked(e)
+		}
+	}
 	return nil
+}
+
+// close frees the paging store.
+func (m *qqMachine) close() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.page != nil {
+		_ = m.page.Destroy()
+		m.page = nil
+	}
 }
 
 // snapshotAfter spaces snapshots by twice the queue's length, so that
@@ -212,12 +364,48 @@ func (m *qqMachine) sortedLocked() []model.Entry {
 }
 
 // attach builds the engine from the state and has committed enqueues go to
-// it from now on.
-func (m *qqMachine) attach(build func([]model.Entry) *Queue) *Queue {
+// it from now on. Paged messages are read back in batches, and the engine
+// pages them out again beyond its own window.
+func (m *qqMachine) attach(build func() *Queue) *Queue {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.engine = build(m.sortedLocked())
-	return m.engine
+	e := build()
+	entries := m.sortedLocked()
+	for i := 0; i < len(entries); i += qqSnapshotBatch {
+		batch := entries[i:min(i+qqSnapshotBatch, len(entries))]
+		if err := m.bodiesLocked(batch); err != nil {
+			// As a classic queue does, drop what cannot be read back
+			// rather than block the queue; the drop is replicated.
+			kept := batch[:0]
+			for j := range batch {
+				if batch[j].Message != nil {
+					kept = append(kept, batch[j])
+				} else if r, ok := m.readOne(batch[j]); ok {
+					kept = append(kept, r)
+				} else {
+					slog.Error("dropping a quorum queue message that cannot be read from disk", "queue", e.Name, "id", batch[j].ID, "error", err)
+					e.qrep.settle(batch[j].ID)
+				}
+			}
+			batch = kept
+		}
+		e.adopt(batch)
+		for j := range batch {
+			batch[j].Message = nil
+		}
+	}
+	e.startEngine()
+	m.engine = e
+	return e
+}
+
+// readOne reads back the body of one paged entry.
+func (m *qqMachine) readOne(e model.Entry) (model.Entry, bool) {
+	one := []model.Entry{e}
+	if m.bodiesLocked(one) != nil {
+		return e, false
+	}
+	return one[0], true
 }
 
 func (m *qqMachine) detach() {
@@ -305,7 +493,7 @@ func (qf *quorum) startMember() {
 	if h == nil {
 		return
 	}
-	sm := newQQMachine()
+	sm := newQQMachine(qf.b.store)
 	spec := cluster.GroupSpec{ID: qf.id, StateMachine: sm, SnapshotAfter: sm.snapshotAfter,
 		OnStatus: func(raft.Status) { qf.wake() }}
 	if slices.Contains(qf.initial, qf.b.self()) {
@@ -376,6 +564,7 @@ func (qf *quorum) leave() {
 		if h := qf.b.groupHost(); h != nil {
 			h.StopGroup(qf.id, true)
 		}
+		sm.close()
 	}
 	qf.wake()
 }
@@ -569,8 +758,9 @@ func (q *Queue) homeNode() string {
 	return q.Home
 }
 
-// buildEngine makes the leader's queue from the replicated messages.
-func (qf *quorum) buildEngine(entries []model.Entry) *Queue {
+// buildEngine makes the leader's queue, empty: attach fills it from the
+// replicated messages and starts it.
+func (qf *quorum) buildEngine() *Queue {
 	o := qf.q
 	o.mu.Lock()
 	e := &Queue{Name: o.Name, VHost: o.VHost, Durable: true, Args: o.Args, Opts: o.Opts, Home: qf.b.self(),
@@ -579,20 +769,35 @@ func (qf *quorum) buildEngine(entries []model.Entry) *Queue {
 	o.mu.Unlock()
 	e.cond = sync.NewCond(&e.mu)
 	e.levels = make([]fifo, max(e.Opts.MaxPriority, 0)+1)
-	e.mu.Lock()
+	return e
+}
+
+// adopt adds replicated messages to an engine being built, paging out
+// those beyond its window.
+func (q *Queue) adopt(entries []model.Entry) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
 	for _, ent := range entries {
 		ent.Loc = 0
-		e.insertLocked(ent)
-		e.bytes += int64(ent.Size)
-		e.resident++
-		e.residentBytes += int64(ent.Size)
+		if q.shouldPageLocked(int64(ent.Size)) {
+			q.pageOutLocked(&ent)
+		} else {
+			q.resident++
+			q.residentBytes += int64(ent.Size)
+		}
+		q.insertLocked(ent)
+		q.bytes += int64(ent.Size)
 	}
-	e.lastUsed = time.Now()
-	e.armIdleLocked()
-	e.scheduleExpiryLocked()
-	e.mu.Unlock()
-	go e.dispatchLoop()
-	return e
+}
+
+// startEngine starts an engine attach has filled.
+func (q *Queue) startEngine() {
+	q.mu.Lock()
+	q.lastUsed = time.Now()
+	q.armIdleLocked()
+	q.scheduleExpiryLocked()
+	q.mu.Unlock()
+	go q.dispatchLoop()
 }
 
 // target returns where operations go: the engine, the stand-in, or nil
@@ -779,9 +984,13 @@ func (qf *quorum) close(remove bool) {
 	if group != nil {
 		if h := qf.b.groupHost(); h != nil {
 			if remove {
-				go h.StopGroup(qf.id, true)
+				go func() {
+					h.StopGroup(qf.id, true)
+					sm.close()
+				}()
 			} else {
 				h.StopGroup(qf.id, false)
+				sm.close()
 			}
 		}
 	}
