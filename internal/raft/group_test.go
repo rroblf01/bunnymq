@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -55,11 +56,14 @@ type cluster struct {
 	dirs   map[string]string
 	stores map[string]*Storage
 	cut    map[string]bool
+	// snapEvery and maxLogBytes configure the members started next.
+	snapEvery   uint64
+	maxLogBytes int
 }
 
 func newCluster(t *testing.T, ids ...string) *cluster {
 	c := &cluster{t: t, groups: map[string]*Group{}, sms: map[string]*listSM{}, dirs: map[string]string{},
-		stores: map[string]*Storage{}, cut: map[string]bool{}}
+		stores: map[string]*Storage{}, cut: map[string]bool{}, snapEvery: 20}
 	for _, id := range ids {
 		c.dirs[id] = t.TempDir()
 		c.start(id, &Membership{Voters: ids})
@@ -92,7 +96,7 @@ func (c *cluster) start(id string, bootstrap *Membership) {
 	}
 	sm := &listSM{}
 	g, err := StartGroup(GroupConfig{Group: "meta", Member: id, Storage: st, StateMachine: sm, Send: c.send,
-		Tick: 5 * time.Millisecond, SnapshotEvery: 20, Bootstrap: bootstrap})
+		Tick: 5 * time.Millisecond, SnapshotEvery: c.snapEvery, MaxLogBytes: c.maxLogBytes, Bootstrap: bootstrap})
 	if err != nil {
 		c.t.Fatal(err)
 	}
@@ -278,5 +282,52 @@ func TestGroupJoin(t *testing.T) {
 	c.waitSame(50)
 	if s := c.groups["d"].Status(); !s.Membership.IsVoter("d") {
 		t.Fatalf("d: %v", s.Membership)
+	}
+}
+
+// TestGroupLogDataBounded keeps a log far larger than MaxLogBytes without a
+// snapshot: every member holds at most a few times that in memory, and a
+// member cut off meanwhile catches up from entries read back from the WAL.
+func TestGroupLogDataBounded(t *testing.T) {
+	c := newCluster(t)
+	c.snapEvery, c.maxLogBytes = 1<<30, 64<<10
+	ids := []string{"a", "b", "c"}
+	for _, id := range ids {
+		c.start(id, &Membership{Voters: ids})
+	}
+	t.Cleanup(func() {
+		for _, id := range ids {
+			c.stop(id)
+		}
+	})
+	c.mu.Lock()
+	c.cut["c"] = true
+	c.mu.Unlock()
+	body := strings.Repeat("x", 4096)
+	const n = 400 // 1.6 MB of entries
+	for i := 0; i < n; i++ {
+		c.propose(fmt.Sprintf("%d-%s", i, body))
+	}
+	held := func(id string) int {
+		var b int
+		done := make(chan struct{})
+		g := c.groups[id]
+		if err := g.call(context.Background(), func() { b = g.r.log.dataBytes; close(done) }); err != nil {
+			t.Fatal(err)
+		}
+		<-done
+		return b
+	}
+	for _, id := range []string{"a", "b"} {
+		if b := held(id); b > 4*c.maxLogBytes+8192 {
+			t.Fatalf("%s holds %d bytes of entries", id, b)
+		}
+	}
+	c.mu.Lock()
+	c.cut["c"] = false
+	c.mu.Unlock()
+	c.waitSame(n)
+	if b := held("c"); b > 4*c.maxLogBytes+8192 {
+		t.Fatalf("c holds %d bytes of entries", b)
 	}
 }

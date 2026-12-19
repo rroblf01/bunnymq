@@ -121,7 +121,11 @@ func New(cfg Config) (*Raft, error) {
 	if cfg.MaxMsgBytes <= 0 {
 		cfg.MaxMsgBytes = 1 << 20
 	}
+	if cfg.MaxLogBytes <= 0 {
+		cfg.MaxLogBytes = 8 << 20
+	}
 	r := &Raft{id: cfg.ID, cfg: cfg, prs: map[string]*progress{}, votes: map[string]bool{}}
+	r.log.load = cfg.LoadEntries
 	if r.cfg.Rand == nil {
 		r.cfg.Rand = func(n int) int { r.seq = (r.seq*1103515245 + 12345) & 0x7fffffff; return r.seq % n }
 	}
@@ -131,6 +135,7 @@ func New(cfg Config) (*Raft, error) {
 		r.membership = s.Membership.normalized()
 	}
 	r.log.entries = append([]Entry(nil), cfg.Entries...)
+	r.log.dataBytes = dataSize(r.log.entries)
 	if len(r.log.entries) > 0 && r.log.entries[0].Index != r.log.firstIndex() {
 		return nil, fmt.Errorf("raft: entries start at %d, after a snapshot at %d", r.log.entries[0].Index, r.log.snapIndex())
 	}
@@ -860,6 +865,30 @@ func (r *Raft) Advance(rd Ready) {
 	if n := len(rd.Committed); n > 0 {
 		r.log.applied = max(r.log.applied, rd.Committed[n-1].Index)
 	}
+	r.trimData()
+}
+
+// trimData drops the data of applied entries once the log holds more than
+// MaxLogBytes of it. A leader first drops only what every member has, and
+// what a lagging member still needs only past four times that.
+func (r *Raft) trimData() {
+	if r.log.load == nil || r.log.dataBytes <= r.cfg.MaxLogBytes {
+		return
+	}
+	upto := r.log.applied
+	if r.role == Leader {
+		for id, p := range r.prs {
+			if id != r.id {
+				upto = min(upto, p.match)
+			}
+		}
+		r.log.dropData(upto)
+		if r.log.dataBytes <= 4*r.cfg.MaxLogBytes {
+			return
+		}
+		upto = r.log.applied
+	}
+	r.log.dropData(upto)
 }
 
 // Compact records a snapshot of the state machine at index (at most the

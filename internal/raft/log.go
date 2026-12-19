@@ -13,6 +13,12 @@ type raftLog struct {
 	unstable uint64
 	// pendingSnap is a received snapshot not yet handed to the caller.
 	pendingSnap *Snapshot
+	// The data of the entries before dataFrom (applied ones; membership
+	// changes excepted) was dropped from memory: load reads it back from
+	// storage. dataBytes is the data the entries still hold.
+	dataFrom  uint64
+	dataBytes int
+	load      func(lo, hi uint64, maxBytes int) ([]Entry, error)
 }
 
 func (l *raftLog) snapIndex() uint64 {
@@ -70,6 +76,9 @@ func (l *raftLog) slice(lo, hi uint64, maxBytes int) []Entry {
 	if hi > l.lastIndex()+1 {
 		hi = l.lastIndex() + 1
 	}
+	if lo < l.dataFrom {
+		return l.loadSlice(lo, min(hi, l.dataFrom), maxBytes)
+	}
 	src := l.entries[lo-l.firstIndex() : hi-l.firstIndex()]
 	size, n := 0, 0
 	for n < len(src) {
@@ -80,6 +89,51 @@ func (l *raftLog) slice(lo, hi uint64, maxBytes int) []Entry {
 		n++
 	}
 	return append([]Entry(nil), src[:n]...)
+}
+
+// loadSlice reads entries whose data was dropped back from storage, and
+// returns them only if they are the log's own: nil otherwise, as when the
+// read fails, which the caller retries later.
+func (l *raftLog) loadSlice(lo, hi uint64, maxBytes int) []Entry {
+	if l.load == nil {
+		return nil
+	}
+	ents, err := l.load(lo, hi, maxBytes)
+	if err != nil || len(ents) == 0 || ents[0].Index != lo {
+		return nil
+	}
+	for i, e := range ents {
+		if e.Index != lo+uint64(i) || e.Index >= hi || !l.matchTerm(e.Index, e.Term) {
+			return nil
+		}
+	}
+	return ents
+}
+
+// dropData frees the data of the entries up to index, which must be
+// applied: storage keeps them, and slice reads them back if needed.
+func (l *raftLog) dropData(index uint64) {
+	if l.load == nil {
+		return
+	}
+	index = min(index, l.applied, l.lastIndex())
+	for i := max(l.dataFrom, l.firstIndex()); i <= index; i++ {
+		e := &l.entries[i-l.firstIndex()]
+		if e.Type != EntryMembership {
+			l.dataBytes -= len(e.Data)
+			e.Data = nil
+		}
+	}
+	l.dataFrom = max(l.dataFrom, index+1)
+}
+
+// dataSize adds up the data of entries, as dataBytes counts it.
+func dataSize(ents []Entry) int {
+	n := 0
+	for _, e := range ents {
+		n += len(e.Data)
+	}
+	return n
 }
 
 // append adds entries, truncating any conflicting suffix. It returns the
@@ -97,11 +151,13 @@ func (l *raftLog) append(ents []Entry) uint64 {
 			if e.Index <= l.commit {
 				panic(fmt.Sprintf("raft: entry %d conflicts with the committed log", e.Index))
 			}
+			l.dataBytes -= dataSize(l.entries[e.Index-l.firstIndex():])
 			l.entries = l.entries[:e.Index-l.firstIndex()]
 		} else if e.Index != l.lastIndex()+1 {
 			panic(fmt.Sprintf("raft: gap appending entry %d after %d", e.Index, l.lastIndex()))
 		}
 		l.entries = append(l.entries, ents[i:]...)
+		l.dataBytes += dataSize(ents[i:])
 		l.unstable = min(l.unstable, e.Index)
 		return e.Index
 	}
@@ -123,6 +179,7 @@ func (l *raftLog) commitTo(i uint64) bool {
 func (l *raftLog) restore(s *Snapshot) {
 	l.snap = s
 	l.entries = nil
+	l.dataBytes, l.dataFrom = 0, 0
 	l.commit = s.Index
 	l.applied = s.Index
 	l.unstable = s.Index + 1
@@ -137,6 +194,7 @@ func (l *raftLog) compact(s *Snapshot) {
 	if s.Index > l.applied {
 		panic(fmt.Sprintf("raft: snapshot %d beyond the applied index %d", s.Index, l.applied))
 	}
+	l.dataBytes -= dataSize(l.entries[:s.Index-l.snapIndex()])
 	l.entries = append([]Entry(nil), l.entries[s.Index-l.snapIndex():]...)
 	l.snap = s
 }

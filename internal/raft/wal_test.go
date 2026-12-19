@@ -240,3 +240,47 @@ func TestStorageReload(t *testing.T) {
 		t.Fatalf("after a received snapshot: %v %v %v", snap, es, err)
 	}
 }
+
+// TestStorageEntries reads ranges of a group's log back from the WAL, across
+// segments, after an overwrite and a compaction, and after a restart.
+func TestStorageEntries(t *testing.T) {
+	dir := t.TempDir()
+	s := mustOpen(t, dir)
+	s.maxSize = 300 // rotate often
+	_ = s.Save("g", &HardState{Term: 1}, nil, ents(1, 1, 10))
+	_, _, _, _ = s.Load("g") // running: the storage keeps no entries
+	_ = s.Save("other", &HardState{Term: 1}, nil, ents(1, 1, 30))
+	_ = s.Save("g", nil, nil, ents(1, 11, 20))
+	_ = s.Save("g", &HardState{Term: 2}, nil, ents(2, 15, 25)) // overwrites 15..20
+	check := func(s *Storage, lo, hi uint64, maxBytes int, want []uint64) {
+		t.Helper()
+		es, err := s.Entries("g", lo, hi, maxBytes)
+		if err != nil || !slices.Equal(indexes(es), want) {
+			t.Fatalf("entries [%d, %d): %v %v, want %v", lo, hi, indexes(es), err, want)
+		}
+		for _, e := range es {
+			term := uint64(1)
+			if e.Index >= 15 {
+				term = 2
+			}
+			if e.Term != term || string(e.Data) != fmt.Sprintf("e%d-%d", term, e.Index) {
+				t.Fatalf("entry %d: %+v", e.Index, e)
+			}
+		}
+	}
+	check(s, 1, 26, 0, []uint64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25})
+	check(s, 13, 17, 0, []uint64{13, 14, 15, 16})
+	check(s, 13, 26, 10, []uint64{13, 14}) // "e1-13" and "e1-14" are 5 bytes each
+	check(s, 20, 21, 1, []uint64{20})      // at least one entry
+	if err := s.Compact("g", &Snapshot{Index: 12, Term: 1}); err != nil {
+		t.Fatal(err)
+	}
+	check(s, 13, 16, 0, []uint64{13, 14, 15})
+	if _, err := s.Entries("g", 5, 8, 0); err == nil {
+		t.Fatal("read entries a snapshot covers")
+	}
+	s.Close()
+	s = mustOpen(t, dir)
+	defer s.Close()
+	check(s, 13, 26, 0, []uint64{13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25})
+}

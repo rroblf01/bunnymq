@@ -44,6 +44,10 @@ type GroupConfig struct {
 	// machine whose snapshots cost more as it grows.
 	SnapshotEvery uint64
 	SnapshotAfter func() uint64
+	// MaxLogBytes bounds the data of applied entries kept in memory (8 MiB
+	// by default); older entries are read back from the storage when a
+	// member lagging behind needs them.
+	MaxLogBytes int
 	// OnStatus, when set, is called on the group's goroutine whenever the
 	// member's role or the leader it knows changes. It must not block.
 	OnStatus func(Status)
@@ -143,7 +147,10 @@ func StartGroup(cfg GroupConfig) (*Group, error) {
 	}
 	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
 	r, err := New(Config{ID: cfg.Member, ElectionTicks: cfg.ElectionTicks, HeartbeatTicks: cfg.HeartbeatTicks,
-		Rand: rng.Intn, HardState: hs, Snapshot: snap, Entries: ents, Bootstrap: cfg.Bootstrap})
+		Rand: rng.Intn, HardState: hs, Snapshot: snap, Entries: ents, Bootstrap: cfg.Bootstrap, MaxLogBytes: cfg.MaxLogBytes,
+		LoadEntries: func(lo, hi uint64, maxBytes int) ([]Entry, error) {
+			return cfg.Storage.Entries(cfg.Group, lo, hi, maxBytes)
+		}})
 	if err != nil {
 		return nil, fmt.Errorf("raft group %s: %w", cfg.Group, err)
 	}

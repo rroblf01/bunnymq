@@ -44,6 +44,7 @@ type Storage struct {
 	synced  uint64
 	err     error
 	reading *walGroup // the group readEntries replays into; flushMu is held
+	pos     int64     // offset of the next record in the segment, buffered ones included
 }
 
 type walGroup struct {
@@ -59,6 +60,35 @@ type walGroup struct {
 	// entries are kept by the running group, not here, and a new Load
 	// reads them back from the WAL.
 	live bool
+	// runs locates the entries after the snapshot in the WAL: each run is
+	// a record, holding the entries from first up to the next run's first.
+	runs      []entryRun
+	stashRuns []entryRun
+}
+
+type entryRun struct {
+	first uint64
+	seg   uint64
+	off   int64
+}
+
+// addRun records the WAL record at (seg, off) holding entries from first
+// on, replacing the runs of the entries it overwrites.
+func (g *walGroup) addRun(first, seg uint64, off int64) {
+	k := sort.Search(len(g.runs), func(i int) bool { return g.runs[i].first >= first })
+	g.runs = append(g.runs[:k], entryRun{first, seg, off})
+}
+
+// trimRuns drops the runs holding only entries up to idx.
+func (g *walGroup) trimRuns(idx uint64) {
+	k := sort.Search(len(g.runs), func(i int) bool { return g.runs[i].first > idx })
+	if k > 0 {
+		k-- // the run holding idx may hold later entries too
+		if k+1 < len(g.runs) && g.runs[k+1].first == idx+1 {
+			k++
+		}
+	}
+	g.runs = append([]entryRun(nil), g.runs[k:]...)
 }
 
 const (
@@ -139,10 +169,12 @@ func (s *Storage) group(id string) *walGroup {
 func (g *walGroup) settle() {
 	if g.resetAt > 0 && (g.snap == nil || g.snap.Index < g.resetAt) {
 		g.ents = append(g.stash, g.ents...)
+		g.runs = append(g.stashRuns, g.runs...)
 	}
-	g.resetAt, g.stash = 0, nil
+	g.resetAt, g.stash, g.stashRuns = 0, nil, nil
 	if g.snap != nil {
 		g.ents = trimTo(g.ents, g.snap.Index)
+		g.trimRuns(g.snap.Index)
 	}
 }
 
@@ -179,7 +211,7 @@ func (s *Storage) replay(seg uint64, last bool, only string) error {
 		if crc32.Checksum(body, crcTable) != binary.LittleEndian.Uint32(hdr[4:]) {
 			return s.torn(f, seg, off, last, errors.New("checksum mismatch"))
 		}
-		if err := s.apply(seg, body, only); err != nil {
+		if err := s.apply(seg, off, body, only); err != nil {
 			return fmt.Errorf("raft wal %s: %w", s.segPath(seg), err)
 		}
 		off += 8 + int64(n)
@@ -193,7 +225,7 @@ func (s *Storage) torn(f *os.File, seg uint64, off int64, last bool, err error) 
 	return f.Truncate(off)
 }
 
-func (s *Storage) apply(seg uint64, body []byte, only string) error {
+func (s *Storage) apply(seg uint64, off int64, body []byte, only string) error {
 	d := decoder{b: body}
 	typ := d.byte()
 	id := d.str()
@@ -224,6 +256,7 @@ func (s *Storage) apply(seg uint64, body []byte, only string) error {
 		}
 		g.deleted = false
 		g.ents = appendEntries(g.ents, ents)
+		g.addRun(ents[0].Index, seg, off)
 		if only == "" {
 			s.noteSeg(seg, id, ents[len(ents)-1].Index)
 		}
@@ -232,6 +265,7 @@ func (s *Storage) apply(seg uint64, body []byte, only string) error {
 		g.deleted = false
 	case recReset:
 		g.resetAt, g.stash, g.ents = d.uvarint(), g.ents, nil
+		g.stashRuns, g.runs = g.runs, nil
 	case recDelete:
 		*g = walGroup{deleted: true}
 	default:
@@ -302,6 +336,97 @@ func (s *Storage) Load(id string) (HardState, *Snapshot, []Entry, error) {
 	return g.hs, g.snap, ents, nil
 }
 
+// Entries reads a group's entries in [lo, hi) back from the WAL, at most
+// maxBytes of data (when positive) but at least one entry, for a running
+// group that dropped them from memory.
+func (s *Storage) Entries(id string, lo, hi uint64, maxBytes int) ([]Entry, error) {
+	s.mu.Lock()
+	g := s.groups[id]
+	if g == nil || g.deleted {
+		s.mu.Unlock()
+		return nil, fmt.Errorf("raft wal: no group %q", id)
+	}
+	k := sort.Search(len(g.runs), func(i int) bool { return g.runs[i].first > lo }) - 1
+	if k < 0 {
+		s.mu.Unlock()
+		return nil, fmt.Errorf("raft wal: entry %d of %q is not in the wal", lo, id)
+	}
+	runs := slices.Clone(g.runs[k:])
+	target := s.seq
+	s.mu.Unlock()
+	if err := s.flush(target); err != nil {
+		return nil, err
+	}
+	// flushMu keeps segments from being rotated away while they are read.
+	s.flushMu.Lock()
+	defer s.flushMu.Unlock()
+	files := map[uint64]*os.File{}
+	defer func() {
+		for _, f := range files {
+			f.Close()
+		}
+	}()
+	var out []Entry
+	size := 0
+	for i, run := range runs {
+		end := hi
+		if i+1 < len(runs) {
+			end = min(end, runs[i+1].first)
+		}
+		f := files[run.seg]
+		if f == nil {
+			var err error
+			if f, err = os.Open(s.segPath(run.seg)); err != nil {
+				return nil, err
+			}
+			files[run.seg] = f
+		}
+		ents, err := readRecordEntries(f, run.off, id)
+		if err != nil {
+			return nil, fmt.Errorf("raft wal %s at %d: %w", s.segPath(run.seg), run.off, err)
+		}
+		for _, e := range ents {
+			if e.Index < lo || e.Index >= end {
+				continue
+			}
+			size += len(e.Data)
+			if len(out) > 0 && maxBytes > 0 && size > maxBytes {
+				return out, nil
+			}
+			out = append(out, e)
+		}
+		if end >= hi {
+			break
+		}
+	}
+	return out, nil
+}
+
+// readRecordEntries reads the entries record of group id at off.
+func readRecordEntries(f *os.File, off int64, id string) ([]Entry, error) {
+	var hdr [8]byte
+	if _, err := f.ReadAt(hdr[:], off); err != nil {
+		return nil, err
+	}
+	body := make([]byte, binary.LittleEndian.Uint32(hdr[:4]))
+	if _, err := f.ReadAt(body, off+8); err != nil {
+		return nil, err
+	}
+	if crc32.Checksum(body, crcTable) != binary.LittleEndian.Uint32(hdr[4:]) {
+		return nil, errors.New("checksum mismatch")
+	}
+	d := decoder{b: body}
+	if d.byte() != recEntries || d.str() != id {
+		return nil, errors.New("not the group's entries")
+	}
+	n := d.uvarint()
+	ents := make([]Entry, 0, n)
+	for ; n > 0 && d.err == nil; n-- {
+		ents = append(ents, Entry{Index: d.uvarint(), Term: d.uvarint(), Type: EntryType(d.byte()), Data: d.bytes()})
+	}
+	return ents, d.err
+}
+
 // readEntries reads a group's entries back from the WAL, once the records
 // up to target are written.
 func (s *Storage) readEntries(id string, target uint64) ([]Entry, error) {
@@ -350,13 +475,13 @@ func (s *Storage) Save(id string, hs *HardState, snap *Snapshot, ents []Entry) e
 	g := s.group(id)
 	g.deleted = false
 	if snap != nil {
-		g.snap, g.ents = snap, nil
+		g.snap, g.ents, g.runs = snap, nil, nil
 	}
 	if len(ents) > 0 {
 		if !g.live {
 			g.ents = appendEntries(g.ents, ents)
 		}
-		s.record(recEntries, id, func(b []byte) []byte {
+		off := s.record(recEntries, id, func(b []byte) []byte {
 			b = binary.AppendUvarint(b, uint64(len(ents)))
 			for _, e := range ents {
 				b = binary.AppendUvarint(b, e.Index)
@@ -367,6 +492,7 @@ func (s *Storage) Save(id string, hs *HardState, snap *Snapshot, ents []Entry) e
 			}
 			return b
 		})
+		g.addRun(ents[0].Index, s.seg, off)
 		s.noteSeg(s.seg, id, ents[len(ents)-1].Index)
 	}
 	// A hard state that only moves the commit index need not be synced
@@ -392,8 +518,9 @@ func appendHardState(b []byte, hs HardState) []byte {
 	return binary.AppendUvarint(b, hs.Commit)
 }
 
-// record buffers one record; s.mu is held.
-func (s *Storage) record(typ byte, id string, payload func([]byte) []byte) {
+// record buffers one record and returns its offset in the segment; s.mu is
+// held.
+func (s *Storage) record(typ byte, id string, payload func([]byte) []byte) int64 {
 	start := len(s.buf)
 	s.buf = append(s.buf, 0, 0, 0, 0, 0, 0, 0, 0, typ)
 	s.buf = binary.AppendUvarint(s.buf, uint64(len(id)))
@@ -403,6 +530,9 @@ func (s *Storage) record(typ byte, id string, payload func([]byte) []byte) {
 	binary.LittleEndian.PutUint32(s.buf[start:], uint32(len(body)))
 	binary.LittleEndian.PutUint32(s.buf[start+4:], crc32.Checksum(body, crcTable))
 	s.seq++
+	off := s.pos
+	s.pos += int64(len(s.buf) - start)
+	return off
 }
 
 // flush writes and syncs the buffered records up to target, unless a
@@ -478,7 +608,7 @@ func (s *Storage) rotate(seg uint64) error {
 		}
 		_ = s.f.Close()
 	}
-	s.f, s.seg = f, seg
+	s.f, s.seg, s.pos = f, seg, 0
 	ids := make([]string, 0, len(s.groups))
 	for id, g := range s.groups {
 		if !g.deleted {
@@ -544,6 +674,7 @@ func (s *Storage) Compact(id string, snap *Snapshot) error {
 	g := s.group(id)
 	g.snap = snap
 	g.ents = trimTo(g.ents, snap.Index)
+	g.trimRuns(snap.Index)
 	s.mu.Unlock()
 	s.collect()
 	return nil

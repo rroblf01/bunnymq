@@ -215,6 +215,12 @@ type Config struct {
 	// follower, and MaxMsgBytes the entry bytes per append.
 	MaxInflight int
 	MaxMsgBytes int
+	// LoadEntries, when set, reads persisted entries in [lo, hi) back, at
+	// most maxBytes of data but at least one entry. The log then keeps the
+	// data of applied entries in memory only up to MaxLogBytes (8 MiB by
+	// default) and reads older ones back for members that lag behind.
+	LoadEntries func(lo, hi uint64, maxBytes int) ([]Entry, error)
+	MaxLogBytes int
 	// Rand returns a number in [0, n), for the election timeout; nil uses
 	// a fixed sequence (tests should pass their own).
 	Rand func(n int) int

@@ -50,6 +50,7 @@ type sim struct {
 	snapEvery uint64
 	snapsSent int
 	crashes   int
+	loads     int
 }
 
 func newSim(t *testing.T, seed int64, ids ...string) *sim {
@@ -63,8 +64,26 @@ func newSim(t *testing.T, seed int64, ids ...string) *sim {
 }
 
 func (s *sim) config(id string) Config {
+	// A log budget of a few bytes drops the data of applied entries at
+	// once: every append to a lagging member reads it back from what the
+	// member persisted.
 	return Config{ID: id, ElectionTicks: 10, HeartbeatTicks: 2, MaxInflight: 8, MaxMsgBytes: 256,
-		Rand: s.rng.Intn}
+		Rand: s.rng.Intn, MaxLogBytes: 64, LoadEntries: func(lo, hi uint64, maxBytes int) ([]Entry, error) {
+			s.loads++
+			var out []Entry
+			size := 0
+			for _, e := range s.nodes[id].ents {
+				if e.Index < lo || e.Index >= hi {
+					continue
+				}
+				size += len(e.Data)
+				if len(out) > 0 && maxBytes > 0 && size > maxBytes {
+					break
+				}
+				out = append(out, e)
+			}
+			return out, nil
+		}}
 }
 
 // start creates or restarts a member from what it persisted.
@@ -492,6 +511,11 @@ func TestRandomFaults(t *testing.T) {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
 			s := newSim(t, seed, ids...)
 			s.drop, s.delay, s.snapEvery = 0.1, 8, 25
+			if seed%3 == 0 {
+				// No snapshots: lagging members catch up from the log,
+				// read back from what was persisted.
+				s.snapEvery = 1 << 30
+			}
 			for i := 0; i < 6000; i++ {
 				switch x := s.rng.Intn(1000); {
 				case x < 60:
@@ -542,7 +566,7 @@ func TestRandomFaults(t *testing.T) {
 				t.Fatalf("only %d of 10 commands committed after healing", done)
 			}
 			s.converged(5000)
-			t.Logf("leaders=%d committed=%d crashes=%d snapshots=%d", len(s.leaders), len(s.acked), s.crashes, s.snapsSent)
+			t.Logf("leaders=%d committed=%d crashes=%d snapshots=%d loads=%d", len(s.leaders), len(s.acked), s.crashes, s.snapsSent, s.loads)
 		})
 	}
 }
