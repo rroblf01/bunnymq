@@ -1,5 +1,41 @@
 # Changelog
 
+## v2.1.0
+
+### Added
+
+- Quorum queues are replicated in a cluster: each one is a Raft group on
+  `x-quorum-initial-group-size` nodes (default 3), led by the declaring
+  node. Publishes are confirmed once a majority has written them, and
+  consumers, gets and acknowledgements work from any node. When the leader
+  is lost another member takes over with the same messages, redelivering
+  those not acknowledged. Without a majority, publishes are nacked after 60
+  seconds. Members keep their messages across restarts.
+- `rabbitmq-queues quorum_status`, `add_member`, `delete_member`, `grow`,
+  `shrink`, `rebalance` and `check_if_node_is_quorum_critical`, with
+  RabbitMQ's tables, TSV and JSON output and exit codes. The
+  `node-is-quorum-critical` health check reports the queues (and the
+  metadata store) that would lose their majority, and
+  `POST /api/rebalance/queues` moves quorum queue leaders.
+- Quorum queues in the management API carry `leader`, `members` and
+  `online`.
+- `test/cluster` covers quorum queues and `rabbitmq-queues`.
+
+### Changed
+
+- Raft commits are faster: the leader sends entries before writing them
+  itself and does not sync a state that only moves the commit index.
+
+### Fixed
+
+- A declare or delete through a node that does not hold the queue reported
+  a message count up to half a second old.
+
+### Not yet supported in a cluster
+
+- Stream replication (v2.2); non-voting quorum queue members. Quorum queue
+  members keep their messages in memory as well as on disk.
+
 ## v2.0.0
 
 ### Added
