@@ -421,7 +421,8 @@ func (v *VHost) declareQueue(actor, name string, passive, durable, exclusive, au
 	}
 	err := v.broker.exec(&command{Op: opQueueDeclare, Actor: actor, VHost: v.Name, Name: name,
 		Durable: durable, Exclusive: exclusive, AutoDelete: autoDelete, Args: wireTable{args},
-		Owner: owner, Kind: kind, Home: v.broker.self(), Inc: v.broker.incarnation(), Members: members})
+		Owner: owner, Kind: kind, Home: v.broker.self(), Inc: v.broker.incarnation(), Members: members,
+		Initial: members})
 	if err != nil {
 		return nil, amqpErr(err)
 	}
@@ -483,7 +484,11 @@ func applyQueueDeclare(b *Broker, c *command) error {
 		q.Home = c.Home
 		v.applyQueuePolicy(q)
 		if len(c.Members) > 0 {
-			newQuorum(b, q, c.Members, c.Origin == b.self() && c.Home == b.self())
+			initial := c.Initial
+			if initial == nil {
+				initial = c.Members
+			}
+			newQuorum(b, q, c.Members, initial, c.Origin == b.self() && c.Home == b.self())
 		}
 	}
 	v.mu.Lock()

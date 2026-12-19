@@ -56,6 +56,7 @@ type clusterQueue struct {
 	Home       string    `json:"home,omitempty"`
 	Inc        string    `json:"inc,omitempty"`
 	Members    []string  `json:"members,omitempty"`
+	Initial    []string  `json:"initial,omitempty"`
 }
 
 type clusterBinding struct {
@@ -111,13 +112,13 @@ func (v *VHost) clusterImage() clusterVHost {
 		q.mu.Lock()
 		owner, home := q.Owner, q.Home
 		q.mu.Unlock()
-		var members []string
+		var members, initial []string
 		if q.qq != nil {
-			members = q.qq.members
+			members, initial = q.qq.memberList(), q.qq.initial
 		}
 		cv.Queues = append(cv.Queues, clusterQueue{Name: q.Name, Durable: q.Durable, Exclusive: q.Exclusive,
 			AutoDelete: q.AutoDelete, Args: wireTable{q.Args}, Owner: owner, Kind: q.Kind, Home: home, Inc: q.Inc,
-			Members: members})
+			Members: members, Initial: initial})
 	}
 	return cv
 }
@@ -267,7 +268,7 @@ func (v *VHost) restoreImage(actor string, cv clusterVHost) error {
 			q.Home = cq.Home
 			q.mu.Unlock()
 			if q.qq != nil {
-				q.qq.wake()
+				q.qq.setMembers(cq.Members)
 			}
 			continue
 		}
@@ -279,7 +280,7 @@ func (v *VHost) restoreImage(actor string, cv clusterVHost) error {
 		}
 		if err := applyQueueDeclare(b, &command{Actor: actor, VHost: v.Name, Name: cq.Name, Durable: cq.Durable,
 			Exclusive: cq.Exclusive, AutoDelete: cq.AutoDelete, Args: cq.Args, Owner: cq.Owner, Kind: cq.Kind,
-			Home: cq.Home, Inc: cq.Inc, Members: cq.Members}); err != nil {
+			Home: cq.Home, Inc: cq.Inc, Members: cq.Members, Initial: cq.Initial}); err != nil {
 			return err
 		}
 	}

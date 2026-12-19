@@ -103,6 +103,7 @@ const (
 	opClusterName     = "cluster.name"
 	opNodeQueuesDrop  = "node.queues.drop"
 	opQueueLeader     = "queue.leader"
+	opQueueMembers    = "queue.members"
 	opAuth            = "auth"
 )
 
@@ -126,8 +127,10 @@ type command struct {
 	Home       string    `json:"home,omitempty"`
 	IfUnused   bool      `json:"if_unused,omitempty"`
 	Inc        string    `json:"inc,omitempty"`
-	// Members are a replicated quorum queue's nodes.
+	// Members are a replicated quorum queue's nodes, Initial those it was
+	// declared with, which start its group from the same membership.
 	Members []string `json:"members,omitempty"`
+	Initial []string `json:"initial,omitempty"`
 
 	// Bindings: Name is the source exchange, Dest the destination and
 	// ToExchange tells an exchange destination from a queue.
@@ -267,6 +270,7 @@ func init() {
 		opClusterName:     applyClusterName,
 		opNodeQueuesDrop:  applyNodeQueuesDrop,
 		opQueueLeader:     applyQueueLeader,
+		opQueueMembers:    applyQueueMembers,
 	}
 }
 

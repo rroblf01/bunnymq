@@ -478,6 +478,7 @@ func (g *Group) snapshot() error {
 func (g *Group) publishStatus() {
 	s := g.r.Status()
 	s.Applied = g.applied
+	s.Snapshot = g.r.log.snapIndex()
 	old := g.status.Swap(&s)
 	if g.cfg.OnStatus != nil && (old == nil || old.Role != s.Role || old.Leader != s.Leader || old.Term != s.Term) {
 		g.cfg.OnStatus(s)

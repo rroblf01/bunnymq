@@ -231,13 +231,15 @@ type Config struct {
 
 // Status is a member's view of its group.
 type Status struct {
-	ID         string
-	Role       Role
-	Term       uint64
-	Leader     string
-	Commit     uint64
-	Applied    uint64
-	LastIndex  uint64
+	ID        string
+	Role      Role
+	Term      uint64
+	Leader    string
+	Commit    uint64
+	Applied   uint64
+	LastIndex uint64
+	// Snapshot is the index of the last snapshot (0 when none).
+	Snapshot   uint64
 	Membership Membership
 	// Match is, on the leader, each member's last replicated index.
 	Match map[string]uint64

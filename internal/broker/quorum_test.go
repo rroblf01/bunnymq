@@ -3,6 +3,7 @@ package broker
 import (
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -135,12 +136,16 @@ func publishConfirmed(t *testing.T, b *Broker, queue, body string) {
 }
 
 func machineLen(q *Queue) int {
-	if q.qq == nil || q.qq.sm == nil {
+	if q.qq == nil {
 		return -1
 	}
-	q.qq.sm.mu.Lock()
-	defer q.qq.sm.mu.Unlock()
-	return len(q.qq.sm.msgs)
+	_, sm := q.qq.member()
+	if sm == nil {
+		return -1
+	}
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	return len(sm.msgs)
 }
 
 func TestQuorumQueueReplicates(t *testing.T) {
@@ -150,7 +155,7 @@ func TestQuorumQueueReplicates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if q0.qq == nil || len(q0.qq.members) != 3 {
+	if q0.qq == nil || len(q0.qq.memberList()) != 3 {
 		t.Fatalf("not a replicated quorum queue: %+v", q0.qq)
 	}
 	eventually(t, "n0 leads", func() bool { return q0.qq.engineQueue() != nil })
@@ -231,9 +236,10 @@ func TestQuorumQueueFailover(t *testing.T) {
 	v2, _ := bs[2].VHost("/")
 	q2, _ := v2.Queue("qq")
 	eventually(t, "the delivery replicated", func() bool {
-		q2.qq.sm.mu.Lock()
-		defer q2.qq.sm.mu.Unlock()
-		for _, e := range q2.qq.sm.msgs {
+		_, sm := q2.qq.member()
+		sm.mu.Lock()
+		defer sm.mu.Unlock()
+		for _, e := range sm.msgs {
 			if string(e.Message.Body) == "m0" {
 				return e.Redelivered
 			}
@@ -274,4 +280,78 @@ func TestQuorumQueueFailover(t *testing.T) {
 	}
 	q1.Ack(c, e.ID)
 	eventually(t, "settled on n2", func() bool { return machineLen(q2) == 0 })
+}
+
+func TestQuorumMembers(t *testing.T) {
+	_, bs := newLinkedCluster(t, 3)
+	v0, _ := bs[0].VHost("/")
+	args := quorumArgs()
+	args["x-quorum-initial-group-size"] = int32(2)
+	q0, err := v0.DeclareQueue("qq", false, true, false, false, args, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := q0.qq.memberList(); len(m) != 2 || !slices.Contains(m, "rabbit@n0") {
+		t.Fatalf("members %v", m)
+	}
+	for i := range 3 {
+		publishConfirmed(t, bs[0], "qq", fmt.Sprintf("m%d", i))
+	}
+	v2, _ := bs[2].VHost("/")
+	q2, _ := v2.Queue("qq")
+	if machineLen(q2) != -1 {
+		t.Fatal("n2 is not a member yet")
+	}
+
+	// Added, n2 catches up.
+	if err := bs[1].QuorumAddMember("/", "qq", "rabbit@n2"); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "n2 caught up", func() bool { return machineLen(q2) == 3 })
+	st, qerr := bs[2].QuorumStatus("/", "qq")
+	if qerr != nil || len(st) != 3 {
+		t.Fatalf("status %+v %v", st, qerr)
+	}
+	leaders := 0
+	for _, s := range st {
+		if s.State == "leader" {
+			leaders++
+		}
+		if s.Membership != "voter" {
+			t.Fatalf("%s is a %s", s.Node, s.Membership)
+		}
+	}
+	if leaders != 1 {
+		t.Fatalf("status %+v", st)
+	}
+
+	// Removing the leader moves the leadership and deletes its state.
+	if err := bs[2].QuorumDeleteMember("/", "qq", "rabbit@n0"); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "n0 left", func() bool { return machineLen(q0) == -1 })
+	eventually(t, "a new leader", func() bool { l := q0.qq.leaderNode(); return l == "rabbit@n1" || l == "rabbit@n2" })
+	if got := q0.qq.memberList(); !sameSet(got, []string{"rabbit@n1", "rabbit@n2"}) {
+		t.Fatalf("members %v", got)
+	}
+	// The queue still works, from the node that left it too.
+	publishConfirmed(t, bs[0], "qq", "m3")
+	var bodies []string
+	for range 4 {
+		var e model.Entry
+		var ok bool
+		eventually(t, "a message", func() bool { e, _, ok = q0.Get(true); return ok })
+		bodies = append(bodies, string(e.Message.Body))
+	}
+	if !slices.Equal(bodies, []string{"m0", "m1", "m2", "m3"}) {
+		t.Fatalf("got %v", bodies)
+	}
+
+	// Critical nodes: with two members both are.
+	if got := bs[1].QuorumCritical("rabbit@n1"); len(got) != 1 {
+		t.Fatalf("critical: %d", len(got))
+	}
+	if got := bs[1].QuorumCritical("rabbit@n0"); len(got) != 0 {
+		t.Fatalf("n0 critical: %d", len(got))
+	}
 }

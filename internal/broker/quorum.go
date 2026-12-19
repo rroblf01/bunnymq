@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"log/slog"
 	"slices"
 	"sync"
 	"time"
@@ -242,7 +243,7 @@ type quorum struct {
 	q       *Queue
 	b       *Broker
 	id      string
-	members []string
+	initial []string
 	sm      *qqMachine  // nil on a node that is not a member
 	group   *raft.Group // likewise
 	kick    chan struct{}
@@ -253,6 +254,7 @@ type quorum struct {
 
 	mu        sync.Mutex
 	closed    bool
+	members   []string
 	leader    string
 	engine    *Queue
 	standin   *Queue
@@ -279,28 +281,103 @@ func quorumGroupID(vhost, name, inc string) string {
 // newQuorum makes q the front of a replicated quorum queue, starting this
 // node's member of its group when it is one. lead makes this node stand for
 // leader at once, as the declaring node does.
-func newQuorum(b *Broker, q *Queue, members []string, lead bool) *quorum {
+func newQuorum(b *Broker, q *Queue, members, initial []string, lead bool) *quorum {
 	qf := &quorum{q: q, b: b, id: quorumGroupID(q.VHost.Name, q.Name, q.Inc), members: slices.Clone(members),
-		kick: make(chan struct{}, 1), stop: make(chan struct{}), pkick: make(chan struct{}, 1),
-		attached: map[*Consumer]*Queue{}, leader: q.Home, preferred: q.Home}
+		initial: slices.Clone(initial), kick: make(chan struct{}, 1), stop: make(chan struct{}),
+		pkick: make(chan struct{}, 1), attached: map[*Consumer]*Queue{}, leader: q.Home, preferred: q.Home}
 	q.qq = qf
-	if h := b.groupHost(); h != nil && slices.Contains(members, b.self()) {
-		qf.sm = newQQMachine()
-		g, err := h.StartGroup(cluster.GroupSpec{ID: qf.id, StateMachine: qf.sm, Members: members,
-			SnapshotAfter: qf.sm.snapshotAfter, OnStatus: func(raft.Status) { qf.wake() }})
-		if err != nil {
-			qf.sm = nil
-		} else {
-			qf.group = g
-			if lead {
-				_ = g.Campaign(context.Background())
-			}
-			go qf.proposer()
+	if slices.Contains(members, b.self()) {
+		qf.startMember()
+		if lead && qf.group != nil {
+			_ = qf.group.Campaign(context.Background())
 		}
 	}
 	go qf.reconciler()
 	qf.wake()
 	return qf
+}
+
+// startMember starts this node's member of the group. A node the queue was
+// declared with starts from the initial membership; one added later starts
+// empty and is brought up to date by the leader.
+func (qf *quorum) startMember() {
+	h := qf.b.groupHost()
+	if h == nil {
+		return
+	}
+	sm := newQQMachine()
+	spec := cluster.GroupSpec{ID: qf.id, StateMachine: sm, SnapshotAfter: sm.snapshotAfter,
+		OnStatus: func(raft.Status) { qf.wake() }}
+	if slices.Contains(qf.initial, qf.b.self()) {
+		spec.Members = qf.initial
+	}
+	g, err := h.StartGroup(spec)
+	if err != nil {
+		slog.Warn("cannot start the quorum queue's member", "queue", qf.q.Name, "error", err)
+		return
+	}
+	qf.mu.Lock()
+	qf.sm, qf.group = sm, g
+	qf.mu.Unlock()
+	go qf.proposer(g)
+}
+
+// member returns this node's member of the group, if it has one.
+func (qf *quorum) member() (*raft.Group, *qqMachine) {
+	qf.mu.Lock()
+	defer qf.mu.Unlock()
+	return qf.group, qf.sm
+}
+
+func (qf *quorum) memberList() []string {
+	qf.mu.Lock()
+	defer qf.mu.Unlock()
+	return slices.Clone(qf.members)
+}
+
+// setMembers follows a change of the queue's members: this node starts or
+// stops its member.
+func (qf *quorum) setMembers(members []string) {
+	self := qf.b.self()
+	qf.mu.Lock()
+	if qf.closed || slices.Equal(qf.members, members) {
+		qf.mu.Unlock()
+		return
+	}
+	qf.members = slices.Clone(members)
+	was := qf.group != nil
+	qf.mu.Unlock()
+	now := slices.Contains(members, self)
+	switch {
+	case now && !was:
+		qf.startMember()
+	case !now && was:
+		go qf.leave()
+	}
+	qf.wake()
+}
+
+// leave stops this node's member, which the queue no longer has, and
+// deletes its state.
+func (qf *quorum) leave() {
+	qf.amu.Lock()
+	qf.mu.Lock()
+	g, engine := qf.group, qf.engine
+	qf.group, qf.engine = nil, nil
+	sm := qf.sm
+	qf.sm = nil
+	qf.mu.Unlock()
+	qf.amu.Unlock()
+	if engine != nil {
+		sm.detach()
+		engine.closeQuiet()
+	}
+	if g != nil {
+		if h := qf.b.groupHost(); h != nil {
+			h.StopGroup(qf.id, true)
+		}
+	}
+	qf.wake()
 }
 
 func (qf *quorum) wake() {
@@ -312,8 +389,8 @@ func (qf *quorum) wake() {
 
 // Leader returns the node leading the queue, as this node knows it.
 func (qf *quorum) leaderNode() string {
-	if qf.group != nil {
-		if l := qf.group.Leader(); l != "" {
+	if g, _ := qf.member(); g != nil {
+		if l := g.Leader(); l != "" {
 			return l
 		}
 	}
@@ -343,8 +420,9 @@ func (qf *quorum) reconcile() {
 	defer qf.amu.Unlock()
 	self := qf.b.self()
 	leader := qf.leaderNode()
-	if qf.group != nil {
-		st := qf.group.Status()
+	g, sm := qf.member()
+	if g != nil {
+		st := g.Status()
 		if st.Role == raft.Leader {
 			leader = self
 		} else if leader == self {
@@ -361,14 +439,16 @@ func (qf *quorum) reconcile() {
 	qf.mu.Unlock()
 
 	var engine, standin *Queue = oldEngine, oldStandin
-	if leader == self && qf.sm != nil {
+	if leader == self && sm != nil {
 		if engine == nil {
-			engine = qf.sm.attach(qf.buildEngine)
+			engine = sm.attach(qf.buildEngine)
 			go qf.announce()
 			go qf.handOver()
 		}
 	} else if engine != nil {
-		qf.sm.detach()
+		if engine.qrep != nil && sm != nil {
+			sm.detach()
+		}
 		engine.closeQuiet()
 		engine = nil
 	}
@@ -468,10 +548,11 @@ func (qf *quorum) announce() {
 // the queue, when another member won the first election.
 func (qf *quorum) handOver() {
 	to := qf.preferred
-	if to == "" || to == qf.b.self() || !slices.Contains(qf.members, to) || qf.group == nil {
+	g, _ := qf.member()
+	if to == "" || to == qf.b.self() || !slices.Contains(qf.memberList(), to) || g == nil {
 		return
 	}
-	if st := qf.group.Status(); st.LastIndex > 2 {
+	if st := g.Status(); st.LastIndex > 2 {
 		return
 	}
 	if r := qf.b.remoteLink(); r == nil || !r.p.Connected(to) {
@@ -479,7 +560,7 @@ func (qf *quorum) handOver() {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_ = qf.group.TransferLeadership(ctx, to)
+	_ = g.TransferLeadership(ctx, to)
 }
 
 func (q *Queue) homeNode() string {
@@ -677,12 +758,13 @@ func (qf *quorum) close(remove bool) {
 	close(qf.stop)
 	engine, standin := qf.engine, qf.standin
 	qf.engine, qf.standin = nil, nil
+	group, sm := qf.group, qf.sm
 	consumers := qf.consumers
 	qf.consumers = nil
 	qf.mu.Unlock()
 	qf.amu.Unlock()
 	if engine != nil {
-		qf.sm.detach()
+		sm.detach()
 		engine.closeQuiet()
 	}
 	if standin != nil {
@@ -694,7 +776,7 @@ func (qf *quorum) close(remove bool) {
 			n.ConsumerCancelled(c, c.Tag)
 		}
 	}
-	if qf.group != nil {
+	if group != nil {
 		if h := qf.b.groupHost(); h != nil {
 			if remove {
 				go h.StopGroup(qf.id, true)
@@ -775,10 +857,12 @@ func appendIDs(b []byte, op byte, ids []uint64) []byte {
 
 // proposer hands the waiting commands to the group, a batch at a time, in
 // the order they came.
-func (qf *quorum) proposer() {
+func (qf *quorum) proposer(g *raft.Group) {
 	for {
 		select {
 		case <-qf.pkick:
+		case <-g.Done():
+			return
 		case <-qf.stop:
 			qf.pmu.Lock()
 			waits := qf.pwaits
@@ -820,12 +904,12 @@ func (qf *quorum) proposer() {
 			// Without a majority nothing commits: RabbitMQ nacks such
 			// publishes after a minute.
 			timer := time.AfterFunc(qqPublishTimeout, func() { finish(errQQTimeout) })
-			qf.group.ProposeAsync(data, func(_ raft.Result, err error) {
+			g.ProposeAsync(data, func(_ raft.Result, err error) {
 				timer.Stop()
 				finish(err)
 			})
 		} else {
-			qf.group.ProposeAsync(data, func(raft.Result, error) {})
+			g.ProposeAsync(data, func(raft.Result, error) {})
 		}
 	}
 }
@@ -840,7 +924,7 @@ func (q *Queue) QuorumNodes() (leader string, members, online []string, ok bool)
 	qf.mu.Lock()
 	leader = qf.leader
 	qf.mu.Unlock()
-	members = slices.Clone(qf.members)
+	members = qf.memberList()
 	slices.Sort(members)
 	r := qf.b.remoteLink()
 	for _, m := range members {

@@ -1259,20 +1259,7 @@ func (x *cli) portConnectivity() {
 	}
 }
 
-// ---- rabbitmq-queues and rabbitmq-upgrade ----
-
-func runQueuesTool(argv []string) {
-	x := newCLI("rabbitmq-queues", argv)
-	switch cmd := x.arg(0); cmd {
-	case "check_if_node_is_quorum_critical", "check_if_node_is_mirror_sync_critical":
-		x.check("/api/health/checks/node-is-quorum-critical", "Node %s reported no quorum critical queues")
-	case "rebalance":
-		x.do(http.MethodPost, "/api/rebalance/queues", map[string]any{}, nil)
-		x.o.info("Rebalancing is not needed on a single BunnyMQ node.")
-	default:
-		x.unsupported(cmd)
-	}
-}
+// ---- rabbitmq-upgrade ----
 
 func runUpgradeTool(argv []string) {
 	x := newCLI("rabbitmq-upgrade", argv)

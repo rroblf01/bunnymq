@@ -194,7 +194,8 @@ func (s *Server) routes(rt *router) {
 	rt.handle(get, "healthchecks/node/{node}", mgmt, s.handleHealthOK)
 	rt.handle(get, "health/checks/alarms", mgmt, s.handleAlarmsCheck("There are alarms in effect in the cluster"))
 	rt.handle(get, "health/checks/local-alarms", mgmt, s.handleAlarmsCheck("There are alarms in effect on the node"))
-	for _, check := range []string{"virtual-hosts", "node-is-quorum-critical",
+	rt.handle(get, "health/checks/node-is-quorum-critical", mgmt, s.handleQuorumCritical)
+	for _, check := range []string{"virtual-hosts",
 		"node-is-mirror-sync-critical", "is-in-service", "ready-to-serve-clients", "metadata-store/initialized",
 		"metadata-store/initialized/with-data", "below-node-connection-limit"} {
 		rt.handle(get, "health/checks/"+check, mgmt, s.handleHealthOK)
@@ -202,7 +203,7 @@ func (s *Server) routes(rt *router) {
 	rt.handle(get, "health/checks/certificate-expiration/{within}/{unit}", mgmt, s.handleHealthOK)
 	rt.handle(get, "health/checks/port-listener/{port}", mgmt, s.handlePortListener)
 	rt.handle(get, "health/checks/protocol-listener/{protocol}", mgmt, s.handleProtocolListener)
-	rt.handle(post, "rebalance/queues", admin, s.handleHealthOK)
+	rt.handle(post, "rebalance/queues", admin, s.handleRebalanceQueues)
 
 	rt.handle(get, "mqtt/sessions", mgmt, s.handleMQTTSessions)
 	rt.handle(get, "stomp/subscriptions", mgmt, s.handleSTOMPSubscriptions)
@@ -307,6 +308,11 @@ func (s *Server) TrustedHandler() http.Handler {
 	rt.handle(http.MethodGet, "cli/alarm-limits", accessAdmin, s.handleCLIWatermark)
 	rt.handle(http.MethodPost, "cli/join-cluster", accessAdmin, s.handleCLIJoinCluster)
 	rt.handle(http.MethodPost, "cli/forget-cluster-node", accessAdmin, s.handleCLIForgetClusterNode)
+	rt.handle(http.MethodPost, "cli/quorum-status", accessAdmin, s.handleCLIQuorumStatus)
+	rt.handle(http.MethodPost, "cli/quorum-member", accessAdmin, s.handleCLIQuorumMember)
+	rt.handle(http.MethodPost, "cli/quorum-grow", accessAdmin, s.handleCLIQuorumGrow)
+	rt.handle(http.MethodPost, "cli/quorum-shrink", accessAdmin, s.handleCLIQuorumShrink)
+	rt.handle(http.MethodPost, "cli/quorum-rebalance", accessAdmin, s.handleCLIQuorumRebalance)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r = r.WithContext(context.WithValue(r.Context(), userKey, CLIUser))
 		if strings.HasPrefix(r.URL.Path, "/api/") {

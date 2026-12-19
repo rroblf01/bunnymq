@@ -120,6 +120,7 @@ func (b *Broker) SetPeers(p Peers) {
 	p.HandleCall(mPurge, r.onPurge)
 	p.HandleCall(mStatus, r.onStatus)
 	p.OnPeer(r.peerChanged)
+	r.handleQuorum()
 	b.mu.Lock()
 	b.remote = r
 	b.mu.Unlock()
@@ -768,6 +769,12 @@ func (rq *remoteQueue) purge(q *Queue) int {
 // node are fetched at once and reused for a moment, so that listing many
 // queues costs one call per node.
 func (rq *remoteQueue) queueStatus(q *Queue) (queueStatus, bool) {
+	return rq.status(q, 500*time.Millisecond)
+}
+
+// status returns the queue's status on its home node, asking it again when
+// the last answer is older than maxAge.
+func (rq *remoteQueue) status(q *Queue, maxAge time.Duration) (queueStatus, bool) {
 	r := rq.r
 	r.mu.Lock()
 	ns := r.statuses[rq.home]
@@ -778,7 +785,7 @@ func (rq *remoteQueue) queueStatus(q *Queue) (queueStatus, bool) {
 	r.mu.Unlock()
 	ns.mu.Lock()
 	defer ns.mu.Unlock()
-	if time.Since(ns.at) >= 500*time.Millisecond {
+	if time.Since(ns.at) >= maxAge {
 		ns.at, ns.ok, ns.queues = time.Now(), false, nil
 		if r.p.Connected(rq.home) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

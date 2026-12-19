@@ -91,6 +91,7 @@ func newCtlClient(cfg *config.Config, timeout time.Duration) *ctlClient {
 type apiError struct {
 	status int
 	reason string
+	body   []byte
 }
 
 func (e *apiError) Error() string { return e.reason }
@@ -126,7 +127,7 @@ func (c *ctlClient) call(method, path string, body, out any) error {
 		if e.Reason == "" {
 			e.Reason = res.Status
 		}
-		return &apiError{status: res.StatusCode, reason: e.Reason}
+		return &apiError{status: res.StatusCode, reason: e.Reason, body: data}
 	}
 	if out != nil && len(data) > 0 {
 		dec := json.NewDecoder(bytes.NewReader(data))
