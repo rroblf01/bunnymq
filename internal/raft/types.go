@@ -218,6 +218,9 @@ type Config struct {
 	// follower, and MaxMsgBytes the entry bytes per append.
 	MaxInflight int
 	MaxMsgBytes int
+	// MaxInflightBytes bounds the entry bytes sent and not acknowledged
+	// per follower (8 MiB by default).
+	MaxInflightBytes int
 	// LoadEntries, when set, reads persisted entries in [lo, hi) back, at
 	// most maxBytes of data but at least one entry. The log then keeps the
 	// data of applied entries in memory only up to MaxLogBytes (8 MiB by

@@ -22,8 +22,10 @@ type progress struct {
 	state       progressState
 	// paused stops probing until the follower answers or a heartbeat.
 	paused bool
-	// inflight holds the last index of each unacknowledged append.
-	inflight []uint64
+	// inflight holds the last index and the data bytes of each
+	// unacknowledged append; inflightBytes adds the bytes up.
+	inflight      []inflightAppend
+	inflightBytes int
 	// pendingSnap is the index of the snapshot being installed, and
 	// snapElapsed the ticks since it was sent.
 	pendingSnap uint64
@@ -35,17 +37,22 @@ type progress struct {
 	progressed bool
 }
 
+type inflightAppend struct {
+	last  uint64
+	bytes int
+}
+
 func (p *progress) becomeProbe() {
 	if p.state == snapshot {
 		p.next = max(p.match+1, p.pendingSnap+1)
 	} else {
 		p.next = p.match + 1
 	}
-	p.state, p.paused, p.inflight, p.pendingSnap = probe, false, p.inflight[:0], 0
+	p.state, p.paused, p.inflight, p.inflightBytes, p.pendingSnap = probe, false, p.inflight[:0], 0, 0
 }
 
 func (p *progress) becomeReplicate() {
-	p.state, p.paused, p.next, p.inflight = replicate, false, p.match+1, p.inflight[:0]
+	p.state, p.paused, p.next, p.inflight, p.inflightBytes = replicate, false, p.match+1, p.inflight[:0], 0
 }
 
 // update records an acknowledged index; it reports whether it advanced.
@@ -57,7 +64,8 @@ func (p *progress) update(n uint64) bool {
 	}
 	p.next = max(p.next, n+1)
 	i := 0
-	for i < len(p.inflight) && p.inflight[i] <= n {
+	for i < len(p.inflight) && p.inflight[i].last <= n {
+		p.inflightBytes -= p.inflight[i].bytes
 		i++
 	}
 	p.inflight = append(p.inflight[:0], p.inflight[i:]...)
@@ -120,6 +128,9 @@ func New(cfg Config) (*Raft, error) {
 	}
 	if cfg.MaxMsgBytes <= 0 {
 		cfg.MaxMsgBytes = 1 << 20
+	}
+	if cfg.MaxInflightBytes <= 0 {
+		cfg.MaxInflightBytes = 8 << 20
 	}
 	if cfg.MaxLogBytes <= 0 {
 		cfg.MaxLogBytes = 8 << 20
@@ -618,7 +629,7 @@ func (r *Raft) sendAppend(to string, ifEmpty bool) bool {
 		return false
 	case p.state == probe && p.paused:
 		return false
-	case p.state == replicate && len(p.inflight) >= r.cfg.MaxInflight:
+	case p.state == replicate && (len(p.inflight) >= r.cfg.MaxInflight || p.inflightBytes >= r.cfg.MaxInflightBytes):
 		return false
 	}
 	prev := p.next - 1
@@ -627,7 +638,7 @@ func (r *Raft) sendAppend(to string, ifEmpty bool) bool {
 		if r.log.snap == nil {
 			return false
 		}
-		p.state, p.pendingSnap, p.snapElapsed, p.inflight = snapshot, r.log.snap.Index, 0, p.inflight[:0]
+		p.state, p.pendingSnap, p.snapElapsed, p.inflight, p.inflightBytes = snapshot, r.log.snap.Index, 0, p.inflight[:0], 0
 		r.send(Message{Type: MsgSnap, To: to, Snapshot: r.log.snap})
 		return false
 	}
@@ -641,7 +652,8 @@ func (r *Raft) sendAppend(to string, ifEmpty bool) bool {
 		if len(ents) > 0 {
 			last := ents[len(ents)-1].Index
 			p.next = last + 1
-			p.inflight = append(p.inflight, last)
+			p.inflight = append(p.inflight, inflightAppend{last, dataSize(ents)})
+			p.inflightBytes += dataSize(ents)
 			return p.next <= r.log.lastIndex()
 		}
 	case probe:
