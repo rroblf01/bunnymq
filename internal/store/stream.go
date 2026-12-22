@@ -32,6 +32,8 @@ import (
 //	flags     uint16  bit 0: the chunk has messages without a filter value
 //	                  bit 1: a tracking chunk (see below)
 //	                  bit 2: the records are followed by a writer trailer
+//	                  bit 3: an 8-byte Raft index ends the data (replicated
+//	                  streams, see stream_replica.go)
 //	filter    [filterLen]byte
 //	records   dataLen bytes of (length uint32, message payload), then the
 //	          writer trailer: count uint16, then (length uint16, reference,
@@ -54,6 +56,7 @@ const (
 	chunkUnfiltered = 1
 	chunkTracking   = 2
 	chunkWriters    = 4
+	chunkRaft       = 8
 	maxChunkData    = 1 << 30
 
 	// DefaultStreamSegmentBytes is x-stream-max-segment-size-bytes's default.
@@ -80,6 +83,9 @@ type streamChunk struct {
 	unfiltered bool
 	tracking   bool // a tracking chunk: no messages
 	writers    bool // has a writer trailer
+	hasRaft    bool // ends with a Raft index trailer
+	more       bool // ... and more chunks of the same entry follow
+	ridx       uint64
 }
 
 // messages returns the number of messages the chunk holds.
@@ -130,6 +136,7 @@ type StreamLog struct {
 	spare     []pendingMessage  // a drained pending slice, for reuse
 	committed chan struct{}     // closed and replaced on every commit
 	closedCh  chan struct{}     // closed by Close
+	raftIdx   uint64            // the last Raft index applied (replicated streams)
 	offsets   map[string]uint64 // stored consumer offsets, by reference
 	writers   map[string]uint64 // last sequence of named publishers
 	wake      chan struct{}
@@ -225,6 +232,9 @@ func (l *StreamLog) recover() error {
 			l.next = seg.first
 		}
 	}
+	if err := l.dropIncomplete(); err != nil {
+		return err
+	}
 	return l.recoverTracking()
 }
 
@@ -257,6 +267,9 @@ func (l *StreamLog) recoverTracking() error {
 				return err
 			}
 			if c.tracking {
+				if c.hasRaft && len(data) >= 8 {
+					data = data[:len(data)-8]
+				}
 				for _, e := range decodeTracking(data) {
 					l.applyTrack(e)
 				}
@@ -415,6 +428,13 @@ func scanChunks(f *os.File, seg *streamSegment) (int64, error) {
 		if filterLen > 0 {
 			c.filter = append([]byte(nil), rest[:filterLen]...)
 		}
+		if c.hasRaft {
+			if len(rest) < filterLen+8 {
+				return pos, nil
+			}
+			v := binary.BigEndian.Uint64(rest[len(rest)-8:])
+			c.ridx, c.more = v&^raftMore, v&raftMore != 0
+		}
 		c.pos = pos
 		c.size = int64(chunkHeaderLen + filterLen + dataLen)
 		seg.chunks = append(seg.chunks, c)
@@ -438,6 +458,7 @@ func parseChunkHeader(hdr []byte) (streamChunk, int, int, bool) {
 	c.unfiltered = flags&chunkUnfiltered != 0
 	c.tracking = flags&chunkTracking != 0
 	c.writers = flags&chunkWriters != 0
+	c.hasRaft = flags&chunkRaft != 0
 	if dataLen > maxChunkData {
 		return streamChunk{}, 0, 0, false
 	}
@@ -830,7 +851,7 @@ func (l *StreamLog) encodeChunk(c *streamChunk, batch []pendingMessage, buf *[]b
 			dataLen += 2 + len(ref) + 8
 		}
 	}
-	b := growChunkBuf(buf, chunkHeaderLen+len(filter)+dataLen)[:chunkHeaderLen]
+	b := growChunkBuf(buf, chunkHeaderLen+len(filter)+dataLen+8)[:chunkHeaderLen]
 	b = append(b, filter...)
 	for _, p := range batch {
 		b = binary.BigEndian.AppendUint32(b, uint32(len(p.payload)))
@@ -845,6 +866,7 @@ func (l *StreamLog) encodeChunk(c *streamChunk, batch []pendingMessage, buf *[]b
 			b = binary.BigEndian.AppendUint64(b, writers[ref])
 		}
 	}
+	b = appendRaftTrailer(c, b)
 	return finishChunk(c, b, len(filter))
 }
 
@@ -853,6 +875,7 @@ func encodeChunkData(c *streamChunk, filter, data []byte) []byte {
 	buf := make([]byte, chunkHeaderLen, chunkHeaderLen+len(filter)+len(data))
 	buf = append(buf, filter...)
 	buf = append(buf, data...)
+	buf = appendRaftTrailer(c, buf)
 	return finishChunk(c, buf, len(filter))
 }
 
@@ -874,6 +897,9 @@ func finishChunk(c *streamChunk, buf []byte, filterLen int) []byte {
 	}
 	if c.writers {
 		flags |= chunkWriters
+	}
+	if c.hasRaft {
+		flags |= chunkRaft
 	}
 	binary.BigEndian.PutUint16(buf[34:36], flags)
 	binary.BigEndian.PutUint32(buf[4:8], crc32.Checksum(buf[8:], crcTable))
