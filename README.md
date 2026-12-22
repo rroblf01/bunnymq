@@ -23,9 +23,9 @@ Real-client checks have been run with `amqp091-go`, Python `pika`, Python
 MQTT. See
 [`docs/compatibility.md`](docs/compatibility.md) for the supported feature
 matrix, address mappings and known limitations. Nodes form a cluster with
-replicated metadata, replicated quorum queues and classic queues reachable
-from every node (see [Clustering](docs/configuration.md#clustering)); stream
-replication comes in a later release. Arbitrary RabbitMQ plugins are outside
+replicated metadata, replicated quorum queues, replicated streams and classic
+queues reachable from every node (see
+[Clustering](docs/configuration.md#clustering)). Arbitrary RabbitMQ plugins are outside
 the contract; dynamic shovels and federation are built in.
 
 Moving an existing RabbitMQ node, with its definitions and queued messages,

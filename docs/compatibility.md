@@ -24,7 +24,7 @@ Dynamic shovels and federation are built in.
 | Prometheus `rabbitmq_*` metrics on port 15692 | Implemented |
 | `rabbitmq.conf`, `conf.d`, `enabled_plugins`, `RABBITMQ_*` | Implemented |
 | `rabbitmqctl`, `rabbitmq-diagnostics`, `rabbitmq-plugins`, `rabbitmq-queues`, `rabbitmq-upgrade` | Implemented |
-| Clustering (BunnyMQ nodes, replicated metadata and quorum queues, classic queues on every node) | Implemented; stream replication not yet |
+| Clustering (BunnyMQ nodes, replicated metadata and quorum queues, classic queues on every node) | Implemented, including replicated streams |
 | Official image layout (`/etc/rabbitmq`, `/var/lib/rabbitmq`, uid 999) | Implemented |
 
 ## AMQP 0-9-1
@@ -625,7 +625,7 @@ frame against RabbitMQ 4.3:
 - `Create` maps its arguments to queue arguments as RabbitMQ's stream manager
   does (unknown keys ignored, a number that does not parse closes the
   connection); `Delete`, `Metadata` (this node is the leader, without
-  replicas), `StreamStats` (first, last and committed chunk ids and the
+  replicas, even in a cluster), `StreamStats` (first, last and committed chunk ids and the
   committed offset) and `MetadataUpdate` to publishers and subscribers when a
   stream goes away.
 - Publishing (`Publish` v1 and v2 with a filter value): messages are stored as
@@ -733,12 +733,32 @@ operator observe follows RabbitMQ 4.3.8:
   work as in RabbitMQ, with its table, TSV and JSON output and exit codes.
   Queue objects carry `leader`, `members` and `online`.
 
-Not supported yet in a cluster: consuming a stream that lives on another
-node (`540 NOT_IMPLEMENTED`), stream replication, `x-queue-leader-locator`
-(classic queues are always local to the declaring node, quorum queue
-leaders start on it), non-voting (`promotable`) quorum queue members,
-`reset` and `force_reset`, and aggregated shovel and federation status
-(each node reports the links it runs).
+- **Streams** declared in a cluster are replicated: one Raft group per stream,
+  whose members (`x-initial-cluster-size`, three by default, the declaring
+  node first) each keep the log, written the same way on every member, so a
+  message has the same offset everywhere. Publishes (AMQP 0-9-1, AMQP 1.0,
+  MQTT, STOMP and the stream protocol) go to the leader, from any node, and
+  are confirmed once a majority has written them; consumers read the
+  members' own log, from any member, with `x-stream-offset`, filters and
+  stored offsets; named publishers are deduplicated across a leader change.
+  A stream survives the loss of a member, and a member that was away, or is
+  new, catches up from the leader's log or, if that has moved on, from its
+  snapshot (the segments, sent in 1 MiB chunks). Retention applies to each
+  member's own log. The management API reports the real `leader`,
+  `members` and `online`. Without a majority publishes are nacked after 60
+  seconds.
+
+Not supported yet in a cluster: consuming a stream on a node that is not one
+of its replicas (`540 NOT_IMPLEMENTED`; with a stream's default of three
+members this only matters in clusters of more than three nodes), adding and
+removing a stream's replicas (`rabbitmq-streams add_replica` and
+`delete_replica`), the stream protocol's `Metadata` pointing clients at the
+leader and the replicas (it names the node that answers, which forwards
+publishes), `x-queue-leader-locator` (classic queues are always local to the
+declaring node, quorum queue leaders start on it), non-voting
+(`promotable`) quorum queue members, `reset` and `force_reset`, and
+aggregated shovel and federation status (each node reports the links it
+runs).
 
 A quorum queue pages its backlog out of memory on every member, as a
 classic queue does: each member keeps at most 2048 ready messages (8 MiB of
@@ -747,8 +767,7 @@ to a member that falls behind in 1 MiB chunks.
 
 ## Not implemented
 
-- Stream replication (planned for v2.3), classic queue mirroring, and
-  clusters with RabbitMQ nodes.
+- Classic queue mirroring, and clusters with RabbitMQ nodes.
 - Static shovels and AMQP 1.0 shovels.
 - Arbitrary RabbitMQ plugins (the delayed message, consistent hash and event
   exchanges, the tracing plugin, dynamic shovels and federation are built

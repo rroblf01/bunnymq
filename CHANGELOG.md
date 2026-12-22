@@ -1,5 +1,29 @@
 # Changelog
 
+## v2.3.0
+
+### Added
+
+- Replicated streams. A stream declared in a cluster is a Raft group with
+  one member per replica (`x-initial-cluster-size`, three by default); each
+  keeps the log, written by the group's state machine so that every member
+  numbers the messages alike. Publishes (from any node, over any protocol)
+  are confirmed once a majority has written them, consumers read any
+  member's log, a stream survives the loss of a member, and a member that
+  was away or is new catches up from the leader's log or its snapshot. See
+  [docs/design/v2.3-replicated-streams.md](docs/design/v2.3-replicated-streams.md).
+- Queue objects of the management API report a replicated stream's real
+  `leader`, `members` and `online`.
+- The chaos test covers a replicated stream: after the faults every node
+  must return every confirmed message, none that was not published, and the
+  same messages at the same offsets.
+
+### Not yet
+
+- Consuming a stream on a node that is not one of its replicas, adding and
+  removing replicas, and the stream protocol's `Metadata` pointing at the
+  leader and the replicas.
+
 ## v2.2.0
 
 ### Changed

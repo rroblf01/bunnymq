@@ -9,11 +9,9 @@ moved. This guide covers both cases. Every step below is rehearsed by
 
 ## 1. Check that BunnyMQ covers what you use
 
-BunnyMQ clusters replicate metadata and quorum queues, and classic queues
-are usable from every node, but streams are not replicated yet. Look
-elsewhere if you need:
+BunnyMQ clusters replicate metadata, quorum queues and streams, and
+classic queues are usable from every node. Look elsewhere if you need:
 
-- stream replication, so a stream survives the loss of a node;
 - a cluster mixing RabbitMQ and BunnyMQ nodes (move a cluster by draining
   it, as below);
 - static or AMQP 1.0 shovels running on the broker itself (dynamic AMQP
