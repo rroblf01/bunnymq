@@ -50,7 +50,7 @@ jobs:
           rc=${PIPESTATUS[0]}
           if [ $rc -ne 0 ]; then
             # Annotations can be read without signing in to GitHub.
-            msg=$(grep -E -A1 '^MISMATCH|Traceback|Error|mismatch|exception' diff.log | cut -c1-700 | head -40 | sed 's/%/%25/g' | awk 'BEGIN{ORS="%0A"}{print}')
+            msg=$(grep -E -A1 '^MISMATCH|Traceback|Error|mismatch|exception' diff.log | cut -c1-1800 | head -40 | sed 's/%/%25/g' | awk 'BEGIN{ORS="%0A"}{print}')
             echo "::error title=${{ matrix.suite }} exit $rc::$msg"
           fi
           exit $rc

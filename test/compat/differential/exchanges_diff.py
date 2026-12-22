@@ -505,6 +505,20 @@ def wait_for(fn, timeout=15):
         time.sleep(0.2)
 
 
+def stable(fn, hold, timeout):
+    """Polls fn until it returns a true value that does not change for
+    hold seconds; returns the last value if timeout passes first."""
+    deadline = time.time() + timeout
+    last, since = None, time.time()
+    while True:
+        value = fn()
+        if value != last:
+            last, since = value, time.time()
+        if (value and time.time() - since >= hold) or time.time() > deadline:
+            return last
+        time.sleep(0.2)
+
+
 def scenario_shovel_plugin(host):
     """Dynamic shovels: parameter validation, status, moved messages,
     direct connections, delete-after, restart and delete."""
@@ -661,7 +675,9 @@ def scenario_federation_plugin(host):
     conns = lambda: sorted([c["type"], c["vhost"], c["user"], c["client_properties"].get("connection_name")]
                            for c in api(host, "GET", "/api/connections")[1]
                            if c["vhost"] in (VH, up_vh) and "Federation" in str(c["client_properties"].get("connection_name")))
-    out["connections"] = wait_for(lambda: len(conns()) >= 4 and conns())
+    # RabbitMQ emits the stats of its connections every 5 seconds, so the list
+    # can grow after four are visible: wait until it holds still for longer.
+    out["connections"] = stable(lambda: len(conns()) >= 4 and conns(), hold=6.5, timeout=40)
     out["exchange types"] = sorted(t["name"] for t in api(host, "GET", "/api/overview")[1]["exchange_types"] if t["name"] != "x-delayed-message")
     dch.queue_delete("fq")
     wait_for(lambda: all(l.get("queue") != "fq" for l in links()))

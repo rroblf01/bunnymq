@@ -227,19 +227,27 @@ def scenario_expiry(host):
 
 
 def scenario_resource_expiry(host):
-    """The token expires while the connection is used: checks then fail
-    with the backend's error, before the connection is closed."""
+    """The token expires while the connection is used: until it does checks
+    pass, and once it has the connection is closed.
+
+    In the moment after the expiry RabbitMQ still answers 403 for up to half
+    a second before it closes the connection, where BunnyMQ closes it at
+    once. That window is a timer's jitter, so the scenario stays clear of it.
+    """
+    # exp is whole seconds: start late in a second, so the token expires about
+    # 1.2 s from now however slow the machine is to connect.
+    time.sleep((0.8 - time.time() % 1) % 1)
+    start = time.time()
     c = connect(host, token(exp=2, claims={"scope": ["rabbitmq.configure:*/*", "rabbitmq.read:*/*"]}))
     ch = c.channel()
-    time.sleep(1.2)
+    res = {"valid": outcome(lambda: ch.queue_declare("q-alice", durable=True) and None)}
+    time.sleep(max(0, start + 2.6 - time.time()))
+    res["expired"] = outcome(lambda: ch.queue_declare("q-alice", durable=True) and None)
     try:
-        r = outcome(lambda: ch.queue_declare("q-alice", durable=True) and None)
-    finally:
-        try:
-            c.close()
-        except Exception:
-            pass
-    return r
+        c.close()
+    except Exception:
+        pass
+    return res
 
 
 SCENARIOS = [v for k, v in sorted(globals().items()) if k.startswith("scenario_")]
