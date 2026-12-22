@@ -843,7 +843,9 @@ func (r *Raft) Ready() Ready {
 		rd.Entries = append([]Entry(nil), r.log.entries[r.log.unstable-r.log.firstIndex():]...)
 	}
 	if r.log.applied < r.log.commit {
-		rd.Committed = r.log.slice(r.log.applied+1, r.log.commit+1, 0)
+		// A restarted member may have far more committed than fits in
+		// memory: apply it in batches.
+		rd.Committed = r.log.slice(r.log.applied+1, r.log.commit+1, r.cfg.MaxLogBytes)
 	}
 	rd.Messages, r.msgs = r.msgs, nil
 	return rd

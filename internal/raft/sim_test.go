@@ -462,8 +462,11 @@ func TestMembershipChanges(t *testing.T) {
 	}
 	s.start("d", nil)
 	change(func(m Membership) Membership { m.Learners = append(m.Learners, "d"); return m })
-	if d := s.nodes["d"]; len(d.state) != 100 || d.snap == nil {
-		t.Fatalf("learner has %d commands (snapshot %v)", len(d.state), d.snap != nil)
+	s.run(500) // the learner may trail the voters a little
+	// Proposals made while nobody leads are lost: the learner has all that were
+	// committed, which is nearly all of them.
+	if d := s.nodes["d"]; len(d.state) != len(s.acked) || len(d.state) < 90 || d.snap == nil {
+		t.Fatalf("learner has %d commands (snapshot %v), acked %d, proposed %d, leader last %d", len(d.state), d.snap != nil, len(s.acked), s.proposed, s.leader().r.log.lastIndex())
 	}
 	if _, _, err := s.leader().r.ProposeMembership(Membership{Voters: []string{"a", "b"}}); err != ErrBadMembership {
 		t.Fatalf("two changes at once: %v", err)

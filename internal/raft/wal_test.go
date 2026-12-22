@@ -375,3 +375,64 @@ func TestStorageReplayDropsOldData(t *testing.T) {
 	}
 	check(es, s.DataFrom("g"))
 }
+
+// A member restarting with a committed log far larger than its memory
+// applies it in batches of at most MaxLogBytes, reading the dropped data
+// back as it goes.
+func TestRestartAppliesInBatches(t *testing.T) {
+	const n = 300
+	blob := bytes.Repeat([]byte("x"), 1<<10)
+	all := make([]Entry, 0, n)
+	all = append(all, Entry{Index: 1, Term: 1, Type: EntryMembership, Data: Membership{Voters: []string{"a"}}.Encode()})
+	for i := uint64(2); i <= n; i++ {
+		all = append(all, Entry{Index: i, Term: 1, Data: blob})
+	}
+	stripped := make([]Entry, len(all))
+	copy(stripped, all)
+	for i := range stripped {
+		if stripped[i].Type != EntryMembership {
+			stripped[i].Data = nil
+		}
+	}
+	loads := 0
+	r, err := New(Config{ID: "a", HardState: HardState{Term: 1, Commit: n}, Entries: stripped, DataFrom: n + 1,
+		MaxLogBytes: 16 << 10, LoadEntries: func(lo, hi uint64, maxBytes int) ([]Entry, error) {
+			loads++
+			var out []Entry
+			size := 0
+			for _, e := range all[lo-1 : hi-1] {
+				if len(out) > 0 && maxBytes > 0 && size+len(e.Data) > maxBytes {
+					break
+				}
+				size += len(e.Data)
+				out = append(out, e)
+			}
+			return out, nil
+		}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	applied, batches := 0, 0
+	for r.HasReady() {
+		rd := r.Ready()
+		size := 0
+		for _, e := range rd.Committed {
+			size += len(e.Data)
+			if e.Type != EntryMembership && len(e.Data) != len(blob) {
+				t.Fatalf("entry %d has %d bytes", e.Index, len(e.Data))
+			}
+		}
+		if size > 2*(16<<10) {
+			t.Fatalf("a batch of %d bytes", size)
+		}
+		applied += len(rd.Committed)
+		batches++
+		r.Advance(rd)
+		if batches > 10*n {
+			t.Fatal("not making progress")
+		}
+	}
+	if applied != n || batches < 10 || loads == 0 {
+		t.Fatalf("applied %d entries in %d batches, %d loads", applied, batches, loads)
+	}
+}
