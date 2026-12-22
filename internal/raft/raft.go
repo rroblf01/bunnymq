@@ -136,6 +136,7 @@ func New(cfg Config) (*Raft, error) {
 	}
 	r.log.entries = append([]Entry(nil), cfg.Entries...)
 	r.log.dataBytes = dataSize(r.log.entries)
+	r.log.dataFrom = cfg.DataFrom
 	if len(r.log.entries) > 0 && r.log.entries[0].Index != r.log.firstIndex() {
 		return nil, fmt.Errorf("raft: entries start at %d, after a snapshot at %d", r.log.entries[0].Index, r.log.snapIndex())
 	}

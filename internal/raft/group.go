@@ -156,7 +156,7 @@ func StartGroup(cfg GroupConfig) (*Group, error) {
 	}
 	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
 	r, err := New(Config{ID: cfg.Member, ElectionTicks: cfg.ElectionTicks, HeartbeatTicks: cfg.HeartbeatTicks,
-		Rand: rng.Intn, HardState: hs, Snapshot: snap, Entries: ents, Bootstrap: cfg.Bootstrap, MaxLogBytes: cfg.MaxLogBytes,
+		Rand: rng.Intn, HardState: hs, Snapshot: snap, Entries: ents, DataFrom: cfg.Storage.DataFrom(cfg.Group), Bootstrap: cfg.Bootstrap, MaxLogBytes: cfg.MaxLogBytes,
 		LoadEntries: func(lo, hi uint64, maxBytes int) ([]Entry, error) {
 			return cfg.Storage.Entries(cfg.Group, lo, hi, maxBytes)
 		}})

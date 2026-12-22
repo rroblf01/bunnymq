@@ -40,9 +40,12 @@ type Storage struct {
 	// loaded names the groups Load found empty: a group that starts there
 	// is live from its first Save, so the storage keeps none of its
 	// entries in memory.
-	loaded  map[string]bool
-	segMax  map[uint64]map[string]uint64 // segment -> group -> max index
-	maxSize int64
+	loaded map[string]bool
+	// dataFrom is, per group, where the last Load found the entry data
+	// dropped up to (see replayBytes).
+	dataFrom map[string]uint64
+	segMax   map[uint64]map[string]uint64 // segment -> group -> max index
+	maxSize  int64
 
 	flushMu sync.Mutex
 	synced  uint64
@@ -60,6 +63,12 @@ type walGroup struct {
 	// never written (a crash in between).
 	resetAt uint64
 	stash   []Entry
+	// The data of the entries before dataFrom was dropped during replay,
+	// which keeps only the last replayBytes of it; kept is the data the
+	// entries hold. Runs locate what was dropped.
+	dataFrom  uint64
+	stashFrom uint64
+	kept      int
 	// live is set once the group has been loaded: from then on its
 	// entries are kept by the running group, not here, and a new Load
 	// reads them back from the WAL.
@@ -107,7 +116,7 @@ var crcTable = crc32.MakeTable(crc32.Castagnoli)
 // OpenStorage opens (or creates) a node's Raft storage and replays it.
 // With syncWrites false, data is handed to the OS without fsync.
 func OpenStorage(dir string, syncWrites bool) (*Storage, error) {
-	s := &Storage{dir: dir, sync: syncWrites, groups: map[string]*walGroup{}, loaded: map[string]bool{}, segMax: map[uint64]map[string]uint64{}, maxSize: 64 << 20}
+	s := &Storage{dir: dir, sync: syncWrites, groups: map[string]*walGroup{}, loaded: map[string]bool{}, dataFrom: map[string]uint64{}, segMax: map[uint64]map[string]uint64{}, maxSize: 64 << 20}
 	for _, d := range []string{"wal", "snap"} {
 		if err := os.MkdirAll(filepath.Join(dir, d), 0o755); err != nil {
 			return nil, err
@@ -172,13 +181,41 @@ func (s *Storage) group(id string) *walGroup {
 // and drops the entries the snapshot covers.
 func (g *walGroup) settle() {
 	if g.resetAt > 0 && (g.snap == nil || g.snap.Index < g.resetAt) {
+		if g.dataFrom > 0 && len(g.stash) > 0 {
+			g.dataFrom = max(g.dataFrom, g.stash[len(g.stash)-1].Index+1)
+		} else {
+			g.dataFrom = g.stashFrom
+		}
 		g.ents = append(g.stash, g.ents...)
 		g.runs = append(g.stashRuns, g.runs...)
 	}
-	g.resetAt, g.stash, g.stashRuns = 0, nil, nil
+	g.resetAt, g.stash, g.stashRuns, g.stashFrom = 0, nil, nil, 0
 	if g.snap != nil {
 		g.ents = trimTo(g.ents, g.snap.Index)
 		g.trimRuns(g.snap.Index)
+	}
+	g.kept = dataSize(g.ents)
+}
+
+// replayBytes is how much entry data a group keeps in memory while the WAL
+// is replayed: the rest is read back when needed, so restarting with a log
+// far larger than memory is possible.
+const replayBytes = 1 << 20
+
+// trim drops the data of the oldest entries, membership changes excepted,
+// once the group holds more than replayBytes of it.
+func (g *walGroup) trim() {
+	if g.kept <= replayBytes || len(g.ents) == 0 {
+		return
+	}
+	first := g.ents[0].Index
+	for i := int(max(g.dataFrom, first) - first); i < len(g.ents) && g.kept > replayBytes/2; i++ {
+		e := &g.ents[i]
+		if e.Type != EntryMembership {
+			g.kept -= len(e.Data)
+			e.Data = nil
+		}
+		g.dataFrom = e.Index + 1
 	}
 }
 
@@ -259,7 +296,15 @@ func (s *Storage) apply(seg uint64, off int64, body []byte, only string) error {
 			return nil
 		}
 		g.deleted = false
+		truncates := len(g.ents) > 0 && ents[0].Index <= g.ents[len(g.ents)-1].Index
 		g.ents = appendEntries(g.ents, ents)
+		if truncates {
+			g.kept = dataSize(g.ents)
+			g.dataFrom = min(g.dataFrom, ents[0].Index)
+		} else {
+			g.kept += dataSize(ents)
+		}
+		g.trim()
 		g.addRun(ents[0].Index, seg, off)
 		if only == "" {
 			s.noteSeg(seg, id, ents[len(ents)-1].Index)
@@ -269,6 +314,7 @@ func (s *Storage) apply(seg uint64, off int64, body []byte, only string) error {
 		g.deleted = false
 	case recReset:
 		g.resetAt, g.stash, g.ents = d.uvarint(), g.ents, nil
+		g.stashFrom, g.dataFrom, g.kept = g.dataFrom, 0, 0
 		g.stashRuns, g.runs = g.runs, nil
 	case recDelete:
 		*g = walGroup{deleted: true}
@@ -321,12 +367,14 @@ func (s *Storage) Load(id string) (HardState, *Snapshot, []Entry, error) {
 	g := s.groups[id]
 	if g == nil || g.deleted {
 		s.loaded[id] = true
+		s.dataFrom[id] = 0
 		s.mu.Unlock()
 		return HardState{}, nil, nil, nil
 	}
 	if !g.live {
 		hs, snap, ents := g.hs, g.snap, g.ents
-		g.ents, g.live = nil, true
+		s.dataFrom[id] = g.dataFrom
+		g.ents, g.live, g.kept, g.dataFrom = nil, true, 0, 0
 		s.mu.Unlock()
 		return hs, snap, ents, nil
 	}
@@ -456,7 +504,18 @@ func (s *Storage) readEntries(id string, target uint64) ([]Entry, error) {
 		}
 	}
 	s.reading.settle()
+	s.mu.Lock()
+	s.dataFrom[id] = s.reading.dataFrom
+	s.mu.Unlock()
 	return s.reading.ents, nil
+}
+
+// DataFrom returns the index below which the entries the last Load of the
+// group returned have no data: the log reads it back with Entries.
+func (s *Storage) DataFrom(id string) uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.dataFrom[id]
 }
 
 // Save persists a Ready's hard state, snapshot and entries for a group and
@@ -484,7 +543,7 @@ func (s *Storage) Save(id string, hs *HardState, snap *Snapshot, ents []Entry) e
 		delete(s.loaded, id)
 	}
 	if snap != nil {
-		g.snap, g.ents, g.runs = snap, nil, nil
+		g.snap, g.ents, g.runs, g.kept, g.dataFrom = snap, nil, nil, 0, 0
 	}
 	if len(ents) > 0 {
 		if !g.live {

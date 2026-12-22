@@ -1,6 +1,7 @@
 package raft
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"os"
@@ -309,4 +310,68 @@ func TestStorageNewGroupKeepsNoEntries(t *testing.T) {
 	if err != nil || len(es) != 100 {
 		t.Fatalf("reload: %d %v", len(es), err)
 	}
+}
+
+// Replaying a WAL whose log is far larger than memory keeps only the last
+// replayBytes of entry data per group; Entries reads the rest back.
+func TestStorageReplayDropsOldData(t *testing.T) {
+	dir := t.TempDir()
+	s := mustOpen(t, dir)
+	s.maxSize = 1 << 20
+	blob := bytes.Repeat([]byte("x"), 16<<10)
+	const n = 400 // 6.4 MB
+	var want []Entry
+	_ = s.Save("g", &HardState{Term: 1}, nil, []Entry{{Index: 1, Term: 1, Type: EntryMembership, Data: []byte("m")}})
+	for i := uint64(2); i <= n; i += 10 {
+		var batch []Entry
+		for j := i; j < i+10 && j <= n; j++ {
+			batch = append(batch, Entry{Index: j, Term: 1, Data: append([]byte(fmt.Sprintf("%06d", j)), blob...)})
+		}
+		want = append(want, batch...)
+		if err := s.Save("g", nil, nil, batch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = mustOpen(t, dir)
+	defer s.Close()
+	check := func(es []Entry, from uint64) {
+		t.Helper()
+		kept := 0
+		for _, e := range es {
+			kept += len(e.Data)
+			if e.Index < from && e.Type != EntryMembership && e.Data != nil {
+				t.Fatalf("entry %d below %d keeps its data", e.Index, from)
+			}
+			if e.Index >= from && e.Type != EntryMembership && len(e.Data) != 6+len(blob) {
+				t.Fatalf("entry %d from %d lost its data", e.Index, from)
+			}
+		}
+		if kept > replayBytes+len(blob) || from == 0 {
+			t.Fatalf("kept %d bytes, data dropped up to %d", kept, from)
+		}
+	}
+	_, _, es, err := s.Load("g")
+	if err != nil || len(es) != n {
+		t.Fatalf("load: %d entries, %v", len(es), err)
+	}
+	check(es, s.DataFrom("g"))
+	// The dropped data is on disk.
+	got, err := s.Entries("g", 2, n+1, 0)
+	if err != nil || len(got) != n-1 {
+		t.Fatalf("entries: %d %v", len(got), err)
+	}
+	for i, e := range got {
+		if !bytes.Equal(e.Data, want[i].Data) {
+			t.Fatalf("entry %d read back wrong", e.Index)
+		}
+	}
+	// Loaded again by a restarted group.
+	_, _, es, err = s.Load("g")
+	if err != nil || len(es) != n {
+		t.Fatalf("reload: %d entries, %v", len(es), err)
+	}
+	check(es, s.DataFrom("g"))
 }

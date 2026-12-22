@@ -223,6 +223,9 @@ type Config struct {
 	// data of applied entries in memory only up to MaxLogBytes (8 MiB by
 	// default) and reads older ones back for members that lag behind.
 	LoadEntries func(lo, hi uint64, maxBytes int) ([]Entry, error)
+	// DataFrom is the index below which Entries carry no data (it must be
+	// read with LoadEntries); zero when they all do.
+	DataFrom    uint64
 	MaxLogBytes int
 	// Rand returns a number in [0, n), for the election timeout; nil uses
 	// a fixed sequence (tests should pass their own).
