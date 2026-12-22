@@ -183,7 +183,7 @@ func (r *Raft) isVoter() bool { return r.membership.IsVoter(r.id) }
 // Status reports the member's state.
 func (r *Raft) Status() Status {
 	s := Status{ID: r.id, Role: r.role, Term: r.term, Leader: r.lead, Commit: r.log.commit, Applied: r.log.applied,
-		LastIndex: r.log.lastIndex(), Membership: r.membership.clone()}
+		LastIndex: r.log.lastIndex(), LogBytes: r.log.dataBytes, Membership: r.membership.clone()}
 	if r.role == Leader {
 		s.Match = map[string]uint64{}
 		for id, p := range r.prs {

@@ -1,0 +1,24 @@
+# A 3-node BunnyMQ cluster for run.sh, each node in a container whose memory
+# is capped well below the backlog the test puts in a quorum queue.
+x-bunnymq: &bunnymq
+  image: ${BUNNYMQ_IMAGE:-bunnymq:memory-test}
+  environment:
+    RABBITMQ_ERLANG_COOKIE: memorytestcookie
+  volumes:
+    - ../chaos/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+  mem_limit: ${MEM_LIMIT:-256m}
+  memswap_limit: ${MEM_LIMIT:-256m}
+  healthcheck:
+    test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+    interval: 3s
+    timeout: 10s
+    retries: 60
+
+services:
+  b1: {<<: *bunnymq, hostname: n1}
+  b2: {<<: *bunnymq, hostname: n2}
+  b3: {<<: *bunnymq, hostname: n3}
+  driver:
+    build: {context: ., dockerfile: driver.Dockerfile}
+    image: bunnymq-memory-driver
+    profiles: [driver]

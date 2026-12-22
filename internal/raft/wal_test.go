@@ -284,3 +284,29 @@ func TestStorageEntries(t *testing.T) {
 	defer s.Close()
 	check(s, 13, 26, 0, []uint64{13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25})
 }
+
+// A group that starts empty keeps none of its entries in the storage's
+// memory, as one loaded from the WAL does, and still reads them back.
+func TestStorageNewGroupKeepsNoEntries(t *testing.T) {
+	s := mustOpen(t, t.TempDir())
+	if _, _, es, _ := s.Load("g"); len(es) != 0 {
+		t.Fatal(es)
+	}
+	_ = s.Save("g", &HardState{Term: 1}, nil, ents(1, 1, 50))
+	_ = s.Save("g", nil, nil, ents(1, 51, 100))
+	s.mu.Lock()
+	kept := len(s.groups["g"].ents)
+	s.mu.Unlock()
+	if kept != 0 {
+		t.Fatalf("the storage keeps %d entries of a running group", kept)
+	}
+	es, err := s.Entries("g", 1, 101, 0)
+	if err != nil || len(es) != 100 || string(es[99].Data) != "e1-100" {
+		t.Fatalf("entries: %d %v", len(es), err)
+	}
+	// Loaded again, as a group restarted in the same process is.
+	_, _, es, err = s.Load("g")
+	if err != nil || len(es) != 100 {
+		t.Fatalf("reload: %d %v", len(es), err)
+	}
+}

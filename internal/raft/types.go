@@ -247,6 +247,8 @@ type Status struct {
 	Commit    uint64
 	Applied   uint64
 	LastIndex uint64
+	// LogBytes is the entry data the log keeps in memory.
+	LogBytes int
 	// Snapshot is the index of the last snapshot (0 when none).
 	Snapshot   uint64
 	Membership Membership

@@ -215,7 +215,7 @@ Each step is a release, with its own differential tests against a RabbitMQ
 2. **v2.1 — replicated quorum queues**: the `rabbit_fifo`-style state
    machine, member management commands, leader locators, rebalance and
    drain.
-3. **v2.2 — replicated streams**: replicas, the stream coordinator, the
+3. **v2.3 — replicated streams** (v2.2 moved quorum queue backlogs to disk, see [v2.1-quorum-backlog.md](v2.1-quorum-backlog.md)): replicas, the stream coordinator, the
    stream protocol's metadata and consumers on replicas.
 
 ## 5. Testing

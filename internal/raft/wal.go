@@ -30,13 +30,17 @@ type Storage struct {
 	dir  string
 	sync bool
 
-	mu      sync.Mutex
-	f       *os.File
-	seg     uint64
-	size    int64
-	buf     []byte
-	seq     uint64 // records buffered
-	groups  map[string]*walGroup
+	mu     sync.Mutex
+	f      *os.File
+	seg    uint64
+	size   int64
+	buf    []byte
+	seq    uint64 // records buffered
+	groups map[string]*walGroup
+	// loaded names the groups Load found empty: a group that starts there
+	// is live from its first Save, so the storage keeps none of its
+	// entries in memory.
+	loaded  map[string]bool
 	segMax  map[uint64]map[string]uint64 // segment -> group -> max index
 	maxSize int64
 
@@ -103,7 +107,7 @@ var crcTable = crc32.MakeTable(crc32.Castagnoli)
 // OpenStorage opens (or creates) a node's Raft storage and replays it.
 // With syncWrites false, data is handed to the OS without fsync.
 func OpenStorage(dir string, syncWrites bool) (*Storage, error) {
-	s := &Storage{dir: dir, sync: syncWrites, groups: map[string]*walGroup{}, segMax: map[uint64]map[string]uint64{}, maxSize: 64 << 20}
+	s := &Storage{dir: dir, sync: syncWrites, groups: map[string]*walGroup{}, loaded: map[string]bool{}, segMax: map[uint64]map[string]uint64{}, maxSize: 64 << 20}
 	for _, d := range []string{"wal", "snap"} {
 		if err := os.MkdirAll(filepath.Join(dir, d), 0o755); err != nil {
 			return nil, err
@@ -316,6 +320,7 @@ func (s *Storage) Load(id string) (HardState, *Snapshot, []Entry, error) {
 	s.mu.Lock()
 	g := s.groups[id]
 	if g == nil || g.deleted {
+		s.loaded[id] = true
 		s.mu.Unlock()
 		return HardState{}, nil, nil, nil
 	}
@@ -474,6 +479,10 @@ func (s *Storage) Save(id string, hs *HardState, snap *Snapshot, ents []Entry) e
 	s.mu.Lock()
 	g := s.group(id)
 	g.deleted = false
+	if s.loaded[id] {
+		g.live = true
+		delete(s.loaded, id)
+	}
 	if snap != nil {
 		g.snap, g.ents, g.runs = snap, nil, nil
 	}
@@ -684,6 +693,7 @@ func (s *Storage) Compact(id string, snap *Snapshot) error {
 func (s *Storage) Delete(id string) error {
 	s.mu.Lock()
 	s.groups[id] = &walGroup{deleted: true}
+	delete(s.loaded, id)
 	s.record(recDelete, id, func(b []byte) []byte { return b })
 	target := s.seq
 	s.mu.Unlock()

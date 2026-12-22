@@ -139,3 +139,18 @@ test/chaos/run.sh                        # builds bunnymq:chaos-test
 KEEP=1 test/chaos/run.sh                 # leaves the cluster up if a check fails
 BUNNYMQ_IMAGE=my:tag test/chaos/run.sh   # an existing image
 ```
+
+## Memory test
+
+`../memory/run.sh` runs a 3-node BunnyMQ cluster whose nodes may use 256 MiB
+each (`MEM_LIMIT`) and puts a backlog of 100000 messages of 10 KiB (about
+1 GiB, `TOTAL`) in a quorum queue, with confirms. Halfway through it kills a
+node, which has to catch up on the rest when it comes back; before the
+backlog is consumed it kills the queue's leader. Every message must come
+back with its body, no node may run out of memory, and it prints each
+node's peak memory.
+
+```sh
+test/memory/run.sh                       # builds bunnymq:memory-test
+KEEP=1 TOTAL=20000 test/memory/run.sh    # smaller; leaves the cluster up if a check fails
+```

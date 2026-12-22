@@ -738,13 +738,16 @@ node (`540 NOT_IMPLEMENTED`), stream replication, `x-queue-leader-locator`
 (classic queues are always local to the declaring node, quorum queue
 leaders start on it), non-voting (`promotable`) quorum queue members,
 `reset` and `force_reset`, and aggregated shovel and federation status
-(each node reports the links it runs). Every quorum queue member keeps its
-messages in memory as well as on disk: a quorum queue does not page its
-backlog the way a classic queue does.
+(each node reports the links it runs).
+
+A quorum queue pages its backlog out of memory on every member, as a
+classic queue does: each member keeps at most 2048 ready messages (8 MiB of
+bodies) in memory, and its Raft log and snapshots are on disk, read and sent
+to a member that falls behind in 1 MiB chunks.
 
 ## Not implemented
 
-- Stream replication (planned for v2.2), classic queue mirroring, and
+- Stream replication (planned for v2.3), classic queue mirroring, and
   clusters with RabbitMQ nodes.
 - Static shovels and AMQP 1.0 shovels.
 - Arbitrary RabbitMQ plugins (the delayed message, consistent hash and event
