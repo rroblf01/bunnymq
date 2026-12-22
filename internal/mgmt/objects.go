@@ -350,6 +350,9 @@ func (s *Server) queueJSON(v *broker.VHost, q *broker.Queue) map[string]any {
 			"leader": node, "members": []string{node}, "online": []string{node},
 			"readers": map[string]any{node: info.Consumers},
 		}
+		if leader, members, online, ok := q.ReplicaNodes(); ok {
+			streamFields["leader"], streamFields["members"], streamFields["online"] = leader, members, online
+		}
 		if log := q.StreamLog(); log != nil {
 			streamFields["segments"] = log.Segments()
 			if ts := log.FirstTimestamp(); ts > 0 {
@@ -376,6 +379,9 @@ func (s *Server) queueJSON(v *broker.VHost, q *broker.Queue) map[string]any {
 			node = leader
 		}
 		streamFields = map[string]any{"leader": leader, "members": members, "online": online}
+	}
+	if leader, _, _, ok := q.ReplicaNodes(); ok && leader != "" {
+		node = leader
 	}
 	if !q.Running() {
 		// Its node is down.

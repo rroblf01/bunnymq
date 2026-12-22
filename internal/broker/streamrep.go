@@ -462,6 +462,25 @@ func (sg *streamGroup) leaderNode() string {
 	return sg.q.Home
 }
 
+// ReplicaNodes returns a replicated stream's leader, its replicas and those
+// of them that are running; ok is false for any other queue.
+func (q *Queue) ReplicaNodes() (leader string, members, online []string, ok bool) {
+	if q.stream == nil || q.stream.rep == nil {
+		return "", nil, nil, false
+	}
+	sg := q.stream.rep
+	leader = sg.leaderNode()
+	members = sg.memberList()
+	slices.Sort(members)
+	r := sg.b.remoteLink()
+	for _, m := range members {
+		if m == sg.b.self() || r != nil && r.p.Connected(m) {
+			online = append(online, m)
+		}
+	}
+	return leader, members, online, true
+}
+
 // available reports whether publishes can be accepted: a member needs a
 // leader that is known.
 func (sg *streamGroup) available() bool { return sg.leaderNode() != "" }

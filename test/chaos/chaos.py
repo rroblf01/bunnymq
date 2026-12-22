@@ -8,6 +8,9 @@ and the checks run:
 
 - every confirmed message was consumed (none lost), and nothing was consumed
   that was never published;
+- the same of a replicated stream, read in full from every node: each holds
+  every confirmed message, none that was never published, and all three
+  return the same messages at the same offsets;
 - every exchange whose declare succeeded exists on every node, and the nodes
   agree on the exchanges, queues and quorum queue members.
 
@@ -28,10 +31,12 @@ import pika
 OUT = "/out"
 NODES = ["c1", "c2", "c3"]
 QUEUES = {"qq": {"x-queue-type": "quorum"}, "cq": {}}
+STREAM = "st"  # a stream is not drained: it is read in full at the end
+ALL = dict(QUEUES, **{STREAM: {"x-queue-type": "stream"}})
 stop = threading.Event()
 lock = threading.Lock()
-published = {q: set() for q in QUEUES}  # attempted
-confirmed = {q: set() for q in QUEUES}
+published = {q: set() for q in ALL}  # attempted
+confirmed = {q: set() for q in ALL}
 received = {q: [] for q in QUEUES}
 declared = set()
 counters = {"publish_errors": 0, "consumer_restarts": 0, "declare_errors": 0}
@@ -65,7 +70,7 @@ def setup():
         try:
             conn = connect("c1")
             ch = conn.channel()
-            for q, args in QUEUES.items():
+            for q, args in ALL.items():
                 ch.queue_declare(q, durable=True, arguments=args)
             conn.close()
             return
@@ -86,7 +91,7 @@ def publisher(pid):
             ch = conn.channel()
             ch.confirm_delivery()
             while not stop.is_set():
-                q = rnd.choice(list(QUEUES))
+                q = rnd.choice(list(ALL))
                 seq += 1
                 body = f"{pid}-{seq}"
                 size = 65536 if rnd.random() < 0.01 else 100
@@ -150,6 +155,71 @@ def consumer(q, drained):
                 pass
 
 
+def read_stream(node):
+    """The whole stream as one node serves it: (offset, body id) in order."""
+    out = []
+    conn = connect(node)
+    try:
+        ch = conn.channel()
+        ch.basic_qos(prefetch_count=200)
+        for method, props, body in ch.consume(STREAM, arguments={"x-stream-offset": "first"},
+                                              inactivity_timeout=20):
+            if method is None:
+                break
+            out.append((props.headers["x-stream-offset"], body.split(b" ", 1)[0].decode()))
+            ch.basic_ack(method.delivery_tag)
+    finally:
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+    return out
+
+
+def check_stream(res):
+    """Every node holds every confirmed message, alike."""
+    deadline = time.time() + 300
+    reads, problem = {}, "not read"
+    while time.time() < deadline:
+        reads = {}
+        try:
+            for node in NODES:
+                reads[node] = read_stream(node)
+        except Exception as e:  # noqa: BLE001
+            problem = f"reading: {e!r}"
+            time.sleep(10)
+            continue
+        first = reads[NODES[0]]
+        with lock:
+            confirmed_ids = set(confirmed[STREAM])
+        have = {b for _, b in first}
+        if any(r != first for r in reads.values()):
+            problem = "the nodes return different messages: " + ", ".join(
+                f"{n}={len(r)}" for n, r in reads.items())
+        elif confirmed_ids - have:
+            problem = f"{len(confirmed_ids - have)} confirmed messages missing"
+        else:
+            problem = ""
+            break
+        time.sleep(10)
+    with lock:
+        confirmed_ids, attempted = set(confirmed[STREAM]), set(published[STREAM])
+    first = reads.get(NODES[0], [])
+    have = {b for _, b in first}
+    offsets = [o for o, _ in first]
+    r = {"published": len(attempted), "confirmed": len(confirmed_ids), "stored": len(first),
+         "distinct": len(have), "lost_count": len(confirmed_ids - have),
+         "lost": sorted(confirmed_ids - have)[:20], "phantom": sorted(have - attempted)[:20],
+         "nodes": {n: len(v) for n, v in reads.items()}}
+    res[STREAM] = r
+    if problem:
+        res["failures"].append(f"{STREAM}: {problem}")
+    if have - attempted:
+        res["failures"].append(f"{STREAM}: {len(have - attempted)} messages never published")
+    if offsets != sorted(offsets) or len(set(offsets)) != len(offsets):
+        res["failures"].append(f"{STREAM}: offsets are not increasing")
+
+
 def declarer():
     rnd = random.Random(7)
     n = 0
@@ -175,7 +245,8 @@ def cluster_view():
         queues = {q["name"]: q for q in api(node, "/queues/%2F")}
         views[node] = {"exchanges": exchanges, "queues": sorted(queues),
                        "qq_members": sorted(queues.get("qq", {}).get("members", [])),
-                       "qq_online": sorted(queues.get("qq", {}).get("online", []))}
+                       "qq_online": sorted(queues.get("qq", {}).get("online", [])),
+                       "st_members": sorted(queues.get(STREAM, {}).get("members", []))}
     return views
 
 
@@ -202,6 +273,7 @@ def main():
         if not ev.is_set():
             log(f"{q} not drained")
     res = {"counters": counters, "failures": []}
+    check_stream(res)
     with lock:
         for q in QUEUES:
             got = set(received[q])
