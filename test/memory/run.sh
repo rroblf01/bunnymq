@@ -27,13 +27,13 @@ step() { echo "$(date +%T) $*"; }
 driver() { $C --profile driver run --rm -T driver "$@"; }
 node() { echo "$P-b$1-1"; }
 peak=$(mktemp)
-# The highest memory each node has used, sampled every second (a node's
-# cgroup and its memory.peak are new when it restarts).
+# The memory each node uses (without the page cache), sampled all along.
 (while :; do
-    for n in 1 2 3; do
-        m=$(docker exec "$(node $n)" cat /sys/fs/cgroup/memory.peak 2>/dev/null) && echo "n$n $m"
-    done
-    sleep 1
+    docker stats --no-stream --format '{{.Name}} {{.MemUsage}}' 2>/dev/null |
+        awk -v p="$P" 'index($1, p "-b") == 1 {
+            split($2, u, "/"); v = u[1]; m = 1
+            if (v ~ /GiB/) m = 1073741824; else if (v ~ /MiB/) m = 1048576; else if (v ~ /KiB/) m = 1024
+            sub(/[A-Za-z]+/, "", v); printf "n%s %d\n", substr($1, length(p) + 3, 1), v * m }'
 done >"$peak") &
 sampler=$!
 fail() {
@@ -59,7 +59,7 @@ step "starting n3"; docker start "$(node 3)" >/dev/null
 step "waiting for n3 to catch up"
 i=0
 until docker exec "$(node 3)" rabbitmq-queues quorum_status qq --formatter json 2>/dev/null |
-    python3 -c 'import json,sys; r=json.load(sys.stdin); c={x["Commit Index"] for x in r if x["Commit Index"] != ""}; m={x["Membership"] for x in r}; sys.exit(not (len(r) == 3 and len(c) == 1 and m <= {"voter"}))'; do
+    python3 -c 'import json,sys; r=json.load(sys.stdin); c={x["Commit Index"] for x in r if x["Commit Index"] != ""}; m={x["Membership"] for x in r}; sys.exit(not (len(r) == 3 and len(c) == 1 and m <= {"voter"}))' 2>/dev/null; do
     i=$((i + 1)); [ $i -lt 300 ] || fail "n3 did not catch up"
     sleep 2
 done
