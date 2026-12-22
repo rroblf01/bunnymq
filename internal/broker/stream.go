@@ -214,6 +214,9 @@ func streamRetention(o QueueOptions) store.StreamRetention {
 type streamQueue struct {
 	q   *Queue
 	log *store.StreamLog
+	// rep is set when the stream is replicated: publishes go through its
+	// Raft group, and the log is written by the group's state machine.
+	rep *streamGroup
 
 	mu      sync.Mutex
 	readers map[*Consumer]*streamConsumer
@@ -240,6 +243,9 @@ func openStream(q *Queue) (*streamQueue, error) {
 
 // append stores a published message; d is released once it is on disk.
 func (s *streamQueue) append(e model.Entry, d *durability) (bool, *Error) {
+	if s.rep != nil {
+		return s.appendReplicated(e, d)
+	}
 	var done func()
 	if d != nil {
 		d.add()
@@ -269,6 +275,45 @@ func (s *streamQueue) append(e model.Entry, d *durability) (bool, *Error) {
 	s.q.mu.Lock()
 	s.q.stats.Publish++
 	s.q.mu.Unlock()
+	return true, nil
+}
+
+// streamMessage returns the message as the stream stores it and its filter
+// value.
+func streamMessage(e model.Entry) (*model.Message, string) {
+	// RabbitMQ reads the value as an x-header: the message annotation of an
+	// AMQP 1.0 message, a header of any other.
+	var filter string
+	if a := e.Message.AMQP10; a != nil {
+		filter = a.StreamFilter
+	} else {
+		filter, _ = e.Message.Properties.Headers["x-stream-filter-value"].(string)
+	}
+	// RabbitMQ stores the AMQP 1.0 form, whose header says the message is
+	// not durable: read back over AMQP 0-9-1 it has delivery mode 1.
+	msg := e.Message
+	if msg.AMQP10 == nil && msg.Properties.DeliveryMode == 0 {
+		msg = msg.Clone()
+		msg.Properties.DeliveryMode = 1
+	}
+	return msg, filter
+}
+
+// appendReplicated proposes a published message to the stream's group; d is
+// released once the entry commits, or rejected if it cannot.
+func (s *streamQueue) appendReplicated(e model.Entry, d *durability) (bool, *Error) {
+	msg, filter := streamMessage(e)
+	if d != nil {
+		d.add()
+	}
+	s.rep.publish(&streamPub{msg: msg, filter: filter, done: func(out byte, err error) {
+		if d != nil {
+			if err != nil || out == store.ItemRejected {
+				d.reject()
+			}
+			d.release()
+		}
+	}})
 	return true, nil
 }
 
@@ -415,6 +460,9 @@ func (s *streamQueue) close() error {
 	for _, sc := range readers {
 		close(sc.stop)
 	}
+	if s.rep != nil {
+		s.rep.close(false)
+	}
 	err := s.log.Close()
 	for _, sc := range readers {
 		<-sc.done
@@ -426,6 +474,19 @@ func (s *streamQueue) close() error {
 func (s *streamQueue) count() int {
 	_, _, n := s.log.Bounds()
 	return int(n)
+}
+
+// StoreStreamOffset stores a consumer's offset in the stream, replicated to
+// its replicas when it has them.
+func (q *Queue) StoreStreamOffset(ref string, offset uint64) error {
+	if q.stream == nil {
+		return errf(CodeNotFound, "no stream '%s' in vhost '%s'", q.Name, q.VHost.Name)
+	}
+	if rep := q.stream.rep; rep != nil {
+		rep.publish(&streamPub{offset: true, ref: ref, seq: offset})
+		return nil
+	}
+	return q.stream.log.StoreOffset(ref, offset)
 }
 
 // IsStream reports whether the queue is a stream.
@@ -443,9 +504,24 @@ func (q *Queue) StreamLog() *store.StreamLog {
 // named publisher (ref not empty) is deduplicated: dup reports a message
 // dropped because its sequence is not above the publisher's last one (done
 // is then not called).
-func (q *Queue) PublishStream(m *model.Message, filter, ref string, seq uint64, done func()) (dup bool, err *Error) {
+func (q *Queue) PublishStream(m *model.Message, filter, ref string, seq uint64, done func(), fail func()) (dup bool, err *Error) {
 	if q.stream == nil {
 		return false, errf(CodeNotFound, "no stream '%s' in vhost '%s'", q.Name, q.VHost.Name)
+	}
+	if rep := q.stream.rep; rep != nil {
+		// Whether it is a duplicate is known once the entry commits; a
+		// duplicate is confirmed as well, as RabbitMQ does.
+		rep.publish(&streamPub{msg: m, filter: filter, ref: ref, seq: seq, done: func(out byte, err error) {
+			switch {
+			case err != nil || out == store.ItemRejected:
+				if fail != nil {
+					fail()
+				}
+			case done != nil:
+				done()
+			}
+		}})
+		return false, nil
 	}
 	dup, serr := q.stream.log.AppendFrom(m, filter, ref, seq, done)
 	if serr != nil {

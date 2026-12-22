@@ -87,8 +87,17 @@ func (b *Broker) runningNodes() []string {
 // leads it, then other running nodes, as many as x-quorum-initial-group-size
 // asks (RabbitMQ's default of 3 otherwise).
 func (b *Broker) quorumMembers(args model.Table) []string {
+	return b.groupMembers(args, "x-quorum-initial-group-size")
+}
+
+// streamMembers picks the replicas of a new stream, by x-initial-cluster-size.
+func (b *Broker) streamMembers(args model.Table) []string {
+	return b.groupMembers(args, "x-initial-cluster-size")
+}
+
+func (b *Broker) groupMembers(args model.Table, sizeArg string) []string {
 	size := qqDefaultSize
-	if n, ok := wholeNumber(args["x-quorum-initial-group-size"]); ok && n > 0 {
+	if n, ok := wholeNumber(args[sizeArg]); ok && n > 0 {
 		size = int(n)
 	}
 	nodes := b.runningNodes()

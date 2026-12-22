@@ -67,6 +67,24 @@ func (n *fakeNet) cut(node string) {
 	}
 }
 
+// heal reconnects a node cut off, and tells everyone.
+func (n *fakeNet) heal(node string) {
+	n.mu.Lock()
+	delete(n.down, node)
+	var others []*fakePeer
+	for name, p := range n.peers {
+		if name != node {
+			others = append(others, p)
+		}
+	}
+	back := n.peers[node]
+	n.mu.Unlock()
+	for _, p := range others {
+		p.notify(node, true)
+		back.notify(p.node, true)
+	}
+}
+
 func (p *fakePeer) notify(node string, up bool) {
 	p.mu.Lock()
 	fns := slices.Clone(p.onPeer)

@@ -47,6 +47,7 @@ func (r *remote) handleQuorum() {
 	r.p.HandleCall(mQQStatus, r.onQQStatus)
 	r.p.HandleCall(mQQMembership, r.onQQMembership)
 	r.p.HandleCall(mQQTransfer, r.onQQTransfer)
+	r.p.HandleCall(mStreamPub, r.onStreamPub)
 }
 
 // quorumQueue finds a replicated quorum queue.

@@ -60,6 +60,8 @@ type Node struct {
 	groups map[string]*raft.Group
 	// streams are the snapshot images being sent, by group and member.
 	streams map[string]uint64
+	// openers are the groups' sources of snapshot images (see GroupSpec).
+	openers map[string]func(path string) (SnapshotFile, error)
 
 	stop   chan struct{}
 	formed chan struct{}
@@ -150,6 +152,27 @@ type GroupSpec struct {
 	Members       []string
 	SnapshotAfter func() uint64
 	OnStatus      func(raft.Status)
+	// OpenSnapshot, when set, opens the image to send for a snapshot whose
+	// file is at path: a group whose snapshot is a small description of
+	// files it keeps elsewhere sends those instead (a replicated stream).
+	OpenSnapshot func(path string) (SnapshotFile, error)
+}
+
+// SnapshotFile is a snapshot image to send: the bytes at any offset.
+type SnapshotFile interface {
+	io.ReaderAt
+	io.Closer
+	Size() int64
+}
+
+type osSnapshotFile struct{ *os.File }
+
+func (f osSnapshotFile) Size() int64 {
+	st, err := f.Stat()
+	if err != nil {
+		return 0
+	}
+	return st.Size()
 }
 
 // StartGroup starts this node's member of a group, from its stored state or
@@ -164,6 +187,14 @@ func (n *Node) StartGroup(spec GroupSpec) (*raft.Group, error) {
 	var boot *raft.Membership
 	if len(spec.Members) > 0 {
 		boot = &raft.Membership{Voters: spec.Members}
+	}
+	if spec.OpenSnapshot != nil {
+		n.mu.Lock()
+		if n.openers == nil {
+			n.openers = map[string]func(string) (SnapshotFile, error){}
+		}
+		n.openers[spec.ID] = spec.OpenSnapshot
+		n.mu.Unlock()
 	}
 	g, err := raft.StartGroup(raft.GroupConfig{Group: spec.ID, Member: n.self, Storage: n.cfg.Storage,
 		StateMachine: spec.StateMachine, Send: n.sendRaft, Tick: n.cfg.Tick, ElectionTicks: n.cfg.ElectionTicks,
@@ -190,6 +221,7 @@ func (n *Node) StopGroup(id string, remove bool) {
 	n.mu.Lock()
 	g := n.groups[id]
 	delete(n.groups, id)
+	delete(n.openers, id)
 	n.mu.Unlock()
 	if g != nil {
 		g.Stop()
@@ -629,11 +661,24 @@ func (n *Node) streamSnapshot(group string, m raft.Message) {
 }
 
 func (n *Node) sendSnapshotFile(group string, m raft.Message, current func() bool) error {
-	f, err := os.Open(m.Snapshot.File)
-	if err != nil {
-		return err
+	n.mu.Lock()
+	open := n.openers[group]
+	n.mu.Unlock()
+	var f SnapshotFile
+	if open != nil {
+		var err error
+		if f, err = open(m.Snapshot.File); err != nil {
+			return err
+		}
+	} else {
+		file, err := os.Open(m.Snapshot.File)
+		if err != nil {
+			return err
+		}
+		f = osSnapshotFile{file}
 	}
 	defer f.Close()
+	size := f.Size()
 	head := m
 	snap := *m.Snapshot
 	snap.File, snap.Data = "", nil
@@ -642,11 +687,11 @@ func (n *Node) sendSnapshotFile(group string, m raft.Message, current func() boo
 	buf := make([]byte, snapChunk)
 	var off uint64
 	for {
-		k, rerr := io.ReadFull(f, buf)
-		last := rerr == io.EOF || rerr == io.ErrUnexpectedEOF
-		if rerr != nil && !last {
+		k, rerr := f.ReadAt(buf[:min(int64(len(buf)), size-int64(off))], int64(off))
+		if rerr != nil && rerr != io.EOF {
 			return rerr
 		}
+		last := int64(off)+int64(k) >= size
 		req := binary.AppendUvarint(nil, uint64(len(group)))
 		req = append(req, group...)
 		req = binary.AppendUvarint(req, uint64(len(hdr)))

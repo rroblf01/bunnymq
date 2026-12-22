@@ -416,8 +416,13 @@ func (v *VHost) declareQueue(actor, name string, passive, durable, exclusive, au
 		}
 	}
 	var members []string
-	if strArg(args["x-queue-type"]) == "quorum" && v.broker.groupHost() != nil {
-		members = v.broker.quorumMembers(args)
+	if v.broker.groupHost() != nil {
+		switch strArg(args["x-queue-type"]) {
+		case "quorum":
+			members = v.broker.quorumMembers(args)
+		case "stream":
+			members = v.broker.streamMembers(args)
+		}
 	}
 	err := v.broker.exec(&command{Op: opQueueDeclare, Actor: actor, VHost: v.Name, Name: name,
 		Durable: durable, Exclusive: exclusive, AutoDelete: autoDelete, Args: wireTable{args},
@@ -471,8 +476,13 @@ func applyQueueDeclare(b *Broker, c *command) error {
 	v.mu.Unlock()
 	var q *Queue
 	var qerr *Error
-	if len(c.Members) > 0 {
+	isStream := strArg(args["x-queue-type"]) == "stream"
+	member := slices.Contains(c.Members, b.self())
+	if len(c.Members) > 0 && !isStream {
 		q = newQuorumFront(v, name, c, args)
+	} else if len(c.Members) > 0 && member {
+		// A replica of a stream keeps its own log.
+		q, qerr = newQueueInc(v, name, c.Inc, c.Durable, c.Exclusive, c.AutoDelete, args, c.Owner)
 	} else if r := b.remoteLink(); r != nil && c.Home != "" && c.Home != b.self() {
 		q = newRemoteQueue(v, r, name, c.Home, c.Durable, c.Exclusive, c.AutoDelete, args, c.Owner)
 		q.Inc = c.Inc
@@ -488,7 +498,15 @@ func applyQueueDeclare(b *Broker, c *command) error {
 			if initial == nil {
 				initial = c.Members
 			}
-			newQuorum(b, q, c.Members, initial, c.Origin == b.self() && c.Home == b.self())
+			switch {
+			case !isStream:
+				newQuorum(b, q, c.Members, initial, c.Origin == b.self() && c.Home == b.self())
+			case member && q.stream != nil:
+				q.replicatedStream = true
+				newStreamGroup(b, q, c.Members, initial, c.Origin == b.self() && c.Home == b.self())
+			default:
+				q.replicatedStream = true // a node that is not a replica
+			}
 		}
 	}
 	v.mu.Lock()
@@ -573,6 +591,9 @@ func (v *VHost) removeQueue(actor, name string) bool {
 		q.mu.Unlock()
 		q.qq.close(true)
 	} else {
+		if q.stream != nil && q.stream.rep != nil {
+			q.stream.rep.close(true)
+		}
 		q.Close()
 	}
 	v.mu.RLock()

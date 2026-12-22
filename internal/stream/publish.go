@@ -102,7 +102,8 @@ func (c *conn) publish(version uint16, r *reader) {
 		// Only the raw message is stored: it is parsed when read, by readers
 		// that need its fields.
 		msg := &model.Message{RoutingKey: p.stream, AMQP10: &model.AMQP10{Raw: raw, Priority: -1, TTL: -1}}
-		dup, err := p.q.PublishStream(msg, filter, p.ref, seq, func() { c.confirm(id, seq) })
+		dup, err := p.q.PublishStream(msg, filter, p.ref, seq, func() { c.confirm(id, seq) },
+			func() { c.publishFailed(id, seq) })
 		switch {
 		case err != nil:
 			p.errored.Add(1)
@@ -124,6 +125,17 @@ func (c *conn) publish(version uint16, r *reader) {
 		}
 		c.send(w.bytesOut())
 	}
+}
+
+// publishFailed tells a publisher that a message it published could not be
+// written (a replicated stream that lost its majority).
+func (c *conn) publishFailed(id uint8, seq uint64) {
+	w := newFrame(cmdPublishError, 1)
+	w.u8(id)
+	w.u32(1)
+	w.u64(seq)
+	w.u16(codeStreamNotAvailable)
+	c.send(w.bytesOut())
 }
 
 // confirm queues a publishing id for the next PublishConfirm.
@@ -181,7 +193,7 @@ func (c *conn) storeOffset(r *reader) {
 	if !ok || !c.allowed("queue", name, "read") {
 		return
 	}
-	_ = q.StreamLog().StoreOffset(ref, offset)
+	_ = q.StoreStreamOffset(ref, offset)
 }
 
 func (c *conn) queryOffset(corr uint32, r *reader) {

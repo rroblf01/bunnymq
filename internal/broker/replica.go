@@ -115,6 +115,8 @@ func (v *VHost) clusterImage() clusterVHost {
 		var members, initial []string
 		if q.qq != nil {
 			members, initial = q.qq.memberList(), q.qq.initial
+		} else if q.stream != nil && q.stream.rep != nil {
+			members, initial = q.stream.rep.memberList(), q.stream.rep.initial
 		}
 		cv.Queues = append(cv.Queues, clusterQueue{Name: q.Name, Durable: q.Durable, Exclusive: q.Exclusive,
 			AutoDelete: q.AutoDelete, Args: wireTable{q.Args}, Owner: owner, Kind: q.Kind, Home: home, Inc: q.Inc,
@@ -261,8 +263,8 @@ func (v *VHost) restoreImage(actor string, cv clusterVHost) error {
 	for _, q := range v.Queues() {
 		cq, ok := queues[q.Name]
 		if ok && cq.Durable == q.Durable && cq.Exclusive == q.Exclusive && cq.AutoDelete == q.AutoDelete &&
-			sameTable(cq.Args.T, q.Args) && cq.Inc == q.Inc && (len(cq.Members) > 0) == (q.qq != nil) &&
-			(q.qq != nil || v.broker.homedHere(cq.Home) == (q.remote == nil)) {
+			sameTable(cq.Args.T, q.Args) && cq.Inc == q.Inc && (len(cq.Members) > 0) == (q.qq != nil || q.replicatedStream) &&
+			(q.qq != nil || q.replicatedStream || v.broker.homedHere(cq.Home) == (q.remote == nil)) {
 			q.mu.Lock()
 			q.Owner = cq.Owner
 			q.Home = cq.Home

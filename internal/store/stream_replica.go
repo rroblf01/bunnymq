@@ -53,6 +53,9 @@ const (
 	ItemRejected byte = 2 // too large for a record
 )
 
+// Dir returns the log's directory.
+func (l *StreamLog) Dir() string { return l.dir }
+
 // LastRaftIndex returns the index of the last Raft entry the log holds.
 func (l *StreamLog) LastRaftIndex() uint64 {
 	l.mu.Lock()

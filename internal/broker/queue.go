@@ -118,6 +118,9 @@ type Queue struct {
 	// for a queue without x-max-priority), like rabbit_priority_queue.
 	levels []fifo
 	readyN int
+	// replicatedStream is set for a stream with replicas, whether or not
+	// this node is one (see streamGroup).
+	replicatedStream bool
 	// stream is set for a stream queue: messages go to its log instead.
 	stream    *streamQueue
 	unacked   map[uint64]model.Entry

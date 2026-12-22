@@ -3,6 +3,8 @@ package broker
 import (
 	"context"
 	"fmt"
+	"io"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -83,6 +85,22 @@ func (c *fakeCluster) startGroup(node string, spec cluster.GroupSpec) (*raft.Gro
 			for _, m := range msgs {
 				if !c.linked(node, m.To) {
 					continue
+				}
+				if m.Type == raft.MsgSnap && m.Snapshot != nil && m.Snapshot.File != "" && spec.OpenSnapshot != nil {
+					// As the node sends it: the image the group makes of
+					// the snapshot, in a file of the receiver's.
+					src, err := spec.OpenSnapshot(m.Snapshot.File)
+					if err != nil {
+						continue
+					}
+					img := filepath.Join(c.t.TempDir(), "image")
+					out, _ := os.Create(img)
+					_, _ = io.Copy(out, io.NewSectionReader(src, 0, src.Size()))
+					out.Close()
+					src.Close()
+					snap := *m.Snapshot
+					snap.File = img
+					m.Snapshot = &snap
 				}
 				c.gmu.Lock()
 				to := c.groups[m.To][group]
