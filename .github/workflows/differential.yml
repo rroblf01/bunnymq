@@ -43,7 +43,17 @@ jobs:
       - name: Start BunnyMQ and RabbitMQ 4.x
         run: $COMPOSE up -d --build bunnymq rabbitmq rabbitmq-delayed
       - name: ${{ matrix.suite }} differential
-        run: $COMPOSE run --rm ${{ matrix.suite }}-diff
+        shell: bash
+        run: |
+          set +e
+          $COMPOSE run --rm ${{ matrix.suite }}-diff 2>&1 | tee diff.log
+          rc=${PIPESTATUS[0]}
+          if [ $rc -ne 0 ]; then
+            # Annotations can be read without signing in to GitHub.
+            msg=$(grep -E -A1 '^MISMATCH|Traceback|Error|mismatch|exception' diff.log | cut -c1-700 | head -40 | sed 's/%/%25/g' | awk 'BEGIN{ORS="%0A"}{print}')
+            echo "::error title=${{ matrix.suite }} exit $rc::$msg"
+          fi
+          exit $rc
       - name: Logs
         if: failure()
         run: |

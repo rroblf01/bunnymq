@@ -20,7 +20,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Cluster differential against RabbitMQ
-        run: test/cluster/run.sh
+        shell: bash
+        run: |
+          set +e
+          test/cluster/run.sh 2>&1 | tee cluster.log
+          rc=${PIPESTATUS[0]}
+          if [ $rc -ne 0 ]; then
+            # Annotations can be read without signing in to GitHub.
+            msg=$( (tail -30 cluster.log; for f in test/cluster/out/*; do [ -f "$f" ] && echo "== $f" && tail -5 "$f"; done) 2>/dev/null | cut -c1-500 | head -80 | sed 's/%/%25/g' | awk 'BEGIN{ORS="%0A"}{print}')
+            echo "::error title=cluster diff exit $rc::$msg"
+          fi
+          exit $rc
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
