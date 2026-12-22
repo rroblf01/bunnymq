@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- The CI compares BunnyMQ with RabbitMQ before anything is published. The
+  `differential` (all 15 suites), `compat` (all 8 client suites and the
+  drop-in) and new `cluster` (cluster comparison and chaos test) workflows
+  run on every pull request to `main`, weekly and on demand, and
+  `release.yml` runs them first: a tag publishes an image only if they pass.
+  The chaos test reports a failure without blocking the release until it has
+  proved stable on GitHub's runners. A failed job uploads its container logs.
+- The stream retention scenario of the differential test is retried: the
+  number of messages RabbitMQ keeps varies from run to run.
+
 ## v2.3.0
 
 ### Added

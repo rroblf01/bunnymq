@@ -9,7 +9,17 @@ permissions:
   packages: write
 
 jobs:
+  # An image is published only if the tag passes the comparison with RabbitMQ,
+  # the client suites and the cluster tests.
+  differential:
+    uses: ./.github/workflows/differential.yml
+  compat:
+    uses: ./.github/workflows/compat.yml
+  cluster:
+    uses: ./.github/workflows/cluster.yml
+
   image:
+    needs: [differential, compat, cluster]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

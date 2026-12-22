@@ -1,0 +1,44 @@
+name: cluster
+
+# Three-node clusters: BunnyMQ against RabbitMQ, and under faults.
+# release.yml calls it, so an image is not published unless it passes.
+on:
+  workflow_call:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "0 6 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  diff:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cluster differential against RabbitMQ
+        run: test/cluster/run.sh
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: cluster-diff-out
+          path: test/cluster/out
+
+  # Chaos depends on timing and on the runner's resources: it reports a
+  # failure without blocking a release until it has proved stable here.
+  chaos:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Partitions, pauses, kill -9 and lost majority
+        run: test/chaos/run.sh
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: chaos-out
+          path: test/chaos/out
