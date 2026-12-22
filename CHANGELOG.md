@@ -1,5 +1,45 @@
 # Changelog
 
+## v2.2.0
+
+### Changed
+
+- A quorum queue no longer keeps its backlog in memory. Every member keeps
+  at most 2048 ready messages (8 MiB of bodies) and pages the rest to disk,
+  as a classic queue does, so a backlog larger than memory is possible. The
+  leader's queue pages as well, and is rebuilt from the paged messages after
+  a failover.
+- Raft snapshots of a quorum queue are written to a file and sent to a
+  member that falls behind in 1 MiB chunks, instead of being built whole in
+  memory.
+- A Raft group keeps in memory at most 8 MiB of entry data (a leader waits
+  for its followers up to four times that): the rest is read back from the
+  write-ahead log when needed.
+- A leader keeps at most 8 MiB of entry data in flight to each follower
+  (it was only limited by count, to 256 appends of 1 MiB).
+
+### Fixed
+
+- A new Raft group kept a copy of every entry in the storage's memory until
+  its next snapshot, so a quorum queue's backlog still grew the heap on
+  every member.
+- A member restarting with a large log loaded all of it, data included,
+  while replaying the write-ahead log, and asked for all of its committed
+  entries at once; with a backlog larger than memory it was killed before it
+  could rejoin the cluster. Replay keeps one megabyte of data per group and
+  committed entries are applied in batches.
+- A leader catching up a follower on a large log ran out of memory (see the
+  in-flight limit above).
+
+### Added
+
+- `test/memory`: three nodes limited to 256 MiB each take a quorum queue
+  backlog of 1 GiB while one node is killed, and the leader is killed before
+  the backlog is consumed; every message must come back intact and no node
+  may run out of memory. The nodes peak at 130 to 160 MiB.
+- Raft group status reports the entry data its log keeps in memory
+  (`LogBytes`).
+
 ## v2.1.2
 
 ### Fixed
