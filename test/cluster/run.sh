@@ -39,7 +39,18 @@ queues_cli() { # name args...: runs rabbitmq-queues on n1, keeping its output
 play() { # target profile prefix
     target=$1 p=$2 driver=driver-$2
     echo "== $target"
-    $C --profile "$target" up -d --wait "${p}1" "${p}2" "${p}3" >/dev/null 2>&1
+    # A node sometimes fails to start on a busy machine: show why and start
+    # the cluster again before giving up.
+    for attempt in 1 2 3; do
+        if $C --profile "$target" up -d --wait "${p}1" "${p}2" "${p}3" >out/start.log 2>&1; then
+            break
+        fi
+        echo "the $target nodes did not start (attempt $attempt):"
+        tail -15 out/start.log
+        for n in 1 2 3; do $C --profile "$target" logs --no-color --tail 15 "${p}$n" 2>&1 || true; done
+        [ "$attempt" -lt 3 ] || exit 1
+        $C --profile "$target" down -v --remove-orphans >/dev/null 2>&1 || true
+    done
     $C --profile "$target" up -d "$driver" >/dev/null 2>&1
     wait_for "$target.ready-1"
     echo "   rabbitmq-queues"
