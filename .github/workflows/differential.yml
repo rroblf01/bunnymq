@@ -74,4 +74,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Migration from RabbitMQ 4.x (definitions and shovel)
-        run: test/migration/run.sh
+        shell: bash
+        run: |
+          set +e
+          test/migration/run.sh 2>&1 | tee migration.log
+          rc=${PIPESTATUS[0]}
+          if [ $rc -ne 0 ]; then
+            # Annotations can be read without signing in to GitHub.
+            msg=$(tail -40 migration.log | cut -c1-600 | sed 's/%/%25/g' | awk 'BEGIN{ORS="%0A"}{print}')
+            echo "::error title=migration exit $rc::$msg"
+          fi
+          exit $rc
