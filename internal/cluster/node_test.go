@@ -358,3 +358,59 @@ func TestSnapshotInChunks(t *testing.T) {
 		t.Fatal("n3 caught up without a snapshot")
 	}
 }
+
+// Two transfers of the image of one snapshot (another leader's, or the same
+// leader's again while the member installs the first) must not share a file:
+// the second starts at offset 0 and used to truncate what the first had left
+// for the group to adopt, which then installed a short image.
+func TestSnapshotTransfersDoNotShareAFile(t *testing.T) {
+	st, err := raft.OpenStorage(t.TempDir(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	n := &Node{cfg: NodeConfig{Storage: st}}
+	image := bytes.Repeat([]byte("abcdefgh"), 1000)
+	half := len(image) / 2
+	const idx = 7
+
+	// Transfer A sends all of its image; transfer B of the same snapshot
+	// begins before A's image is adopted.
+	if p, err := n.receiveSnapChunk("g", idx, 1, uint64(len(image)), true, 0, image[:half], false); p != "" || err != nil {
+		t.Fatalf("a first chunk: %q %v", p, err)
+	}
+	pathA, err := n.receiveSnapChunk("g", idx, 1, uint64(len(image)), true, uint64(half), image[half:], true)
+	if err != nil || pathA == "" {
+		t.Fatalf("the last chunk of A: %q %v", pathA, err)
+	}
+	if _, err := n.receiveSnapChunk("g", idx, 2, uint64(len(image)), true, 0, image[:100], false); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(pathA)
+	if err != nil || !bytes.Equal(got, image) {
+		t.Fatalf("A's image was disturbed by B: %d bytes, %v", len(got), err)
+	}
+
+	// An image that ends short is not handed over, and leaves nothing.
+	pathC := st.IncomingSnapshotPath("g", idx) + fmt.Sprintf(".%016x", 3)
+	if p, err := n.receiveSnapChunk("g", idx, 3, uint64(len(image)), true, 0, image[:half], true); p != "" || err == nil {
+		t.Fatalf("a short image was accepted: %q %v", p, err)
+	}
+	if _, err := os.Stat(pathC); err == nil {
+		t.Fatal("a short image was left on disk")
+	}
+
+	// A chunk that does not follow the ones received is refused.
+	if _, err := n.receiveSnapChunk("g", idx, 4, uint64(len(image)), true, 0, image[:10], false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := n.receiveSnapChunk("g", idx, 4, uint64(len(image)), true, 500, image[:10], false); err == nil {
+		t.Fatal("a chunk with a gap was accepted")
+	}
+
+	// The legacy format (no id, no size) still works.
+	pathL, err := n.receiveSnapChunk("g", idx, 0, 0, false, 0, image, true)
+	if err != nil || pathL == "" {
+		t.Fatalf("legacy: %q %v", pathL, err)
+	}
+}

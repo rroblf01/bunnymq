@@ -79,6 +79,6 @@ if [ "$status" != 0 ] && [ -n "${KEEP:-}" ]; then
     echo "kept running: docker compose -p $P --profile driver down -v"
 fi
 if [ "$ROUNDS" -ge 3 ]; then
-    python3 memreport.py out/memory.csv out/rounds.csv || status=1
+    python3 memreport.py out/memory.csv out/rounds.csv out/depth.csv || status=1
 fi
 exit "$status"

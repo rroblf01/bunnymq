@@ -226,13 +226,14 @@ def depth_sampler():
     """Every 30 seconds, how many messages each queue holds, from any node."""
     rnd = random.Random(11)
     with open(f"{OUT}/depth.csv", "w") as f:
-        f.write("time,qq_ready,qq_unacked,cq_ready,cq_unacked\n")
+        f.write("time,qq_ready,qq_unacked,cq_ready,cq_unacked,st_messages\n")
     while not stop.is_set():
         row = [str(int(time.time()))]
         try:
             for q in QUEUES:
                 info = api(rnd.choice(NODES), f"/queues/%2F/{q}")
                 row += [str(info.get("messages_ready")), str(info.get("messages_unacknowledged"))]
+            row.append(str(api(rnd.choice(NODES), f"/queues/%2F/{STREAM}").get("messages")))
             with open(f"{OUT}/depth.csv", "a") as f:
                 f.write(",".join(row) + "\n")
         except Exception:  # noqa: BLE001

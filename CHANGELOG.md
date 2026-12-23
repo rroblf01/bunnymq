@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+### Fixed
+
+- A quorum queue confirmed messages it had not stored. When a publisher was
+  connected to a node that is not the queue's leader and the leader could not
+  commit the message (it had lost its place, for instance when a frozen node
+  woke up, or no majority answered), the leader told the publisher's node
+  that the message was accepted and the publisher got its confirm. The
+  publish is nacked now. A soak test found it: 9 to 13 confirmed messages of
+  about 700 000 lost in 12 rounds of faults.
+- A replicated stream's member could be left unable to start. A snapshot
+  image sent to a member that was far behind was written to a file named
+  after the group and the snapshot's index only, so a second transfer of it
+  (the leader asking again while the member was still installing the first
+  one, or another leader after a failover) truncated the file the first one
+  had left for the group to adopt, and the member stored and failed to
+  restore a short image (`restoring a snapshot: stream snapshot: EOF`).
+  Every transfer has its own file now, the receiver checks that the image is
+  as long as its sender said before it hands it over, and a leader does not
+  send an image again for two minutes after sending it. Upgrade every node of
+  a cluster together: nodes of different versions cannot transfer images to
+  each other.
+
 ### Added
 
 - TLS between nodes (`cluster_tls`, `cluster_tls_ca`, `cluster_tls_cert` and

@@ -473,3 +473,37 @@ func mustVHost(b *Broker) *VHost {
 	v, _ := b.VHost("/")
 	return v
 }
+
+// A publish forwarded to the leader of a quorum queue from another node is
+// nacked when the leader cannot commit it: the leader's answer must carry
+// the rejection, not only that the queue accepted the message.
+func TestQuorumForwardedPublishNackedWithoutMajority(t *testing.T) {
+	old := qqPublishTimeout
+	qqPublishTimeout = 500 * time.Millisecond
+	t.Cleanup(func() { qqPublishTimeout = old })
+
+	c, bs := newFakeCluster(t, 3)
+	net := newFakeNet()
+	c.gmu.Lock()
+	c.net = net
+	c.gmu.Unlock()
+	for i, b := range bs {
+		b.SetPeers(net.peer(fmt.Sprintf("rabbit@n%d", i)))
+	}
+	v0, _ := bs[0].VHost("/")
+	q0, err := v0.DeclareQueue("qq", false, true, false, false, quorumArgs(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "n0 leads", func() bool { return q0.qq.engineQueue() != nil })
+	publishConfirmed(t, bs[1], "qq", "before")
+
+	// The followers go away: the leader still takes the publish, but no
+	// majority can commit it.
+	gid := quorumGroupID("/", "qq", q0.Inc)
+	c.stopGroup("rabbit@n1", gid, false)
+	c.stopGroup("rabbit@n2", gid, false)
+	if err := publishOne(bs[1], "qq", "lost"); err == nil {
+		t.Fatal("a publish that could not commit was confirmed")
+	}
+}

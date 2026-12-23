@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -604,11 +605,19 @@ func (n *Node) Stop() {
 	}
 }
 
+// snapResendAfter is how long a completed transfer of an image keeps the
+// leader from sending it again while the member installs it.
+var snapResendAfter = 2 * time.Minute
+
 // Snapshot images too large for one message are sent in chunks of
 // snapChunk bytes, by calls, ahead of the MsgSnap that announces them.
 const (
 	mSnapChunk = "raft.snapchunk"
 	snapChunk  = 1 << 20
+	// A chunk's flags: it is the last of its image; it carries the id and
+	// the total size of its transfer.
+	snapLast     = 1
+	snapExtended = 2
 )
 
 // sendRaft sends a group's messages; a snapshot whose image is a file goes
@@ -649,11 +658,21 @@ func (n *Node) streamSnapshot(group string, m raft.Message) {
 			return n.streams[key] == index
 		}
 		err := n.sendSnapshotFile(group, m, current)
-		n.mu.Lock()
-		if n.streams[key] == index {
-			delete(n.streams, key)
+		forget := func() {
+			n.mu.Lock()
+			if n.streams[key] == index {
+				delete(n.streams, key)
+			}
+			n.mu.Unlock()
 		}
-		n.mu.Unlock()
+		if err == nil {
+			// The member installs the image for a while (a large stream's
+			// is hundreds of megabytes) before it answers: do not send it
+			// again meanwhile.
+			time.AfterFunc(snapResendAfter, forget)
+		} else {
+			forget()
+		}
 		if err != nil {
 			n.cfg.Logger.Debug("snapshot transfer failed", "group", group, "to", m.To, "index", index, "error", err)
 		}
@@ -685,6 +704,12 @@ func (n *Node) sendSnapshotFile(group string, m raft.Message, current func() boo
 	head.Snapshot = &snap
 	hdr := raft.AppendMessage(nil, head)
 	buf := make([]byte, snapChunk)
+	// Every transfer has its own id: the receiver keeps its chunks in a file
+	// of their own, so that a second transfer of the same image (another
+	// leader's, or this one's again) cannot overwrite what the first left
+	// for the group to adopt.
+	var xfer [8]byte
+	_, _ = rand.Read(xfer[:])
 	var off uint64
 	for {
 		k, rerr := f.ReadAt(buf[:min(int64(len(buf)), size-int64(off))], int64(off))
@@ -697,11 +722,13 @@ func (n *Node) sendSnapshotFile(group string, m raft.Message, current func() boo
 		req = binary.AppendUvarint(req, uint64(len(hdr)))
 		req = append(req, hdr...)
 		req = binary.AppendUvarint(req, off)
+		flags := byte(snapExtended)
 		if last {
-			req = append(req, 1)
-		} else {
-			req = append(req, 0)
+			flags |= snapLast
 		}
+		req = append(req, flags)
+		req = append(req, xfer[:]...)
+		req = binary.BigEndian.AppendUint64(req, uint64(size))
 		req = append(req, buf[:k]...)
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		_, err := n.tr.Call(ctx, m.To, mSnapChunk, req)
@@ -726,11 +753,18 @@ func (n *Node) onSnapChunk(_ string, req []byte) ([]byte, error) {
 	group := d.str()
 	hdr := []byte(d.str())
 	off := d.uvarint()
-	last := d.byte() == 1
+	flags := d.byte()
+	var xfer, total uint64
+	if flags&snapExtended != 0 {
+		if len(d.b) < 16 {
+			return nil, errors.New("short snapshot chunk")
+		}
+		xfer, total = binary.BigEndian.Uint64(d.b), binary.BigEndian.Uint64(d.b[8:])
+		d.b = d.b[16:]
+	}
 	if d.err != nil {
 		return nil, d.err
 	}
-	data := d.b
 	g := n.group(group)
 	if g == nil {
 		return nil, fmt.Errorf("not a member of group %q", group)
@@ -739,29 +773,53 @@ func (n *Node) onSnapChunk(_ string, req []byte) ([]byte, error) {
 	if err != nil || m.Snapshot == nil {
 		return nil, fmt.Errorf("bad snapshot header: %v", err)
 	}
-	path := n.cfg.Storage.IncomingSnapshotPath(group, m.Snapshot.Index)
+	path, err := n.receiveSnapChunk(group, m.Snapshot.Index, xfer, total, flags&snapExtended != 0, off, d.b, flags&snapLast != 0)
+	if err != nil {
+		return nil, err
+	}
+	if path != "" {
+		m.Snapshot.File = path
+		g.Step(m)
+	}
+	return nil, nil
+}
+
+// receiveSnapChunk writes a chunk at off of the image of transfer xfer; it
+// returns the image's path once its last chunk is in and the image is as long
+// as its sender said (total), "" until then. A transfer that does not follow
+// what it sent, or ends short, leaves no file behind to be adopted.
+func (n *Node) receiveSnapChunk(group string, index, xfer, total uint64, extended bool, off uint64, data []byte, last bool) (string, error) {
+	path := n.cfg.Storage.IncomingSnapshotPath(group, index)
+	if extended {
+		path += fmt.Sprintf(".%016x", xfer)
+	}
 	flag := os.O_WRONLY
 	if off == 0 {
 		flag |= os.O_CREATE | os.O_TRUNC
 	}
 	f, err := os.OpenFile(path, flag, 0o600)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	if st, err := f.Stat(); err != nil || uint64(st.Size()) != off {
 		f.Close()
-		return nil, fmt.Errorf("snapshot chunk at %d does not follow what was received", off)
+		_ = os.Remove(path)
+		return "", fmt.Errorf("snapshot chunk at %d does not follow what was received", off)
 	}
 	_, err = f.WriteAt(data, int64(off))
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
 	if err != nil {
-		return nil, err
+		_ = os.Remove(path)
+		return "", err
 	}
-	if last {
-		m.Snapshot.File = path
-		g.Step(m)
+	if !last {
+		return "", nil
 	}
-	return nil, nil
+	if extended && off+uint64(len(data)) != total {
+		_ = os.Remove(path)
+		return "", fmt.Errorf("snapshot image is %d bytes, its sender said %d", off+uint64(len(data)), total)
+	}
+	return path, nil
 }

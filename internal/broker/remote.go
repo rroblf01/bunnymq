@@ -256,8 +256,12 @@ func (r *remote) onPublish(from string, payload []byte) {
 		return
 	}
 	e.ID = r.b.NextID()
-	var accepted atomic.Bool
-	d := newDurability(func() { answer(accepted.Load()) })
+	var accepted, refused atomic.Bool
+	d := newDurability(func() { answer(accepted.Load() && !refused.Load()) })
+	// A quorum queue refuses the message after accepting it when its group
+	// cannot commit it (the leader lost its place, or no majority answers):
+	// tell the publisher's node, which would confirm it otherwise.
+	d.rejected = func() { refused.Store(true) }
 	got, err := q.offer(e, d)
 	accepted.Store(got && err == nil)
 	d.release()
