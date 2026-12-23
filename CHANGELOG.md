@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `examples/docker`: a Compose example that pulls the published image, runs
+  a stock `pika` client against it (classic and quorum queues, topic routing,
+  TTL with dead-lettering, prefetch consumers, management API, metrics) and
+  checks that persistent messages survive a restart. Run it with `./run.sh`.
+
 ## v2.4.0
 
 ### Fixed

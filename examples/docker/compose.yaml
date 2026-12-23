@@ -1,0 +1,31 @@
+# Runs the published BunnyMQ image and checks it with a real AMQP client.
+#   ./run.sh                 # uses ghcr.io/rroblf01/bunnymq:latest
+#   BUNNYMQ_IMAGE=ghcr.io/rroblf01/bunnymq:2.4.0 ./run.sh
+services:
+  bunnymq:
+    image: ${BUNNYMQ_IMAGE:-ghcr.io/rroblf01/bunnymq:latest}
+    ports:
+      - "5672:5672"     # AMQP
+      - "15672:15672"   # management UI and HTTP API
+      - "15692:15692"   # Prometheus metrics
+    volumes:
+      - bunnymq-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+
+  smoke:
+    build: .
+    depends_on:
+      bunnymq:
+        condition: service_healthy
+    environment:
+      AMQP_URL: amqp://guest:guest@bunnymq:5672/
+      HTTP_URL: http://bunnymq:15672
+      METRICS_URL: http://bunnymq:15692/metrics
+    profiles: ["check"]
+
+volumes:
+  bunnymq-data:
