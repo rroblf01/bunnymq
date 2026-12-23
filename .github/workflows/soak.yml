@@ -15,6 +15,9 @@ on:
       rate:
         description: "Messages per second"
         default: "600"
+      cluster_rounds:
+        description: "Rounds of faults of the cluster soak (about 6 minutes each; 0 to skip it)"
+        default: "0"
 
 permissions:
   contents: read
@@ -39,3 +42,24 @@ jobs:
         with:
           name: soak-results
           path: test/soak/results/
+
+  # Three nodes under repeated faults (partitions, pauses, kill -9, lost
+  # majority) with quorum queues, a classic queue and a replicated stream:
+  # nothing confirmed may be lost, the stream must be the same on every node
+  # and memory must stay flat. Found two bugs that a single round did not.
+  cluster:
+    if: ${{ inputs.cluster_rounds != '0' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cluster soak
+        env:
+          CHAOS_ROUNDS: ${{ inputs.cluster_rounds }}
+        run: test/chaos/run.sh
+      - name: Results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cluster-soak-results
+          path: test/chaos/out/

@@ -138,6 +138,7 @@ exchanges, queues and quorum queue members. It takes about ten minutes.
 test/chaos/run.sh                        # builds bunnymq:chaos-test
 KEEP=1 test/chaos/run.sh                 # leaves the cluster up if a check fails
 BUNNYMQ_IMAGE=my:tag test/chaos/run.sh   # an existing image
+CHAOS_ROUNDS=12 test/chaos/run.sh        # a soak: the faults 12 times (about 75 minutes)
 ```
 
 ## Memory test
@@ -154,3 +155,10 @@ node's peak memory.
 test/memory/run.sh                       # builds bunnymq:memory-test
 KEEP=1 TOTAL=20000 test/memory/run.sh    # smaller; leaves the cluster up if a check fails
 ```
+
+With `CHAOS_ROUNDS` of 3 or more it also samples each node's memory every 30
+seconds and fails if the peak of the last round is far above the second's
+(`memreport.py`; the stream's index, which the test never trims, is allowed
+for). A soak of 12 rounds found two bugs a single round did not: a quorum queue
+that confirmed a message its leader could not commit, and a stream member
+left with a short snapshot image. The `soak` workflow runs it on GitHub.
