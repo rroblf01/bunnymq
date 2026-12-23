@@ -49,3 +49,11 @@ jobs:
         with:
           name: chaos-out
           path: test/chaos/out
+
+  tls:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Mutual TLS between nodes
+        run: test/tls/run.sh

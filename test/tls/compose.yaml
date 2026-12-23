@@ -1,0 +1,50 @@
+# A 3-node BunnyMQ cluster whose links use mutual TLS (cluster_tls), and a
+# fourth node that holds a certificate from another CA. run.sh makes ./certs.
+x-bunnymq: &bunnymq
+  image: ${BUNNYMQ_IMAGE:-bunnymq:tls-test}
+  volumes:
+    - ./rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+    - ./certs:/certs:ro
+  healthcheck:
+    test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+    interval: 3s
+    timeout: 10s
+    retries: 60
+
+services:
+  n1: &node
+    <<: *bunnymq
+    hostname: n1
+    environment: &env
+      RABBITMQ_ERLANG_COOKIE: tlstestcookie
+      BUNNYMQ_CLUSTER_TLS: "1"
+      BUNNYMQ_CLUSTER_TLS_CA: /certs/ca.pem
+      BUNNYMQ_CLUSTER_TLS_CERT: /certs/n1.pem
+      BUNNYMQ_CLUSTER_TLS_KEY: /certs/n1.key
+  n2:
+    <<: *bunnymq
+    hostname: n2
+    environment:
+      <<: *env
+      BUNNYMQ_CLUSTER_TLS_CERT: /certs/n2.pem
+      BUNNYMQ_CLUSTER_TLS_KEY: /certs/n2.key
+  n3:
+    <<: *bunnymq
+    hostname: n3
+    environment:
+      <<: *env
+      BUNNYMQ_CLUSTER_TLS_CERT: /certs/n3.pem
+      BUNNYMQ_CLUSTER_TLS_KEY: /certs/n3.key
+  # Trusts the cluster's CA but presents a certificate another CA signed.
+  n4:
+    <<: *bunnymq
+    hostname: n4
+    profiles: [rogue]
+    environment:
+      <<: *env
+      BUNNYMQ_CLUSTER_TLS_CERT: /certs/rogue.pem
+      BUNNYMQ_CLUSTER_TLS_KEY: /certs/rogue.key
+  check:
+    build: {context: ., dockerfile: check.Dockerfile}
+    profiles: [check]
+    volumes: ["./certs:/certs:ro"]

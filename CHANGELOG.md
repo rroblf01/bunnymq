@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- TLS between nodes (`cluster_tls`, `cluster_tls_ca`, `cluster_tls_cert` and
+  `cluster_tls_key`, or `BUNNYMQ_CLUSTER_TLS*`): the links that carry the
+  Raft logs use mutual TLS 1.3, and a node with a certificate of another CA,
+  or without TLS, cannot join. See
+  [Clustering](docs/configuration.md#tls-between-nodes).
+  `test/tls/run.sh` forms such a cluster and runs in the `cluster` workflow.
+
 ## v2.3.1
 
 ### Changed

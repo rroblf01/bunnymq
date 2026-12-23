@@ -145,6 +145,13 @@ type Config struct {
 	ClusterDNSHost string   `json:"cluster_dns_hostname,omitempty"`
 	DistListen     string   `json:"dist_listen"`
 	ErlangCookie   string   `json:"-"`
+	// ClusterTLS encrypts the links between nodes, with mutual TLS: each
+	// node presents ClusterTLSCert and ClusterTLSKey (tls_cert and tls_key
+	// by default) and checks the other's against ClusterTLSCA.
+	ClusterTLS     bool   `json:"cluster_tls,omitempty"`
+	ClusterTLSCert string `json:"cluster_tls_cert,omitempty"`
+	ClusterTLSKey  string `json:"cluster_tls_key,omitempty"`
+	ClusterTLSCA   string `json:"cluster_tls_ca,omitempty"`
 
 	// EnabledPlugins is the effective plugin list (rabbitmq_* names).
 	EnabledPlugins []string `json:"-"`
@@ -367,6 +374,12 @@ func applyEnv(cfg *Config) {
 	set("BUNNYMQ_TLS_CERT", &cfg.TLSCert)
 	set("BUNNYMQ_TLS_KEY", &cfg.TLSKey)
 	set("BUNNYMQ_TLS_CLIENT_CA", &cfg.TLSClientCA)
+	set("BUNNYMQ_CLUSTER_TLS_CERT", &cfg.ClusterTLSCert)
+	set("BUNNYMQ_CLUSTER_TLS_KEY", &cfg.ClusterTLSKey)
+	set("BUNNYMQ_CLUSTER_TLS_CA", &cfg.ClusterTLSCA)
+	if v := os.Getenv("BUNNYMQ_CLUSTER_TLS"); v != "" {
+		cfg.ClusterTLS = v == "1" || strings.EqualFold(v, "true")
+	}
 
 	if v := os.Getenv("BUNNYMQ_HEARTBEAT"); v != "" {
 		if n, err := strconv.ParseUint(v, 10, 16); err == nil {

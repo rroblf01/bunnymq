@@ -8,3 +8,4 @@ data/
 .DS_Store
 *.log
 __pycache__/
+test/tls/certs/

@@ -266,6 +266,38 @@ and its exclusive queues are deleted (its transient queues when it
 restarts). Dynamic shovels and
 federation links run on one node, and move when it goes down.
 
+### TLS between nodes
+
+The links between nodes carry the Raft logs, so the messages of quorum queues
+and streams, and are protected only by the Erlang cookie unless they are
+encrypted. Set `cluster_tls` to use mutual TLS 1.3 on them: every node
+presents a certificate and accepts only nodes whose certificate your CA
+signed.
+
+```json
+{
+  "cluster_tls": true,
+  "cluster_tls_ca": "/certs/ca.pem",
+  "cluster_tls_cert": "/certs/node.pem",
+  "cluster_tls_key": "/certs/node.key"
+}
+```
+
+| Setting | Environment variable | Meaning |
+| --- | --- | --- |
+| `cluster_tls` | `BUNNYMQ_CLUSTER_TLS` (`1` or `true`) | Encrypt the links; all nodes must agree |
+| `cluster_tls_ca` | `BUNNYMQ_CLUSTER_TLS_CA` | CA that signed every node's certificate (required) |
+| `cluster_tls_cert`, `cluster_tls_key` | `BUNNYMQ_CLUSTER_TLS_CERT`, `BUNNYMQ_CLUSTER_TLS_KEY` | This node's certificate and key (`tls_cert` and `tls_key` by default) |
+
+A node connects to another by its host name, taken from its node name
+(`rabbit@n2` is `n2`), so each certificate must list that name as a subject
+alternative name, and its extended key usage must allow both server and
+client authentication. Turn it on for the whole cluster at once: a node with
+TLS and one without cannot talk to each other, and a node refuses to start
+with `cluster_tls` and no CA. The cookie is still checked on top.
+[`test/tls/run.sh`](../test/tls/run.sh) forms such a cluster and checks that
+a node with a certificate of another CA stays out.
+
 ## Docker
 
 ```sh

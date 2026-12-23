@@ -2,8 +2,17 @@ package cluster
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
 	"fmt"
+	"math/big"
+	"net"
 	"sync"
 	"testing"
 	"time"
@@ -168,5 +177,113 @@ func TestPeerUpDown(t *testing.T) {
 	expect("rabbit@b true")
 	if out, err := a.Call(context.Background(), "rabbit@b", "x", nil); err != nil || string(out) != "back" {
 		t.Fatalf("%q %v", out, err)
+	}
+}
+
+// testPKI makes a CA and certificates it signs for 127.0.0.1.
+type testPKI struct {
+	ca      *x509.Certificate
+	key     *ecdsa.PrivateKey
+	caPEM   []byte
+	counter int64
+}
+
+func newTestPKI(t *testing.T) *testPKI {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "test ca"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tpl, tpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca, _ := x509.ParseCertificate(der)
+	return &testPKI{ca: ca, key: key, caPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), counter: 1}
+}
+
+// config returns a mutual TLS configuration for a node of this CA.
+func (p *testPKI) config(t *testing.T) *tls.Config {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.counter++
+	tpl := &x509.Certificate{
+		SerialNumber: big.NewInt(p.counter), Subject: pkix.Name{CommonName: "node"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		KeyUsage:    x509.KeyUsageDigitalSignature,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		IPAddresses: []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tpl, p.ca, &key.PublicKey, p.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(p.ca)
+	return &tls.Config{
+		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}},
+		RootCAs:      pool, ClientCAs: pool, ClientAuth: tls.RequireAndVerifyClientCert, MinVersion: tls.VersionTLS13,
+	}
+}
+
+func (n *net3) startTLS(t *testing.T, node string, tc *tls.Config) *Transport {
+	t.Helper()
+	tr := New(Config{Node: node, Cookie: "secret", Listen: "127.0.0.1:0", Resolve: n.resolve, TickTime: time.Second, TLS: tc})
+	if err := tr.Start(); err != nil {
+		t.Fatal(err)
+	}
+	n.mu.Lock()
+	n.addrs[node] = tr.Addr().String()
+	n.mu.Unlock()
+	t.Cleanup(tr.Close)
+	return tr
+}
+
+func callEcho(t *testing.T, from *Transport, to string) error {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_, err := from.Call(ctx, to, "echo", []byte("x"))
+	return err
+}
+
+func TestTLSLinks(t *testing.T) {
+	pki := newTestPKI(t)
+	n := &net3{addrs: map[string]string{}}
+	a := n.startTLS(t, "rabbit@a", pki.config(t))
+	b := n.startTLS(t, "rabbit@b", pki.config(t))
+	b.HandleCall("echo", func(from string, req []byte) ([]byte, error) { return req, nil })
+	if err := callEcho(t, a, "rabbit@b"); err != nil {
+		t.Fatalf("nodes of the same CA cannot talk: %v", err)
+	}
+
+	// A node whose certificate another CA signed is refused, in both
+	// directions.
+	other := newTestPKI(t)
+	c := n.startTLS(t, "rabbit@c", other.config(t))
+	c.HandleCall("echo", func(from string, req []byte) ([]byte, error) { return req, nil })
+	if err := callEcho(t, a, "rabbit@c"); err == nil {
+		t.Fatal("a reached a node with a certificate of another CA")
+	}
+	if err := callEcho(t, c, "rabbit@b"); err == nil {
+		t.Fatal("a node with a certificate of another CA reached b")
+	}
+
+	// A node without TLS is refused too, and cannot reach a TLS node.
+	d := n.start(t, "rabbit@d", "secret")
+	d.HandleCall("echo", func(from string, req []byte) ([]byte, error) { return req, nil })
+	if err := callEcho(t, a, "rabbit@d"); err == nil {
+		t.Fatal("a reached a node without TLS")
+	}
+	if err := callEcho(t, d, "rabbit@b"); err == nil {
+		t.Fatal("a node without TLS reached b")
 	}
 }

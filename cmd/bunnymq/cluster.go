@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -109,7 +111,11 @@ func startCluster(ctx context.Context, cfg *config.Config, b *broker.Broker, log
 	if err != nil {
 		return nil, nil, err
 	}
-	tr := cluster.New(cluster.Config{Node: cfg.NodeName, Cookie: cookie, Listen: cfg.DistListen, Logger: logger})
+	tlsConfig, err := buildClusterTLS(cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	tr := cluster.New(cluster.Config{Node: cfg.NodeName, Cookie: cookie, Listen: cfg.DistListen, TLS: tlsConfig, Logger: logger})
 	if err := tr.Start(); err != nil {
 		return nil, nil, fmt.Errorf("cannot listen for other nodes on %s: %w", cfg.DistListen, err)
 	}
@@ -224,4 +230,46 @@ func (c *clusterControl) stop() {
 		c.node.Stop()
 		c.tr.Close()
 	}
+}
+
+// buildClusterTLS returns the TLS configuration of the links between nodes,
+// or nil when cluster_tls is off. The links use mutual TLS: a node accepts
+// only peers whose certificate the CA signed, and connects only to a node
+// whose certificate the CA signed for its host name.
+func buildClusterTLS(cfg *config.Config) (*tls.Config, error) {
+	if !cfg.ClusterTLS {
+		return nil, nil
+	}
+	certFile, keyFile := cfg.ClusterTLSCert, cfg.ClusterTLSKey
+	if certFile == "" {
+		certFile = cfg.TLSCert
+	}
+	if keyFile == "" {
+		keyFile = cfg.TLSKey
+	}
+	if certFile == "" || keyFile == "" {
+		return nil, errors.New("cluster_tls needs cluster_tls_cert and cluster_tls_key (or tls_cert and tls_key)")
+	}
+	if cfg.ClusterTLSCA == "" {
+		return nil, errors.New("cluster_tls needs cluster_tls_ca, the CA that signed the nodes' certificates")
+	}
+	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+	if err != nil {
+		return nil, fmt.Errorf("cluster_tls certificate: %w", err)
+	}
+	pem, err := os.ReadFile(cfg.ClusterTLSCA)
+	if err != nil {
+		return nil, fmt.Errorf("cluster_tls_ca: %w", err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pem) {
+		return nil, errors.New("no certificates found in " + cfg.ClusterTLSCA)
+	}
+	return &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		RootCAs:      pool,
+		ClientCAs:    pool,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		MinVersion:   tls.VersionTLS13,
+	}, nil
 }
