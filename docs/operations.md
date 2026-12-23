@@ -147,6 +147,14 @@ first time their queue is opened. Changes are listed in `CHANGELOG.md`.
   pages the rest of its backlog out to disk, so a deep queue costs disk and a
   small in-memory index (about 100 bytes per message). Priority queues keep
   every message in memory.
+- A stream keeps one record of its index in memory for every chunk it holds
+  (about 90 bytes, and up to 300 bytes of resident memory counting the
+  allocator's slack), and a publisher that confirms each message before it
+  sends the next makes a chunk of every message. A stream without retention
+  therefore costs memory in proportion to its size: 740 000 such messages
+  made each node of a three-node cluster 150 MiB larger in the soak test.
+  Set `x-max-length-bytes` or `x-max-age` on a stream that lives long, and
+  publish in batches (a chunk then holds many messages) where you can.
 - `max_length`, `max_length_bytes` and `sync_writes` are the main knobs for
   predictable resource use.
 - Use per-consumer prefetch to bound in-flight deliveries on slow consumers.

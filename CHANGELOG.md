@@ -24,6 +24,12 @@
   a cluster together: nodes of different versions cannot transfer images to
   each other.
 
+### Documented
+
+- A stream's index is kept in memory, one record per chunk: a stream without
+  retention that holds one-message chunks costs about 300 bytes of memory per
+  message. See [Capacity](docs/operations.md#capacity).
+
 ### Added
 
 - TLS between nodes (`cluster_tls`, `cluster_tls_ca`, `cluster_tls_cert` and
