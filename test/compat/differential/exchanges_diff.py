@@ -572,7 +572,7 @@ def scenario_shovel_plugin(host):
     out["parameter"] = api(host, "GET", path + "s1")
     stat = []
     for s in sorted(status().values(), key=lambda s: s["name"]):
-        stat.append(dict(s, timestamp=re.sub(r"\d", "0", s["timestamp"])))
+        stat.append(dict(s, timestamp=re.sub(r"\d+", "0", s["timestamp"])))
     out["status"] = stat
     out["definition"] = api(host, "GET", f"/api/shovels/vhost/{VH}/s1")
     out["moved"] = [[body, props.app_id, props.delivery_mode, props.message_id, props.headers]
@@ -663,7 +663,7 @@ def scenario_federation_plugin(host):
     # RabbitMQ adds a channel's message_stats once its stats timer fires.
     for l in links():
         lc = l.pop("local_channel", None)
-        stat.append(dict(l, id="<id>", timestamp=re.sub(r"\d", "0", l["timestamp"]),
+        stat.append(dict(l, id="<id>", timestamp=re.sub(r"\d+", "0", l["timestamp"]),
                          local_channel=lc and sorted(k for k in lc if k != "message_stats")))
     out["links"] = stat
     out["down"] = [l["upstream"] for l in api(host, "GET", "/api/federation-links/state/down")[1] if l["vhost"] == VH]
