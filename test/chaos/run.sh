@@ -32,14 +32,43 @@ kill9() { step "killing n$1"; docker kill "$P-b$1-1" >/dev/null; }
 start() { step "starting n$1"; docker start "$P-b$1-1" >/dev/null; }
 settle() { sleep "$1"; }
 
-settle 20
-isolate 1; settle 25; rejoin 1; settle 20
-kill9 2; settle 10; start 2; settle 25
-step "freezing n3"; docker pause "$P-b3-1" >/dev/null; settle 20
-step "thawing n3"; docker unpause "$P-b3-1" >/dev/null; settle 20
-isolate 2; settle 70; rejoin 2; settle 25
-kill9 1; kill9 2; settle 15; start 1; start 2; settle 30
-isolate 3; settle 10; kill9 1; settle 10; start 1; settle 15; rejoin 3; settle 30
+# CHAOS_ROUNDS repeats the faults (about 9 minutes a round) as a soak test:
+# memory is sampled every 30 seconds and, from three rounds on, the report
+# fails if a node's peak in the last round is far above its peak in the second
+# (the first starts cold).
+ROUNDS=${CHAOS_ROUNDS:-1}
+echo "round,start" > out/rounds.csv
+echo "time,node,mem_mib" > out/memory.csv
+sampler() {
+    while :; do
+        for n in 1 2 3; do
+            m=$(docker stats --no-stream --format '{{.MemUsage}}' "$P-b$n-1" 2>/dev/null | cut -d/ -f1) || m=
+            [ -n "$m" ] && echo "$(date +%s),n$n,$m" >> out/memory.csv
+        done
+        sleep 30
+    done
+}
+sampler &
+sampler_pid=$!
+trap 'kill $sampler_pid 2>/dev/null || true; [ -n "$keep" ] || cleanup' EXIT INT TERM
+
+round=0
+while [ "$round" -lt "$ROUNDS" ]; do
+    round=$((round + 1))
+    echo "$round,$(date +%s)" >> out/rounds.csv
+    step "round $round of $ROUNDS"
+    settle 20
+    isolate 1; settle 25; rejoin 1; settle 20
+    kill9 2; settle 10; start 2; settle 25
+    step "freezing n3"; docker pause "$P-b3-1" >/dev/null; settle 20
+    step "thawing n3"; docker unpause "$P-b3-1" >/dev/null; settle 20
+    isolate 2; settle 70; rejoin 2; settle 25
+    kill9 1; kill9 2; settle 15; start 1; start 2; settle 30
+    isolate 3; settle 10; kill9 1; settle 10; start 1; settle 15; rejoin 3; settle 30
+
+done
+
+kill $sampler_pid 2>/dev/null || true
 
 step "healed: draining and checking"
 touch out/stop
@@ -48,5 +77,8 @@ $C --profile driver logs --no-log-prefix driver | tail -60
 if [ "$status" != 0 ] && [ -n "${KEEP:-}" ]; then
     keep=1
     echo "kept running: docker compose -p $P --profile driver down -v"
+fi
+if [ "$ROUNDS" -ge 3 ]; then
+    python3 memreport.py out/memory.csv out/rounds.csv || status=1
 fi
 exit "$status"
