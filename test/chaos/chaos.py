@@ -37,6 +37,7 @@ stop = threading.Event()
 lock = threading.Lock()
 published = {q: set() for q in ALL}  # attempted
 confirmed = {q: set() for q in ALL}
+confirmed_at = {}  # body id -> when it was confirmed
 received = {q: [] for q in QUEUES}
 declared = set()
 counters = {"publish_errors": 0, "consumer_restarts": 0, "declare_errors": 0}
@@ -101,6 +102,7 @@ def publisher(pid):
                 ch.basic_publish("", q, payload, pika.BasicProperties(delivery_mode=2), mandatory=True)
                 with lock:
                     confirmed[q].add(body)
+                    confirmed_at[body] = time.time()
         except Exception as e:  # noqa: BLE001
             bump("publish_errors")
             log(f"publisher {pid} on {node}: {type(e).__name__}")
@@ -220,6 +222,43 @@ def check_stream(res):
         res["failures"].append(f"{STREAM}: offsets are not increasing")
 
 
+def depth_sampler():
+    """Every 30 seconds, how many messages each queue holds, from any node."""
+    rnd = random.Random(11)
+    with open(f"{OUT}/depth.csv", "w") as f:
+        f.write("time,qq_ready,qq_unacked,cq_ready,cq_unacked\n")
+    while not stop.is_set():
+        row = [str(int(time.time()))]
+        try:
+            for q in QUEUES:
+                info = api(rnd.choice(NODES), f"/queues/%2F/{q}")
+                row += [str(info.get("messages_ready")), str(info.get("messages_unacknowledged"))]
+            with open(f"{OUT}/depth.csv", "a") as f:
+                f.write(",".join(row) + "\n")
+        except Exception:  # noqa: BLE001
+            pass
+        time.sleep(30)
+
+
+def late_drain(q, wanted, seconds=30):
+    """Reads q again for a while: a message that was only late arrives here."""
+    found = set()
+    try:
+        conn = connect(NODES[0])
+        ch = conn.channel()
+        end = time.time() + seconds
+        while time.time() < end:
+            m, _, body = ch.basic_get(q, auto_ack=True)
+            if m is None:
+                time.sleep(1)
+                continue
+            found.add(body.split(b" ", 1)[0].decode())
+        conn.close()
+    except Exception as e:  # noqa: BLE001
+        log(f"late drain of {q}: {e!r}")
+    return found & set(wanted)
+
+
 def declarer():
     rnd = random.Random(7)
     n = 0
@@ -255,6 +294,7 @@ def main():
     log("workload started")
     threads = [threading.Thread(target=publisher, args=(i,), daemon=True) for i in range(6)]
     threads.append(threading.Thread(target=declarer, daemon=True))
+    threading.Thread(target=depth_sampler, daemon=True).start()
     drained = {q: threading.Event() for q in QUEUES}
     consumers = [threading.Thread(target=consumer, args=(q, drained[q]), daemon=True) for q in QUEUES]
     for t in threads + consumers:
@@ -278,10 +318,21 @@ def main():
         for q in QUEUES:
             got = set(received[q])
             lost = sorted(confirmed[q] - got)
+            late = set()
+            if lost:
+                # Is it lost, or was the queue given up as drained too soon?
+                lock.release()
+                try:
+                    late = late_drain(q, lost)
+                finally:
+                    lock.acquire()
+                lost = [b for b in lost if b not in late]
             phantom = sorted(got - published[q])
             res[q] = {"published": len(published[q]), "confirmed": len(confirmed[q]),
                       "received": len(received[q]), "duplicates": len(received[q]) - len(got),
-                      "lost": lost[:20], "lost_count": len(lost), "phantom": phantom[:20]}
+                      "lost": lost[:20], "lost_count": len(lost), "phantom": phantom[:20],
+                      "late_after_drain": len(late),
+                      "lost_confirmed_at": {b: int(confirmed_at.get(b, 0)) for b in lost[:20]}}
             if lost:
                 res["failures"].append(f"{q}: {len(lost)} confirmed messages lost")
             if phantom:

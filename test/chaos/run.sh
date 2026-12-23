@@ -25,7 +25,7 @@ $C --profile driver build -q driver >/dev/null 2>&1
 $C up -d --wait b1 b2 b3 >/dev/null 2>&1
 $C --profile driver up -d driver >/dev/null 2>&1
 
-step() { echo "$(date +%T) $*"; }
+step() { echo "$(date +%T) [$(date +%s)] $*"; }
 isolate() { step "cutting n$1 off from its peers"; docker network disconnect "$NET" "$P-b$1-1"; }
 rejoin() { step "reconnecting n$1"; docker network connect --alias "n$1" "$NET" "$P-b$1-1"; }
 kill9() { step "killing n$1"; docker kill "$P-b$1-1" >/dev/null; }
