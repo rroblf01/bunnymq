@@ -244,7 +244,10 @@ def run(target):
     res["p4_declare_queue"] = outcome(on("n1")(lambda ch: ch.queue_declare("newq").method.queue))
     res["p4_bind"] = outcome(on("n1")(lambda ch: ch.queue_bind("mq", "amq.direct", "k2") and "bound"))
     # Without a majority the quorum queue takes no messages.
-    res["p4_qq_passive"] = outcome(on("n1")(lambda ch: ch.queue_declare("qq", passive=True).method.message_count))
+    # The member answers with its own copy, which may not have applied the
+    # last entries when the others went down: RabbitMQ's count varies from
+    # run to run (0 or 1), so only the answer is compared.
+    res["p4_qq_passive"] = outcome(on("n1")(lambda ch: ch.queue_declare("qq", passive=True) and "answered"))
     res["p4_qq_publish"] = outcome(on("n1")(publish_confirmed("qq", b"lost")))
 
     with open(f"{OUT}/{target}.json", "w") as f:
