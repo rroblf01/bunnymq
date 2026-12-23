@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v2.3.1
 
 ### Changed
 
@@ -9,10 +9,14 @@
   drop-in) and new `cluster` (cluster comparison and chaos test) workflows
   run on every pull request to `main`, weekly and on demand, and
   `release.yml` runs them first: a tag publishes an image only if they pass.
-  The chaos test reports a failure without blocking the release until it has
-  proved stable on GitHub's runners. A failed job uploads its container logs.
-- The stream retention scenario of the differential test is retried: the
-  number of messages RabbitMQ keeps varies from run to run.
+  A failed job uploads its container logs and reports the reason as an
+  annotation.
+- Tests that depended on timing or on RabbitMQ's own variance are stable on
+  GitHub's runners: the stream retention, OAuth expiry, federation
+  connections, hour-of-day timestamps and the minority quorum queue count
+  of the differential and cluster tests, and the wait of
+  `TestQuorumMembers`. The migration and cluster tests start their brokers
+  again, with their logs, if one fails to start.
 
 ## v2.3.0
 

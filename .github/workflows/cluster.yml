@@ -37,12 +37,9 @@ jobs:
           name: cluster-diff-out
           path: test/cluster/out
 
-  # Chaos depends on timing and on the runner's resources: it reports a
-  # failure without blocking a release until it has proved stable here.
   chaos:
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - name: Partitions, pauses, kill -9 and lost majority
